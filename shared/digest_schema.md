@@ -75,7 +75,9 @@ Optional fields:
 - `source_url`
 - `fit_score`: number from 1 through 10, or null; omitted/null renders as `unknown`
 - `why_match`: array of short bullets; omitted renders as an empty array
-- `concerns`
+- `concerns`: array of short bullets; omitted renders as an empty array. A
+  single string is accepted as a one-item array, and a blank string as an
+  empty array.
 
 For useful digests, include `fit_score` and `why_match` whenever the role is
 reportable. Use null only when the score is genuinely unknown.

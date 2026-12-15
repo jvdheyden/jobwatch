@@ -94,6 +94,13 @@ def _string_list(value: Any, field: str) -> list[str]:
     return [_expect_string(item, f"{field}[]") for item in items]
 
 
+def _text_as_list(value: Any) -> Any:
+    """Accept one bullet written as plain text: blank means none, otherwise one item."""
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    return value
+
+
 def _optional_scalar(value: Any, field: str) -> str | int | float | None:
     if value is None:
         return None
@@ -145,7 +152,7 @@ def _normalize_top_match(item: dict[str, Any], index: int) -> dict[str, Any]:
         "fit_score": _optional_float(item.get("fit_score"), f"{field}.fit_score"),
         "recommendation": _enum(item.get("recommendation"), f"{field}.recommendation", {"apply_now", "watch", "skip"}),
         "why_match": _string_list(item.get("why_match", []), f"{field}.why_match"),
-        "concerns": _string_list(item.get("concerns", []), f"{field}.concerns"),
+        "concerns": _string_list(_text_as_list(item.get("concerns", [])), f"{field}.concerns"),
     }
 
 
