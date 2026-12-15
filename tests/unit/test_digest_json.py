@@ -91,3 +91,43 @@ def test_malformed_json_is_a_validation_error(tmp_path):
     path.write_text('{truncated')
     with pytest.raises(digest_json.DigestValidationError, match='invalid JSON'):
         digest_json.load_digest_payload(path)
+
+
+def _top_match_with_concerns(load_json_fixture, concerns):
+    payload = copy.deepcopy(load_json_fixture("digests/core_crypto_minimal.json"))
+    payload["runs"][0]["top_matches"][0]["concerns"] = concerns
+    return payload
+
+
+@pytest.mark.parametrize("concerns, expected", [
+    ("Relocation required.", ["Relocation required."]),
+    ("  Contract role only.  ", ["Contract role only."]),
+    ("", []),
+    ("   ", []),
+    (["First concern.", "Second concern."], ["First concern.", "Second concern."]),
+    ([], []),
+], ids=["single-string", "padded-string", "empty-string", "blank-string", "list", "empty-list"])
+def test_top_match_concerns_accepts_string_or_list(load_json_fixture, concerns, expected):
+    payload = _top_match_with_concerns(load_json_fixture, concerns)
+
+    normalized = digest_json.normalize_digest_payload(payload)
+
+    assert normalized["runs"][0]["top_matches"][0]["concerns"] == expected
+
+
+@pytest.mark.parametrize("concerns", [None, {"note": "Relocation required."}, 3, True, [""], ["ok", 4]],
+                         ids=["null", "object", "number", "boolean", "blank-item", "non-string-item"])
+def test_top_match_concerns_rejects_other_types(load_json_fixture, concerns):
+    payload = _top_match_with_concerns(load_json_fixture, concerns)
+
+    with pytest.raises(digest_json.DigestValidationError, match=r"top_matches\[0\]\.concerns"):
+        digest_json.normalize_digest_payload(payload)
+
+
+def test_single_string_concern_renders_as_one_bullet(load_json_fixture):
+    payload = _top_match_with_concerns(load_json_fixture, "Relocation required.")
+
+    rendered = digest_json.render_digest_markdown(payload)
+
+    assert "- Relocation required." in rendered
+    assert "- R\n" not in rendered
