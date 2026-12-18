@@ -114,6 +114,19 @@ def emit_progress(enabled: bool, message: str, stream: TextIO = sys.stderr) -> N
     print(f"[{stamp}] {message}", file=stream, flush=True)
 
 
+PROGRESS_REASON_MAX_CHARS = 240
+
+
+def progress_reason(coverage: Coverage) -> str:
+    """Return a ` reason=...` suffix naming why a source was not fully scanned."""
+    if coverage.status == "complete" or not coverage.limitations:
+        return ""
+    reason = " ".join(str(coverage.limitations[0]).split())
+    if len(reason) > PROGRESS_REASON_MAX_CHARS:
+        reason = reason[: PROGRESS_REASON_MAX_CHARS - 3] + "..."
+    return f" reason={reason}"
+
+
 def source_to_dict(
     source: SourceConfig,
     today: date,
@@ -227,6 +240,7 @@ def main(
                 (
                     f"Completed source {index}/{total_sources}: {source.source} "
                     f"(status={coverage.status}, matched={coverage.matched_jobs}, candidates={len(coverage.candidates)})"
+                    f"{progress_reason(coverage)}"
                 ),
                 stderr,
             )

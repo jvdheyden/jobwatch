@@ -7,7 +7,6 @@ import argparse
 import json
 import re
 import socket
-import ssl
 import sys
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -16,7 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 
-from discover.http import USER_AGENT
+from discover.http import USER_AGENT, ssl_context
 
 
 JOBLIKE_RE = re.compile(
@@ -167,7 +166,7 @@ def extract_canary_candidates(html: str, base_url: str, terms: list[str]) -> lis
 def fetch_http(url: str, timeout: int) -> tuple[str, str, int, list[str]]:
     hints: list[str] = []
     request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"})
-    context = ssl.create_default_context()
+    context = ssl_context()
     try:
         with urlopen(request, timeout=timeout, context=context) as response:
             charset = response.headers.get_content_charset() or "utf-8"
