@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import re
-import ssl
 import subprocess
 import sys
 import unicodedata
@@ -17,6 +16,7 @@ from typing import Any, Callable
 
 from source_evidence import matches_posting, INDEPENDENT_PROVENANCES
 from discover.helpers import match_terms
+from discover.http import ssl_context
 from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 
@@ -153,7 +153,7 @@ def source_slug(value: str) -> str:
 
 def fetch_text(url: str, timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS) -> str:
     request = Request(url, headers={"User-Agent": USER_AGENT})
-    context = ssl.create_default_context()
+    context = ssl_context()
     with urlopen(request, timeout=timeout_seconds, context=context) as response:
         content_type = response.headers.get_content_charset() or "utf-8"
         return response.read().decode(content_type, errors="replace")

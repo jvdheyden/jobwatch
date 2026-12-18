@@ -8,6 +8,7 @@ import json
 import socket
 import ssl
 import time
+from pathlib import Path
 from typing import Any
 from urllib.request import HTTPSHandler, Request, build_opener, urlopen
 
@@ -19,6 +20,22 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/136.0.0.0 Safari/537.36"
 )
+
+
+# Intermediate CAs some career sites omit from their TLS chain; see the file header.
+MISSING_INTERMEDIATES_PATH = Path(__file__).with_name("missing_intermediates.pem")
+
+
+def ssl_context() -> ssl.SSLContext:
+    """Return the default verifying context plus bundled missing intermediates.
+
+    Partial-chain trust is cleared so a bundled intermediate only completes a chain
+    to a system root; it never becomes a trust anchor on its own.
+    """
+    context = ssl.create_default_context()
+    context.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
+    context.load_verify_locations(cafile=str(MISSING_INTERMEDIATES_PATH))
+    return context
 
 
 def _create_ipv4_connection(
@@ -75,7 +92,7 @@ def fetch_text(url: str, timeout_seconds: int, headers: dict[str, str] | None = 
             if headers:
                 request_headers.update(headers)
             request = Request(url, headers=request_headers)
-            context = ssl.create_default_context()
+            context = ssl_context()
             with urlopen(request, timeout=timeout_seconds, context=context) as response:
                 content_type = response.headers.get_content_charset() or "utf-8"
                 body = response.read()
@@ -95,7 +112,7 @@ def fetch_text(url: str, timeout_seconds: int, headers: dict[str, str] | None = 
 def fetch_text_ipv4(url: str, timeout_seconds: int) -> str:
     """Fetch HTTPS content over IPv4 for hosts whose IPv6 edge rejects automation."""
     last_error: Exception | None = None
-    opener = build_opener(_IPv4HTTPSHandler())
+    opener = build_opener(_IPv4HTTPSHandler(context=ssl_context()))
     for attempt in range(3):
         try:
             request = Request(url, headers={"User-Agent": USER_AGENT})
@@ -127,7 +144,7 @@ def post_json(url: str, payload: Any, timeout_seconds: int, headers: dict[str, s
             if headers:
                 request_headers.update(headers)
             request = Request(url, data=json.dumps(payload).encode(), headers=request_headers)
-            context = ssl.create_default_context()
+            context = ssl_context()
             with urlopen(request, timeout=timeout_seconds, context=context) as response:
                 content_type = response.headers.get_content_charset() or "utf-8"
                 return json.loads(response.read().decode(content_type, errors="replace"))

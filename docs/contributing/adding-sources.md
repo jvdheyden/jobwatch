@@ -84,6 +84,12 @@ When testing migrated providers, patch `discover.http.fetch_text`,
 `discover.http.fetch_json`, or `discover.http.post_json`. Unmigrated legacy
 handlers may still be patched through `discover_jobs.*` until they move.
 
+If a site fails with `CERTIFICATE_VERIFY_FAILED: unable to get local issuer
+certificate` but opens in a browser, it probably omits an intermediate CA from its
+TLS chain. Add that public intermediate (from the leaf's AIA "CA Issuers" URL) to
+`scripts/discover/missing_intermediates.pem` with its name, source URL and
+SHA-256 fingerprint; never disable verification.
+
 ## Source onboarding
 
 Select the official URL and best supported mode using
