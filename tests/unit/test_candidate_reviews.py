@@ -136,31 +136,42 @@ def test_thales_page_token_is_ignored_but_role_edits_reopen_review(tmp_path, mon
     assert next_token not in edited["description"]
 
 
-def test_infineon_html_work_arrangement_change_reopens_review(tmp_path, monkeypatch):
+@pytest.mark.parametrize("changed_section", ["unstructured", "work_arrangement", "preferred_qualifications"])
+def test_infineon_html_posting_changes_reopen_review(tmp_path, monkeypatch, changed_section):
     source = SourceConfig("Infineon", "https://jobs.infineon.com/careers", "infineon_api", None, "every_run")
     monkeypatch.setattr(http, "fetch_json", lambda *_: {"data": {"count": 1, "positions": [{
         "id": 123, "name": "Security Engineer", "positionUrl": "/careers/job/123",
     }]}})
 
-    def discover(arrangement):
-        monkeypatch.setattr(http, "fetch_text", lambda *_: (
-            f"<p>Design access controls and review design proposals.</p><p>{arrangement}</p>"
-            "<h2>Qualifications</h2><p>German C1.</p>"
-        ))
+    def discover(arrangement, preferred):
+        body = f"<p>{arrangement}</p>"
+        if changed_section != "unstructured":
+            body += "<h2>Responsibilities</h2>"
+        body += "<p>Design access controls and review design proposals.</p><h2>Qualifications</h2><p>German C1.</p>"
+        if changed_section == "preferred_qualifications":
+            body += f"<h2>Preferred Qualifications</h2><p>{preferred}</p>"
+        monkeypatch.setattr(http, "fetch_text", lambda *_: body)
         coverage = discover_infineon_api(source, ["security"], timeout_seconds=5)
         [candidate] = coverage.candidates
         return asdict(candidate)
 
-    first, fingerprint = prepare_review(tmp_path, [discover("Work on site five days a week.")])
+    initial = ("Work on site five days a week.", "Experience reviewing privacy policies.")
+    first, fingerprint = prepare_review(tmp_path, [discover(*initial)])
     acknowledge(tmp_path, first, fingerprint)
-    unchanged, _ = prepare_review(tmp_path, [discover("Work on site five days a week.")])
+    unchanged, _ = prepare_review(tmp_path, [discover(*initial)])
     assert queued(unchanged) == []
 
-    second, _ = prepare_review(tmp_path, [discover("This role is fully remote.")])
+    if changed_section == "preferred_qualifications":
+        updated_text = "Experience reviewing software architecture."
+        updated = (initial[0], updated_text)
+    else:
+        updated_text = "This role is fully remote."
+        updated = (updated_text, initial[1])
+    second, _ = prepare_review(tmp_path, [discover(*updated)])
     [changed] = queued(second)
     assert changed["candidate_id"] == queued(first)[0]["candidate_id"]
     assert "Design access controls" in changed["description"]
-    assert "This role is fully remote." in changed["description"]
+    assert updated_text in changed["description"]
     assert "German C1." in changed["description"]
 
 
