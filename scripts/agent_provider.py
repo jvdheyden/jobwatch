@@ -39,7 +39,7 @@ ROLE_MODEL_TIERS = {
 
 # Keep concrete Codex model IDs here. Claude and Gemini resolve their own aliases.
 TIER_MODELS = {
-    "frontier-latest": {"codex": "gpt-6.2-astra", "claude": "opus", "gemini": "pro"},
+    "frontier-latest": {"codex": "gpt-6.3-astra", "claude": "opus", "gemini": "pro"},
     "workhorse-latest": {"codex": "gpt-6.2-sol", "claude": "sonnet", "gemini": "flash"},
     "cheapo-latest": {"codex": "gpt-6-luna", "claude": "haiku", "gemini": "flash-lite"},
 }
