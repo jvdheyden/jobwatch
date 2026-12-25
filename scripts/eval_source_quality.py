@@ -16,6 +16,7 @@ from runtime_env import RuntimeEnvError, apply_runtime_env
 from source_quality import (
     DEFAULT_REVIEW_TIMEOUT_SECONDS,
     build_integration_ticket,
+    canary_verification,
     generated_at,
     infer_integration_test_hint,
     load_source_coverage,
@@ -234,15 +235,25 @@ def main() -> int:
         canary_title=args.canary_title,
         canary_url=args.canary_url,
     )
-    final_status = "pass"
-    if deterministic["verification"] == "inconclusive" or reviewed_coverage["status"] == "inconclusive":
-        final_status = "inconclusive"
+    browser_detail_inconclusive = not reviewed_coverage["usable"] and any(
+        check["name"] == "browser_fallback_quality" and check["status"] == "warn"
+        for check in deterministic["checks"]
+    )
+    detail_inconclusive = browser_detail_inconclusive or reviewed_coverage["status"] == "inconclusive"
     if integration_ticket:
+        verification = "failed"
+        quality_level = "configured"
         final_status = "integration_needed"
-    if (integration_ticket and deterministic["confidence"] == "failed" and reviewer.get("status") == "blocked"
-            and not deterministic["description_coverage"]["demonstrated_omissions"]
-            and integration_ticket["failing_checks"] != ["execution_complete"]):
-        final_status = "blocked"
+        if (reviewer.get("status") == "blocked"
+                and not deterministic["description_coverage"]["demonstrated_omissions"]
+                and integration_ticket["failing_checks"] != ["execution_complete"]):
+            final_status = "blocked"
+    else:
+        verification = "inconclusive" if detail_inconclusive else canary_verification(deterministic["canary_results"])
+        quality_level = "configured" if detail_inconclusive else "basic_support"
+        if verification == "independently_verified":
+            quality_level = verification
+        final_status = "inconclusive" if verification == "inconclusive" else "pass"
 
     payload = {
         "schema_version": 1,
@@ -254,11 +265,8 @@ def main() -> int:
         "canary": {"title": args.canary_title, "url": args.canary_url},
         "canary_review": canary_review,
         "canaries": resolved,
-        "verification": "inconclusive" if final_status == "inconclusive" else deterministic["verification"],
-        "quality_level": (
-            "configured" if integration_ticket or reviewed_coverage["status"] == "inconclusive"
-            else deterministic["quality_level"]
-        ),
+        "verification": verification,
+        "quality_level": quality_level,
         "deterministic": deterministic,
         "reviewed_description_coverage": reviewed_coverage,
         "reviewer": reviewer,
