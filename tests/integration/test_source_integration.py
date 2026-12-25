@@ -997,9 +997,14 @@ PROVIDER
         assert source["candidates"][3]["url"] in summary["attempts"][-1]["error"]
 
 
-@pytest.mark.parametrize("keep_flagged", [False, True], ids=["drops-flagged", "repairs-flagged"])
+@pytest.mark.parametrize(
+    "keep_flagged, verdict",
+    [pytest.param(False, "missing_detail", id="drops-flagged"),
+     pytest.param(True, "missing_detail", id="repairs-flagged"),
+     pytest.param(True, "uncertain", id="unverified-omission")],
+)
 def test_description_repair_verifies_reviewer_flagged_posting(
-    tmp_job_agent_root, run_cmd, repo_root, keep_flagged,
+    tmp_job_agent_root, run_cmd, repo_root, keep_flagged, verdict,
 ):
     root = tmp_job_agent_root
     artifact = root / "discovery.json"
@@ -1007,9 +1012,12 @@ def test_description_repair_verifies_reviewer_flagged_posting(
     payload = json.loads(artifact.read_text())
     [source] = payload["sources"]
     [healthy] = source["candidates"]
+    excerpt = "Maintain network infrastructure across regional offices."
     flagged = {
         **healthy, "title": "Network Engineer", "url": "https://jobs.example.com/jobs/456",
-        "alternate_url": "https://jobs.example.com/apply/456", "description": "",
+        "alternate_url": "https://jobs.example.com/apply/456",
+        "description": "Advise department heads on network governance.",
+        "notes": excerpt,
     }
     source.update(candidates=[flagged, healthy], enumerated_jobs=2, matched_jobs=2)
     artifact.write_text(json.dumps(payload))
@@ -1017,18 +1025,27 @@ def test_description_repair_verifies_reviewer_flagged_posting(
     provider.write_text("def populate_descriptions(candidates):\n    return candidates\n")
 
     reviewer = root / "reviewer.sh"
+    alternate_url = f'{flagged["alternate_url"]}/?utm_source=review#details'
+    review = {
+        "defects": [
+            {"type": "partial_description", "severity": "major", "candidate_url": alternate_url},
+            {"type": "partial_description", "severity": "blocking", "candidate_url": "https://jobs.example.com/jobs/999"},
+        ],
+        "description_verdicts": [{
+            "candidate_url": alternate_url if verdict == "missing_detail" else flagged["url"],
+            "verdict": verdict,
+            "excerpt": excerpt if verdict == "missing_detail" else "",
+        }],
+    }
     reviewer.write_text(
-        """#!/bin/bash
+        f"""#!/bin/bash
 set -eu
 cat >/dev/null
 if [[ -e repaired.marker ]]; then
-    echo '{"defects":[]}'
+    echo '{{"defects":[]}}'
 else
     cat <<'JSON'
-{"defects":[
-  {"type":"partial_description","severity":"major","candidate_url":"https://jobs.example.com/apply/456/?utm_source=review#details","observed":"The saved description is empty.","expected":"The official posting describes maintaining network infrastructure."},
-  {"type":"partial_description","severity":"blocking","candidate_url":"https://jobs.example.com/jobs/999","observed":"Unmatched URL."}
-]}
+{json.dumps(review)}
 JSON
 fi
 """
@@ -1055,13 +1072,21 @@ PROVIDER
 
     result = run_cmd(
         *description_loop_command(root, repo_root, artifact, coder, reviewer="force"),
-        "--reviewer-bin", str(reviewer), "--max-attempts", "1", cwd=root,
+        "--reviewer-bin", str(reviewer), "--max-attempts", "1", "--min-detail-fraction", "1", cwd=root,
         env={**os.environ, "JOB_AGENT_ROOT": str(root)},
     )
+    summary = json.loads((root / "summary.json").read_text())
+    if verdict == "uncertain":
+        assert result.returncode == 1
+        assert summary["final_status"] == "inconclusive"
+        assert not summary["attempts"][0]["coding_invoked"]
+        assert not (root / "repaired.marker").exists()
+        return
     before = json.loads((root / "before.json").read_text())
     assert before["integration_ticket"]["failure_mode"] == "missing_detail"
     assert before["deterministic"]["description_coverage"]["affected_postings"] == []
-    summary = json.loads((root / "summary.json").read_text())
+    [defect] = before["integration_ticket"]["reviewer_defects"]
+    assert defect["candidate_url"] == flagged["url"]
     assert summary["final_status"] == ("pass" if keep_flagged else "inconclusive")
     assert result.returncode == (0 if keep_flagged else 1)
     [fresh_source] = json.loads(Path(summary["active_artifact_path"]).read_text())["sources"]
