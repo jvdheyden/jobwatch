@@ -255,7 +255,10 @@ def main() -> int:
         "canary_review": canary_review,
         "canaries": resolved,
         "verification": "inconclusive" if final_status == "inconclusive" else deterministic["verification"],
-        "quality_level": "configured" if integration_ticket or final_status == "inconclusive" else deterministic["quality_level"],
+        "quality_level": (
+            "configured" if integration_ticket or reviewed_coverage["status"] == "inconclusive"
+            else deterministic["quality_level"]
+        ),
         "deterministic": deterministic,
         "reviewed_description_coverage": reviewed_coverage,
         "reviewer": reviewer,
