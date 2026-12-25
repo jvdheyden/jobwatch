@@ -202,11 +202,8 @@ def extract_eightfold_detail_sections(content: str) -> dict[str, str]:
         EIGHTFOLD_DETAIL_STOP_HEADINGS,
         ignored_lines=EIGHTFOLD_DETAIL_IGNORED_LINES,
     )
-    # A partial section or marker snippet can miss role text elsewhere on the
-    # page. Use the same visible body as discovery's HTML fallback in that case.
-    description = ""
-    if not (tasks and qualifications):
-        description = detail_text if from_json_ld else helpers.visible_text_from_html(content)
+    # Keep unstructured JobPosting text when the section parser cannot split it.
+    description = detail_text if not (tasks and qualifications) else ""
     if not tasks:
         tasks = helpers.extract_visible_text_marker_snippet(
             detail_text,
@@ -235,7 +232,11 @@ def extract_eightfold_detail_sections(content: str) -> dict[str, str]:
         "qualifications": qualifications,
         "compensation": compensation,
     }
-    sections["description"] = description or " ".join(part for part in sections.values() if part)
+    if from_json_ld:
+        sections["description"] = description or " ".join(part for part in sections.values() if part)
+    else:
+        # Section headings do not delimit all relevant HTML posting text.
+        sections["description"] = helpers.visible_text_from_html(content)
     return sections
 
 
