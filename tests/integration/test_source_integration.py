@@ -837,7 +837,8 @@ def test_description_loop_reevaluates_provider_edit_and_preserves_floor(
     body = candidate["description"]
     candidate.update(description="", notes=body)
     source["candidates"].append({
-        **candidate, "title": "Systems Engineer", "url": "https://jobs.example.com/jobs/456", "notes": "",
+        **candidate, "title": "Systems Engineer", "url": "https://jobs.example.com/jobs/456",
+        "notes": "Tasks: Develop secure data pipelines for public infrastructure.",
     })
     artifact.write_text(json.dumps(payload))
     provider = write_description_discovery_stub(root, repo_root, artifact)
@@ -887,11 +888,15 @@ fi
     attempts = summary["attempts"]
     assert [attempt["eval_final_status"] for attempt in attempts] == ["integration_needed"] * 3 + ["pass"]
     assert "outside an unusable description" in attempts[1]["integration_ticket_summary"]
-    assert "Reviewed minimum fraction is 1.0" in attempts[2]["integration_ticket_summary"]
+    assert "outside an unusable description" in attempts[2]["integration_ticket_summary"]
     assert "set_candidate_description" in (root / "prompt.txt").read_text()
     [fresh_source] = json.loads(Path(summary["active_artifact_path"]).read_text())["sources"]
     assert [item["url"] for item in fresh_source["candidates"]] == [item["url"] for item in source["candidates"]]
     assert all(item["description"] for item in fresh_source["candidates"])
+    detail_check = next(check for check in summary["final_eval"]["deterministic"]["checks"]
+                        if check["name"] == "detail_coverage")
+    assert detail_check["status"] == "pass"
+    assert "Reviewed minimum fraction is 1.0" in detail_check["details"]
 
 
 @pytest.mark.parametrize(

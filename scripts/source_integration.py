@@ -1073,9 +1073,10 @@ def main() -> int:
                 attempt_record["error"] = "Rediscovery produced no candidates to verify the description repair."
             elif description_targets:
                 _, fresh_source = load_source_coverage(active_artifact_path, args.source)
+                reviewed_urls = set(eval_payload.get("reviewed_description_coverage", {}).get("confirmed_urls", []))
                 usable_candidates = [
                     candidate for candidate in fresh_source["candidates"]
-                    if description_status(candidate.get("description")) == "usable"
+                    if candidate.get("url") in reviewed_urls or description_status(candidate.get("description")) == "usable"
                 ]
                 unverified = [
                     target["url"] or target["posting_id"] or "(unknown posting)"
