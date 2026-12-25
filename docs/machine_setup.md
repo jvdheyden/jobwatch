@@ -76,7 +76,7 @@ provider configuration.
 
 | Tier | Intended use | Codex | Claude | Gemini |
 | --- | --- | --- | --- | --- |
-| `frontier-latest` | Difficult evaluations and reviews | `gpt-6.2-astra` | `opus` | `pro` |
+| `frontier-latest` | Difficult evaluations and reviews | `gpt-6.3-astra` | `opus` | `pro` |
 | `workhorse-latest` | Coding, research, and general agent work | `gpt-6.2-sol` | `sonnet` | `flash` |
 | `cheapo-latest` | Inexpensive, tightly constrained work | `gpt-6-luna` | `haiku` | `flash-lite` |
 
@@ -129,14 +129,17 @@ does not retry with a different model or provider.
 
 #### CLI compatibility and updates
 
-Verified offline with Codex CLI 0.170.0, Claude Code 2.1.121, and Gemini CLI
-0.39.1. The Codex client's cached catalog listed all three IDs with the default
-efforts above. Claude's CLI exposes `--model` and `--effort`, and Gemini's
-installed CLI recognizes the three aliases through `--model`. Provider and
-account settings affect alias targets, effort support, and native routing.
-See the [Codex model selection guide](https://developers.openai.com/api/docs/guides/model-selection),
-[Claude Code model configuration](https://code.claude.com/docs/en/model-config),
-and [Gemini CLI model reference](https://geminicli.com/docs/cli/cli-reference/#model-selection).
+- **Codex CLI 0.180.0.** The cached catalog lists the three model IDs in the
+  table and supports the configured role efforts. [Codex model selection guide](https://developers.openai.com/api/docs/guides/model-selection)
+- **Claude Code 2.1.329.** Jobwatch requests `opus` for frontier reviews.
+  On the Anthropic API, this CLI version maps `opus`, `sonnet`, and `haiku`
+  to their 5.5 models by default. To select Fable for reviews, set
+  `JOB_AGENT_CLAUDE_REVIEWER_MODEL=fable`. Depending on the plan, unattended
+  Fable runs can consume usage credits. [Claude Code model configuration](https://code.claude.com/docs/en/model-config)
+- **Gemini CLI 0.70.0.** The CLI resolves `pro`, `flash`, and `flash-lite`
+  according to account access and rollout settings. For example, its resolver
+  can select Gemini 3.8 Flash and 3.5 Flash-Lite when the corresponding
+  rollouts are active. [Gemini CLI model selection](https://geminicli.com/docs/cli/model/)
 
 When new Codex families are available, update the Codex entries in
 `TIER_MODELS` in [`scripts/agent_provider.py`](../scripts/agent_provider.py).

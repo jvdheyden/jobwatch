@@ -29,7 +29,7 @@ def test_default_model_tier_and_reasoning_by_role(provider, role, tier, effort):
 @pytest.mark.parametrize(
     ("provider", "frontier", "workhorse", "cheapo"),
     [
-        ("codex", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-luna"),
+        ("codex", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"),
         ("claude", "opus", "sonnet", "haiku"),
         ("gemini", "pro", "flash", "flash-lite"),
     ],

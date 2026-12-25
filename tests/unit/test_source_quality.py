@@ -725,7 +725,7 @@ def test_build_reviewer_context_includes_canary_candidate_outside_cap():
 @pytest.mark.parametrize(
     ("provider", "expected_args"),
     [
-        ("codex", ["--search", "-a", "never", "exec", "-m", "gpt-6.2-astra",
+        ("codex", ["--search", "-a", "never", "exec", "-m", "gpt-6.3-astra",
                    "-c", 'model_reasoning_effort="high"', "-C", "/tmp/jobwatch", "-s", "read-only", "-"]),
         ("claude", ["-p", "--no-session-persistence", "--model", "opus", "--effort", "high",
                     "--output-format", "text", "--permission-mode", "acceptEdits",
