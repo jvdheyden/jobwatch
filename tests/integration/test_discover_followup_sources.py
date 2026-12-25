@@ -426,6 +426,57 @@ def test_discover_infineon_api_enriches_kept_candidates_from_detail_pages(monkey
     assert "recruitment team" not in architect["notes"]
 
 
+@pytest.mark.parametrize("final_page", ["complete", "empty", "repeated", "error"])
+def test_infineon_checks_past_page_ten_and_reports_early_termination(monkeypatch, final_page):
+    source = discover_jobs.SourceConfig(
+        source="Infineon", url="https://jobs.infineon.com/careers",
+        discovery_mode="infineon_api", cadence_group="daily", last_checked=None,
+    )
+    offsets = []
+    detail_requests = []
+
+    def search(url, timeout):
+        offset = int(parse_qs(urlparse(url).query)["start"][0])
+        offsets.append(offset)
+        if offset == 100 and final_page == "error":
+            raise TimeoutError
+        ids = range(offset + 1, min(offset + 11, 103))
+        if offset == 100 and final_page == "empty":
+            ids = []
+        if offset == 100 and final_page == "repeated":
+            ids = range(91, 101)
+        return {"data": {"count": 102, "positions": [
+            {"id": job_id, "name": "Engineering Intern", "positionUrl": f"/careers/job/{job_id}"}
+            for job_id in ids
+        ]}}
+
+    def detail(url, timeout):
+        job_id = int(url.rsplit("/", 1)[-1])
+        detail_requests.append(job_id)
+        body = "Study cryptography for secure hardware." if job_id == 101 else "Maintain laboratory equipment."
+        return f"<h2>Responsibilities</h2><p>{body}</p>"
+
+    monkeypatch.setattr(discover_http, "fetch_json", search)
+    monkeypatch.setattr(discover_http, "fetch_text", detail)
+    coverage = discover_jobs.discover_infineon_api(source, ["cryptography"], timeout_seconds=5)
+
+    assert offsets == list(range(0, 101, 10))
+    expected_count = 102 if final_page == "complete" else 100
+    assert detail_requests == list(range(1, expected_count + 1))
+    assert f"{expected_count} of 102" in coverage.result_pages_scanned
+    assert coverage.enumerated_jobs == expected_count
+    if final_page == "complete":
+        assert coverage.status == "complete"
+        [job] = coverage.candidates
+        assert job.posting_id == "101"
+        assert job.description == "Study cryptography for secure hardware."
+    else:
+        assert coverage.status == "partial"
+        assert not coverage.candidates
+        reason = {"empty": "empty page", "repeated": "no progress", "error": "Errored terms"}[final_page]
+        assert any(reason in limitation for limitation in coverage.limitations)
+
+
 def test_extract_eightfold_detail_sections_prefers_jobposting_json_ld():
     html = """
     <html><head>
