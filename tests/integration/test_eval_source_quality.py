@@ -378,3 +378,53 @@ def test_browser_eval_defers_acceptance_without_verifiable_descriptions(
     detail = payload["deterministic"]["description_coverage"]
     assert detail["usable"] == detail["demonstrated_omissions"] == 0
     assert detail["sampled_pages_unavailable"] == 1
+
+
+@pytest.mark.parametrize(
+    "source_status, review_status, verdict, expected_status, expected_mode, reviewed_count",
+    [
+        ("partial", "completed", "usable", "integration_needed", "validator_failure", 2),
+        ("complete", "completed", "usable", "pass", None, 2),
+        ("complete", "blocked", None, "inconclusive", None, 1),
+        ("partial", "blocked", None, "integration_needed", "validator_failure", 1),
+        ("complete", "completed", "uncertain", "inconclusive", None, 1),
+    ],
+)
+def test_eval_routes_ambiguous_description_floor(
+    tmp_path, monkeypatch, source_status, review_status, verdict, expected_status, expected_mode, reviewed_count,
+):
+    source_url = "https://jobs.example.com/careers"
+    candidates = [
+        {
+            "title": "Privacy Specialist", "employer": "Example", "url": f"{source_url}/{index}",
+            "source_url": source_url, "location": "Berlin", "description": body,
+        }
+        for index, body in enumerate([
+            "Responsibilities: Maintain the privacy risk register.",
+            "Advise department heads on privacy governance and prepare impact assessments.",
+        ])
+    ]
+    source = {
+        "source": "Example", "source_url": source_url, "discovery_mode": "infineon_api",
+        "status": source_status, "enumerated_jobs": 2, "candidates": candidates,
+        "limitations": ["Search reached page cap"] if source_status == "partial" else [],
+    }
+    artifact = tmp_path / "discovery.json"
+    artifact.write_text(json.dumps({"sources": [source]}))
+    output = tmp_path / "eval.json"
+    review = {"status": review_status, "defects": [{"type": "duplication", "severity": "minor"}]}
+    if verdict:
+        review["description_verdicts"] = [{"candidate_url": candidates[1]["url"], "verdict": verdict}]
+    monkeypatch.setenv("JOB_AGENT_ROOT", str(tmp_path))
+    monkeypatch.setattr(eval_source_quality, "review_source_with_llm", Mock(return_value=review))
+    monkeypatch.setattr(sys, "argv", [
+        "eval_source_quality.py", "--track", "demo", "--source", "Example", "--today", "2026-11-21",
+        "--artifact-path", str(artifact), "--output", str(output), "--min-detail-fraction", "1",
+    ])
+
+    assert eval_source_quality.main() == (0 if expected_status == "pass" else 1)
+    payload = json.loads(output.read_text())
+    assert payload["deterministic"]["description_coverage"]["usable"] == 1
+    assert payload["reviewed_description_coverage"]["usable"] == reviewed_count
+    assert payload["final_status"] == expected_status
+    assert (payload["integration_ticket"] or {}).get("failure_mode") == expected_mode

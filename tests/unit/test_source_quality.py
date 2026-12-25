@@ -1126,3 +1126,32 @@ def test_uncertain_saved_prose_is_reviewed_without_an_omission(opening, notes):
         ambiguous_description_urls=detail["ambiguous_urls"],
     )
     assert context["source"]["ambiguous_description_urls"] == [candidate["url"]]
+@pytest.mark.parametrize(
+    "verdict, excerpt, expected",
+    [
+        ("usable", "Advise department heads on privacy governance", "usable"),
+        ("usable", "Lead the incident response team", None),
+        ("missing_detail", "Advise department heads on privacy governance", None),
+        ("missing_detail", "Maintain a register of processing activities", "missing_detail"),
+        ("missing_detail", "Write reports for the board", None),
+        ("uncertain", "", "uncertain"),
+    ],
+)
+def test_review_description_verdicts_checks_quoted_evidence(verdict, excerpt, expected):
+    url = "https://jobs.example.com/careers/1"
+    context = {
+        "source": {
+            "ambiguous_description_urls": [url],
+            "candidates": [{
+                "url": url, "description": "Advise department heads on privacy governance.",
+                "notes": "Tasks: Maintain a register of processing activities.",
+            }],
+        },
+        "raw_samples": [],
+    }
+    verdicts, defects = source_quality.review_description_verdicts(context, [
+        {"candidate_url": f"{url}/unsampled", "verdict": verdict, "excerpt": excerpt},
+        {"candidate_url": url, "verdict": verdict, "excerpt": excerpt},
+    ])
+    assert [item["verdict"] for item in verdicts] == ([expected] if expected else [])
+    assert [item["candidate_url"] for item in defects] == ([url] if expected == "missing_detail" else [])

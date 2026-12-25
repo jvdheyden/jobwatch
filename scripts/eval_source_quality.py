@@ -19,6 +19,7 @@ from source_quality import (
     generated_at,
     infer_integration_test_hint,
     load_source_coverage,
+    reviewed_description_coverage,
     review_source_with_llm,
     source_slug,
     validate_source_coverage,
@@ -224,6 +225,7 @@ def main() -> int:
         print(json.dumps(payload, indent=2))
         return 1
 
+    reviewed_coverage = reviewed_description_coverage(deterministic, reviewer, args.min_detail_fraction)
     integration_ticket = build_integration_ticket(
         args.track,
         source,
@@ -232,11 +234,14 @@ def main() -> int:
         canary_title=args.canary_title,
         canary_url=args.canary_url,
     )
-    final_status = "inconclusive" if deterministic["verification"] == "inconclusive" else "pass"
+    final_status = "pass"
+    if deterministic["verification"] == "inconclusive" or reviewed_coverage["status"] == "inconclusive":
+        final_status = "inconclusive"
     if integration_ticket:
         final_status = "integration_needed"
-    if (deterministic["confidence"] == "failed" and reviewer.get("status") == "blocked"
-            and not deterministic["description_coverage"]["demonstrated_omissions"]):
+    if (integration_ticket and deterministic["confidence"] == "failed" and reviewer.get("status") == "blocked"
+            and not deterministic["description_coverage"]["demonstrated_omissions"]
+            and integration_ticket["failing_checks"] != ["execution_complete"]):
         final_status = "blocked"
 
     payload = {
@@ -249,9 +254,10 @@ def main() -> int:
         "canary": {"title": args.canary_title, "url": args.canary_url},
         "canary_review": canary_review,
         "canaries": resolved,
-        "verification": deterministic["verification"],
-        "quality_level": "configured" if integration_ticket else deterministic["quality_level"],
+        "verification": "inconclusive" if final_status == "inconclusive" else deterministic["verification"],
+        "quality_level": "configured" if integration_ticket or final_status == "inconclusive" else deterministic["quality_level"],
         "deterministic": deterministic,
+        "reviewed_description_coverage": reviewed_coverage,
         "reviewer": reviewer,
         "final_status": final_status,
         "integration_ticket": integration_ticket,
