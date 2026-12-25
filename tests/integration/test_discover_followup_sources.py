@@ -426,7 +426,7 @@ def test_discover_infineon_api_enriches_kept_candidates_from_detail_pages(monkey
     assert "recruitment team" not in architect["notes"]
 
 
-@pytest.mark.parametrize("final_page", ["complete", "empty", "repeated", "error"])
+@pytest.mark.parametrize("final_page", ["complete", "empty", "empty_zero_count", "repeated", "error"])
 def test_infineon_checks_past_page_ten_and_reports_early_termination(monkeypatch, final_page):
     source = discover_jobs.SourceConfig(
         source="Infineon", url="https://jobs.infineon.com/careers",
@@ -440,6 +440,8 @@ def test_infineon_checks_past_page_ten_and_reports_early_termination(monkeypatch
         offsets.append(offset)
         if offset == 100 and final_page == "error":
             raise TimeoutError
+        if offset == 100 and final_page == "empty_zero_count":
+            return {"data": {"count": 0, "positions": []}}
         ids = range(offset + 1, min(offset + 11, 103))
         if offset == 100 and final_page == "empty":
             ids = []
@@ -469,12 +471,59 @@ def test_infineon_checks_past_page_ten_and_reports_early_termination(monkeypatch
         assert coverage.status == "complete"
         [job] = coverage.candidates
         assert job.posting_id == "101"
-        assert job.description == "Study cryptography for secure hardware."
+        assert "Study cryptography for secure hardware." in job.description
     else:
         assert coverage.status == "partial"
         assert not coverage.candidates
-        reason = {"empty": "empty page", "repeated": "no progress", "error": "Errored terms"}[final_page]
+        reason = {
+            "empty": "empty page", "empty_zero_count": "empty page",
+            "repeated": "no progress", "error": "Errored terms",
+        }[final_page]
         assert any(reason in limitation for limitation in coverage.limitations)
+
+
+def test_infineon_admits_url_only_and_untruncated_detail_matches(monkeypatch):
+    source = discover_jobs.SourceConfig("Infineon", "https://jobs.infineon.com/careers", "infineon_api", None, "every_run")
+    fetched = []
+
+    def search(url, timeout):
+        term = parse_qs(urlparse(url).query)["query"][0]
+        url_only = {"name": "Engineering Intern", "positionUrl": "/careers/job/451"}
+        if term == "privacy":
+            return {"data": {"count": 1, "positions": [{
+                **url_only, "positionUrl": "https://jobs.infineon.com/careers/job/451/#details",
+            }]}}
+        return {"data": {"count": 2, "positions": [
+            url_only, {"id": 452, "name": "Engineering Intern", "positionUrl": "/careers/job/452"},
+        ]}}
+
+    def detail(url, timeout):
+        fetched.append(url)
+        if url.endswith("/451"):
+            return "<h2>Responsibilities</h2><p>Review privacy impact assessments.</p>"
+        return (
+            "<h2>Responsibilities</h2><p>" + "Maintain test fixtures and document results. " * 120
+            + "Apply cryptography to embedded devices.</p>"
+        )
+
+    monkeypatch.setattr(discover_http, "fetch_json", search)
+    monkeypatch.setattr(discover_http, "fetch_text", detail)
+    coverage = discover_jobs.discover_infineon_api(source, ["Cryptography", "privacy"], timeout_seconds=5)
+
+    assert coverage.status == "complete"
+    assert coverage.enumerated_jobs == 2
+    assert fetched == [
+        "https://jobs.infineon.com/careers/job/451", "https://jobs.infineon.com/careers/job/452",
+    ]
+    assert coverage.direct_job_pages_opened == 2
+    url_only, late_match = coverage.candidates
+    assert url_only.posting_id == ""
+    assert url_only.matched_terms == ["privacy"]
+    assert "Review privacy impact assessments." in url_only.description
+    assert late_match.posting_id == "452"
+    assert late_match.matched_terms == ["Cryptography"]
+    assert late_match.description_truncated
+    assert "cryptography" not in late_match.description
 
 
 def test_extract_eightfold_detail_sections_prefers_jobposting_json_ld():
