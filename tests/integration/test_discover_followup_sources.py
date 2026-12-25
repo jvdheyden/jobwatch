@@ -109,7 +109,7 @@ def test_discover_greenhouse_api_builds_consensys_board_job_url(monkeypatch):
     assert coverage.candidates[0].url == "https://job-boards.greenhouse.io/consensys/jobs/7821125"
 
 
-def test_discover_workday_api_posts_search_terms_and_builds_detail_urls(monkeypatch):
+def test_discover_workday_api_lists_board_and_builds_detail_urls(monkeypatch):
     source = discover_jobs.SourceConfig(
         source="Example Workday",
         url="https://example.wd1.myworkdayjobs.com/Example",
@@ -120,7 +120,7 @@ def test_discover_workday_api_posts_search_terms_and_builds_detail_urls(monkeypa
 
     def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None):
         assert url == "https://example.wd1.myworkdayjobs.com/wday/cxs/example/Example/jobs"
-        assert payload == {"limit": 20, "offset": 0, "searchText": "security"}
+        assert payload == {"limit": 20, "offset": 0, "searchText": ""}
         assert headers == {"Referer": source.url}
         return {
             "total": 1,

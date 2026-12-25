@@ -5,10 +5,23 @@ Supported discovery modes:
 
 Expected source URL shape:
 - `https://<tenant>.wd*.myworkdayjobs.com/<site>`
+
+On the boards observed so far, Workday search ranks fuzzily and each term returns
+much of the same board. The provider therefore lists the whole board once when
+that is cheap enough and only searches term by term on large boards. Terms are
+always matched locally.
+
+Workday's bot protection may refuse requests with HTTP 429. Refused pages are
+retried once after the rest of the scan and reported when still missing. A run
+of refusals pauses the scan; it ends when a pause did not help. Term searches take
+turns page by page, so an early end still leaves every term's best-ranked results.
 """
 
 from __future__ import annotations
 
+import time
+from dataclasses import dataclass, field
+from urllib.error import HTTPError
 from urllib.parse import urlparse
 
 from discover import helpers, http
@@ -17,6 +30,14 @@ from discover.registry import SourceAdapter
 
 
 WORKDAY_RESULTS_PAGE_SIZE = 20
+# List the whole board instead of searching per term up to this many pages.
+WORKDAY_BOARD_PAGES_PER_TERM = 3
+WORKDAY_MAX_BOARD_PAGES = 50
+# After this many failed pages in a row, pause; end the scan if that did not help.
+WORKDAY_MAX_CONSECUTIVE_FAILURES = 5
+WORKDAY_PAUSE_SECONDS = 30
+WORKDAY_MAX_PAUSES = 3
+WORKDAY_MAX_NAMED_TERMS = 5
 WORKDAY_TASK_HEADINGS = (
     "Responsibilities",
     "Key Responsibilities",
@@ -148,6 +169,176 @@ def fetch_workday_job_detail(source_url: str, external_path: str, timeout_second
     return info if isinstance(info, dict) else {}
 
 
+def describe_workday_error(exc: Exception) -> str:
+    if isinstance(exc, HTTPError):
+        challenged = exc.headers is not None and exc.headers.get("Cf-Mitigated") == "challenge"
+        return f"HTTP {exc.code}" + (" bot-protection challenge" if challenged else "")
+    return f"{type(exc).__name__}: {exc}"
+
+
+def is_temporary_workday_error(exc: Exception) -> bool:
+    if isinstance(exc, HTTPError):
+        return exc.code == 429 or exc.code >= 500
+    return isinstance(exc, OSError)
+
+
+@dataclass
+class WorkdayListing:
+    """Scan state of one search; an empty query lists the whole board."""
+
+    query: str
+    total: int = 0
+    pages: int = 0
+    pending: list[int] = field(default_factory=lambda: [0])
+    failed: list[int] = field(default_factory=list)
+    ids: set[str] = field(default_factory=set)
+    page_signatures: set[str] = field(default_factory=set)
+    error: str = ""
+
+    @property
+    def label(self) -> str:
+        return self.query or "all jobs"
+
+    @property
+    def incomplete(self) -> bool:
+        return bool(self.failed or self.pending) or len(self.ids) < self.total
+
+    def requeue_failed(self) -> None:
+        self.pending.extend(self.failed)
+        self.failed.clear()
+
+
+class WorkdayBoardScan:
+    """Pages through Workday listings and collects postings by external path."""
+
+    def __init__(self, endpoint: str, source_url: str, timeout_seconds: int) -> None:
+        self.endpoint = endpoint
+        self.source_url = source_url
+        self.timeout_seconds = timeout_seconds
+        self.postings: dict[str, tuple[dict, str]] = {}
+        self.pages = 0
+        self.consecutive_failures = 0
+        self.pauses = 0
+        self.paused_since_success = False
+        self.stopped = False
+
+    def scan(self, listing: WorkdayListing, max_requests: int | None = None) -> None:
+        """Request the listing's pending pages; a failed page never hides the ones after it."""
+        requests = 0
+        while listing.pending and not self.stopped and (max_requests is None or requests < max_requests):
+            requests += 1
+            offset = listing.pending.pop(0)
+            payload = {"limit": WORKDAY_RESULTS_PAGE_SIZE, "offset": offset, "searchText": listing.query}
+            try:
+                response = http.post_json(
+                    self.endpoint, payload, self.timeout_seconds, headers={"Referer": self.source_url}
+                )
+                self._read_page(listing, offset, response)
+            except Exception as exc:
+                listing.error = describe_workday_error(exc)
+                listing.failed.append(offset)
+                self._count_failure(exc)
+            else:
+                self.consecutive_failures = 0
+                self.paused_since_success = False
+
+    def _count_failure(self, exc: Exception) -> None:
+        self.consecutive_failures += 1
+        if self.consecutive_failures < WORKDAY_MAX_CONSECUTIVE_FAILURES:
+            return
+        if self.paused_since_success or self.pauses >= WORKDAY_MAX_PAUSES or not is_temporary_workday_error(exc):
+            self.stopped = True
+            return
+        self.pauses += 1
+        self.paused_since_success = True
+        self.consecutive_failures = 0
+        time.sleep(WORKDAY_PAUSE_SECONDS)
+
+    def resume(self) -> None:
+        """Allow requests after a stop, ending again at the next run of failures."""
+        self.stopped = False
+        self.consecutive_failures = 0
+
+    def _read_page(self, listing: WorkdayListing, offset: int, response: object) -> None:
+        if not isinstance(response, dict) or not isinstance(response.get("jobPostings"), list):
+            raise ValueError("Workday response is missing the jobPostings list")
+        postings = response["jobPostings"]
+        if not listing.total:
+            # Workday only reports the total on the first page.
+            listing.total = int(response.get("total", 0) or 0)
+            listing.pending.extend(range(offset + WORKDAY_RESULTS_PAGE_SIZE, listing.total, WORKDAY_RESULTS_PAGE_SIZE))
+        if not postings:
+            if offset < listing.total:
+                raise ValueError("Workday returned an empty page before the reported total")
+            return
+        signature = ",".join(
+            str(posting.get("externalPath") or posting.get("title") or "") for posting in postings[:10]
+        )
+        if not signature or signature in listing.page_signatures:
+            # The host ignores the offset, so further pages would repeat too.
+            listing.pending.clear()
+            return
+        listing.page_signatures.add(signature)
+        listing.pages += 1
+        self.pages += 1
+        for posting in postings:
+            raw_id = posting.get("externalPath") or posting.get("title") or "unknown"
+            listing.ids.add(raw_id)
+            self.postings.setdefault(raw_id, (posting, listing.query))
+        if not listing.total and len(postings) == WORKDAY_RESULTS_PAGE_SIZE:
+            listing.pending.append(offset + len(postings))
+
+
+def scan_workday_board(scan: WorkdayBoardScan, terms: list[str]) -> list[WorkdayListing]:
+    """List the whole board when that is cheap, otherwise run one search per term."""
+    board = WorkdayListing(query="")
+    scan.scan(board, max_requests=1)
+    if board.failed:
+        board.requeue_failed()
+        scan.scan(board, max_requests=1)
+    max_board_pages = min(WORKDAY_MAX_BOARD_PAGES, WORKDAY_BOARD_PAGES_PER_TERM * len(terms))
+    list_board = bool(board.ids) and 0 < board.total <= max_board_pages * WORKDAY_RESULTS_PAGE_SIZE
+    listings = [board] if list_board else [WorkdayListing(query=term) for term in terms]
+    while any(listing.pending for listing in listings) and not scan.stopped:
+        for listing in listings:
+            scan.scan(listing, max_requests=1)
+    for listing in listings:
+        listing.requeue_failed()
+        scan.scan(listing)
+    if list_board and board.incomplete:
+        # Each term's first page recovers the likeliest jobs from missing pages.
+        scan.resume()
+        for term in terms:
+            scan.scan(WorkdayListing(query=term), max_requests=1)
+    return listings
+
+
+def summarize_workday_terms(labels: list[str]) -> str:
+    named = ", ".join(labels[:WORKDAY_MAX_NAMED_TERMS])
+    hidden = len(labels) - WORKDAY_MAX_NAMED_TERMS
+    return f"{named} and {hidden} more" if hidden > 0 else named
+
+
+def workday_listing_limitations(listings: list[WorkdayListing]) -> list[str]:
+    limitations: list[str] = []
+    errored = [listing for listing in listings if listing.failed or listing.pending]
+    if errored:
+        cause = "; ".join(dict.fromkeys(listing.error for listing in errored if listing.error))
+        if errored[0].query:
+            limitations.append(f"Errored terms: {summarize_workday_terms([listing.label for listing in errored])} ({cause})")
+        else:
+            missing = len(errored[0].failed) + len(errored[0].pending)
+            limitations.append(f"Workday board listing is missing {missing} page(s) ({cause})")
+    short = [
+        f"'{listing.label}' {len(listing.ids)} of {listing.total} jobs"
+        for listing in listings
+        if len(listing.ids) < listing.total
+    ]
+    if short:
+        limitations.append(f"Workday search enumerated only part of the results: {summarize_workday_terms(short)}")
+    return limitations
+
+
 def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     parsed_source = urlparse(source.url)
     if "myworkdayjobs.com" not in parsed_source.netloc:
@@ -158,91 +349,44 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
     tenant = parsed_source.netloc.split(".")[0]
     site = path_bits[0]
     endpoint = f"{parsed_source.scheme}://{parsed_source.netloc}/wday/cxs/{tenant}/{site}/jobs"
+    scan = WorkdayBoardScan(endpoint, source.url, timeout_seconds)
+    listings = scan_workday_board(scan, terms)
+    limitations = workday_listing_limitations(listings)
+
     candidates_by_url: dict[str, Candidate] = {}
     external_paths_by_url: dict[str, str] = {}
-    raw_seen_ids: set[str] = set()
-    limitations: list[str] = []
-    term_summaries: list[str] = []
-    errored_terms: list[str] = []
-    total_pages_scanned = 0
-
-    for term in terms:
-        term_pages_scanned = 0
-        term_total = 0
-        offset = 0
-        page_signatures: set[str] = set()
-        term_ids: set[str] = set()
-        while True:
-            payload = {"limit": WORKDAY_RESULTS_PAGE_SIZE, "offset": offset, "searchText": term}
-            try:
-                response = http.post_json(endpoint, payload, timeout_seconds, headers={"Referer": source.url})
-            except Exception:
-                errored_terms.append(term)
-                break
-
-            if not isinstance(response, dict) or not isinstance(response.get("jobPostings"), list):
-                limitations.append(f"Workday response for '{term}' is missing the jobPostings list")
-                break
-            postings = response["jobPostings"]
-            if term_total == 0:
-                term_total = int(response.get("total", 0) or 0) if isinstance(response, dict) else 0
-            if not postings:
-                break
-
-            page_signature = ",".join(
-                str(posting.get("externalPath") or posting.get("title") or "") for posting in postings[:10]
-            )
-            if not page_signature or page_signature in page_signatures:
-                break
-            page_signatures.add(page_signature)
-
-            term_pages_scanned += 1
-            total_pages_scanned += 1
-            for posting in postings:
-                external_path = posting.get("externalPath") or ""
-                title = posting.get("title") or "unknown"
-                absolute_url = build_workday_job_url(source.url, external_path)
-                raw_id = external_path or title
-                raw_seen_ids.add(raw_id)
-                term_ids.add(raw_id)
-                location = posting.get("locationsText") or "unknown"
-                searchable_text = " ".join(
-                    part
-                    for part in [
-                        title,
-                        location,
-                        posting.get("postedOn") or "",
-                        helpers.join_text(posting.get("bulletFields")),
-                    ]
-                    if part
-                )
-                matched_terms = sorted(set(helpers.match_terms(searchable_text, terms)))
-                if not matched_terms:
-                    continue
-                helpers.merge_candidate(
-                    candidates_by_url,
-                    Candidate(
-                        employer=source.source,
-                        title=title,
-                        url=absolute_url,
-                        source_url=source.url,
-                        location=location,
-                        matched_terms=matched_terms,
-                        notes=f"Enumerated through Workday jobs API for '{term}'",
-                    ),
-                )
-                if external_path and absolute_url not in external_paths_by_url:
-                    external_paths_by_url[absolute_url] = external_path
-
-            offset += len(postings)
-            if len(postings) < WORKDAY_RESULTS_PAGE_SIZE:
-                break
-            if term_total and offset >= term_total:
-                break
-
-        if len(term_ids) < term_total:
-            limitations.append(f"Workday search for '{term}' enumerated {len(term_ids)} of {term_total} jobs")
-        term_summaries.append(f"{term}={term_pages_scanned}p/{term_total}")
+    for posting, query in scan.postings.values():
+        external_path = posting.get("externalPath") or ""
+        title = posting.get("title") or "unknown"
+        absolute_url = build_workday_job_url(source.url, external_path)
+        location = posting.get("locationsText") or "unknown"
+        searchable_text = " ".join(
+            part
+            for part in [
+                title,
+                location,
+                posting.get("postedOn") or "",
+                helpers.join_text(posting.get("bulletFields")),
+            ]
+            if part
+        )
+        matched_terms = sorted(set(helpers.match_terms(searchable_text, terms)))
+        if not matched_terms:
+            continue
+        helpers.merge_candidate(
+            candidates_by_url,
+            Candidate(
+                employer=source.source,
+                title=title,
+                url=absolute_url,
+                source_url=source.url,
+                location=location,
+                matched_terms=matched_terms,
+                notes="Enumerated through Workday jobs API" + (f" for '{query}'" if query else ""),
+            ),
+        )
+        if external_path and absolute_url not in external_paths_by_url:
+            external_paths_by_url[absolute_url] = external_path
 
     direct_job_pages_opened = 0
     for candidate_url, external_path in external_paths_by_url.items():
@@ -251,8 +395,8 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
             continue
         try:
             posting_info = fetch_workday_job_detail(source.url, external_path, timeout_seconds)
-        except Exception:
-            limitations.append(f"Detail fetch failed for {candidate_url}")
+        except Exception as exc:
+            limitations.append(f"Detail fetch failed for {candidate_url} ({describe_workday_error(exc)})")
             continue
         direct_job_pages_opened += 1
         job_description_html = posting_info.get("jobDescription") or ""
@@ -262,9 +406,6 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
             candidate.notes = "; ".join(part for part in [candidate.notes, *detail_parts] if part)
         helpers.set_candidate_description(candidate, helpers.visible_text_from_html(job_description_html))
 
-    if errored_terms:
-        limitations.append("Errored terms: " + ", ".join(sorted(set(errored_terms))))
-
     return Coverage(
         source=source.source,
         source_url=source.url,
@@ -273,11 +414,11 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
         last_checked=source.last_checked,
         due_today=False,
         status="partial" if limitations else "complete",
-        listing_pages_scanned=total_pages_scanned,
+        listing_pages_scanned=scan.pages,
         search_terms_tried=terms,
-        result_pages_scanned=", ".join(term_summaries) if term_summaries else "none",
+        result_pages_scanned=", ".join(f"{listing.label}={listing.pages}p/{listing.total}" for listing in listings) or "none",
         direct_job_pages_opened=direct_job_pages_opened,
-        enumerated_jobs=len(raw_seen_ids),
+        enumerated_jobs=len(scan.postings),
         matched_jobs=len(candidates_by_url),
         limitations=limitations,
         candidates=list(candidates_by_url.values()),
