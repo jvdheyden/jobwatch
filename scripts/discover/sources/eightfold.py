@@ -30,6 +30,11 @@ EIGHTFOLD_JSON_LD_RE = re.compile(
     r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(?P<payload>.*?)</script>',
     flags=re.IGNORECASE | re.DOTALL,
 )
+INFINEON_ROLE_SECTIONS_RE = re.compile(
+    r"\bYour role\s+(?P<tasks>.*?)\s+Your profile\s+Qualifications and skills to help you succeed\s+"
+    r"(?P<qualifications>.*?)(?=\s+(?:#WeAreIn\b|Contact:|We are on a journey\b)|\Z)",
+    flags=re.IGNORECASE | re.DOTALL,
+)
 THALES_PAYLOAD_TERM_ALIASES = {
     "cryptography": (
         "kryptographie",
@@ -175,6 +180,10 @@ def eightfold_detail_text(content: str) -> tuple[str, bool]:
 
 def extract_eightfold_detail_sections(content: str) -> dict[str, str]:
     detail_text, from_json_ld = eightfold_detail_text(content)
+    if from_json_ld and (role_sections := INFINEON_ROLE_SECTIONS_RE.search(detail_text)):
+        tasks = re.sub(r"(?i)\bKey responsibilities in your new role\s*", "", role_sections["tasks"], count=1)
+        detail_text = f"Responsibilities\n{tasks}\nQualifications\n{role_sections['qualifications']}"
+
     tasks = helpers.extract_visible_text_section(
         detail_text,
         EIGHTFOLD_TASK_HEADINGS,
@@ -193,6 +202,9 @@ def extract_eightfold_detail_sections(content: str) -> dict[str, str]:
         EIGHTFOLD_DETAIL_STOP_HEADINGS,
         ignored_lines=EIGHTFOLD_DETAIL_IGNORED_LINES,
     )
+    # Unstructured JobPosting text can contain both duties and qualifications
+    # on one line. Marker snippets can duplicate that line or omit later text.
+    description = detail_text if from_json_ld and not (tasks and qualifications) else ""
     if not tasks:
         tasks = helpers.extract_visible_text_marker_snippet(
             detail_text,
@@ -216,15 +228,18 @@ def extract_eightfold_detail_sections(content: str) -> dict[str, str]:
         )
     if from_json_ld and not any((tasks, qualifications, compensation)):
         tasks = helpers.normalize_whitespace(detail_text)
-    return {
+    sections = {
         "tasks": tasks,
         "qualifications": qualifications,
         "compensation": compensation,
     }
+    sections["description"] = description or " ".join(part for part in sections.values() if part)
+    return sections
 
 
 def apply_eightfold_detail_text(candidate: Candidate, content: str, terms: list[str]) -> bool:
     sections = extract_eightfold_detail_sections(content)
+    helpers.set_candidate_description(candidate, sections.pop("description"))
     detail_text = " ".join(part for part in sections.values() if part)
     original_notes = candidate.notes
     original_terms = list(candidate.matched_terms)
@@ -331,10 +346,9 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
                 workplace_values = position.get("efcustomTextWorkplaceType") or []
                 remote = workplace_values[0] if workplace_values else (position.get("workLocationOption") or "unknown")
                 department = position.get("department") or ""
+                display_job_id = str(position.get("displayJobId") or "")
                 searchable_text = " ".join(
-                    part
-                    for part in [title, location, remote, department, position.get("displayJobId") or ""]
-                    if part
+                    part for part in [title, location, remote, department, display_job_id] if part
                 )
                 matched_terms = sorted(
                     set(helpers.match_terms_with_aliases(searchable_text, terms, THALES_PAYLOAD_TERM_ALIASES))
