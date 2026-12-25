@@ -334,6 +334,21 @@ def test_discover_infineon_api_enriches_kept_candidates_from_detail_pages(monkey
         last_checked=None,
         cadence_group="every_3_runs",
     )
+    postings = {
+        101: (
+            "Principal Security Architect",
+            "Design identity security architecture for zero trust authentication. "
+            "Work with application teams to review identity flows across internal services, document trust boundaries, "
+            "and define requirements for authentication and authorization during the transition from legacy systems. "
+            "Build a reference implementation for service identities.",
+            "Experience with cryptography, secure hardware, and protocol design.",
+        ),
+        102: (
+            "Hardware Security Engineer",
+            "Build fault injection test rigs for secure microcontrollers.",
+            "Experience with embedded C and differential power analysis.",
+        ),
+    }
 
     def fake_fetch_json(url: str, timeout_seconds: int):
         query = parse_qs(urlparse(url).query)
@@ -342,32 +357,45 @@ def test_discover_infineon_api_enriches_kept_candidates_from_detail_pages(monkey
             return {"data": {"count": 0, "positions": []}}
         return {
             "data": {
-                "count": 1,
+                "count": len(postings),
                 "positions": [
                     {
-                        "id": 563808969188654,
-                        "displayJobId": "HRC1234567",
-                        "name": "Principal Security Architect",
+                        "id": posting_id,
+                        "displayJobId": 10000 + posting_id,
+                        "name": title,
                         "locations": ["Munich (Germany)"],
                         "department": "Information Technology",
                         "workLocationOption": "Hybrid",
-                        "positionUrl": "/careers/job/563808969188654",
+                        "positionUrl": f"/careers/job/{posting_id}",
                     }
+                    for posting_id, (title, _, _) in postings.items()
                 ],
             }
         }
 
     def fake_fetch_text(url: str, timeout_seconds: int):
-        assert url == "https://jobs.infineon.com/careers/job/563808969188654"
         assert timeout_seconds == 5
-        return """
+        posting_id = int(url.rsplit("/", 1)[-1])
+        assert url == f"https://jobs.infineon.com/careers/job/{posting_id}"
+        _, tasks, qualifications = postings[posting_id]
+        if posting_id == 102:
+            payload = json.dumps({
+                "@type": "JobPosting",
+                "description": (
+                    f"Are you in? Your role Key responsibilities in your new role {tasks} "
+                    f"Your profile Qualifications and skills to help you succeed {qualifications} "
+                    "#WeAreIn for driving decarbonization and digitalization."
+                ),
+            })
+            return f'<script type="application/ld+json">{payload}</script>'
+        return f"""
         <html><body>
           <h2>In your new role you will</h2>
           <ul>
-            <li>Design identity security architecture for zero trust authentication.</li>
+            <li>{tasks}</li>
           </ul>
           <h2>You are best equipped for this task if you have</h2>
-          <p>Experience with cryptography, secure hardware, and protocol design.</p>
+          <p>{qualifications}</p>
           <h2>Contact</h2>
           <p>This contact copy should not be included.</p>
         </body></html>
@@ -379,13 +407,19 @@ def test_discover_infineon_api_enriches_kept_candidates_from_detail_pages(monkey
     coverage = discover_jobs.discover_infineon_api(source, ["security", "cryptography"], timeout_seconds=5)
 
     assert coverage.status == "complete"
-    assert coverage.direct_job_pages_opened == 1
-    candidate = coverage.candidates[0]
-    assert candidate.matched_terms == ["cryptography", "security"]
-    assert "Enumerated through Eightfold PCSx search for 'security'" in candidate.notes
-    assert "Tasks: Design identity security architecture for zero trust authentication." in candidate.notes
-    assert "Qualifications: Experience with cryptography, secure hardware, and protocol design." in candidate.notes
-    assert "contact copy" not in candidate.notes
+    assert coverage.direct_job_pages_opened == 2
+    candidates = {job["posting_id"]: job for job in discover_jobs.coverage_to_dict(coverage)["candidates"]}
+    assert {posting_id: job["description"] for posting_id, job in candidates.items()} == {
+        str(posting_id): f"{tasks} {qualifications}"
+        for posting_id, (_, tasks, qualifications) in postings.items()
+    }
+    architect = candidates["101"]
+    assert architect["matched_terms"] == ["cryptography", "security"]
+    assert "Enumerated through Eightfold PCSx search for 'security'" in architect["notes"]
+    assert "Tasks: Design identity security architecture for zero trust authentication." in architect["notes"]
+    assert "Qualifications: Experience with cryptography, secure hardware, and protocol design." in architect["notes"]
+    assert "Build a reference implementation" not in architect["notes"]
+    assert "contact copy" not in architect["notes"]
 
 
 def test_extract_eightfold_detail_sections_prefers_jobposting_json_ld():
