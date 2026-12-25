@@ -7,6 +7,7 @@ from candidate_reviews import commit, prepare, review_paths
 from digest_json import digest_artifact_path
 from discover import http
 from discover.core import SourceConfig
+from discover.sources.eightfold import discover_infineon_api
 from discover.sources.thales import discover_thales_html
 from source_config import write_json_atomic
 
@@ -133,6 +134,34 @@ def test_thales_page_token_is_ignored_but_role_edits_reopen_review(tmp_path, mon
     assert edited["candidate_id"] == queued(first)[0]["candidate_id"]
     assert "Build secure applications." in edited["description"]
     assert next_token not in edited["description"]
+
+
+def test_infineon_html_work_arrangement_change_reopens_review(tmp_path, monkeypatch):
+    source = SourceConfig("Infineon", "https://jobs.infineon.com/careers", "infineon_api", None, "every_run")
+    monkeypatch.setattr(http, "fetch_json", lambda *_: {"data": {"count": 1, "positions": [{
+        "id": 123, "name": "Security Engineer", "positionUrl": "/careers/job/123",
+    }]}})
+
+    def discover(arrangement):
+        monkeypatch.setattr(http, "fetch_text", lambda *_: (
+            f"<p>Design access controls and review design proposals.</p><p>{arrangement}</p>"
+            "<h2>Qualifications</h2><p>German C1.</p>"
+        ))
+        coverage = discover_infineon_api(source, ["security"], timeout_seconds=5)
+        [candidate] = coverage.candidates
+        return asdict(candidate)
+
+    first, fingerprint = prepare_review(tmp_path, [discover("Work on site five days a week.")])
+    acknowledge(tmp_path, first, fingerprint)
+    unchanged, _ = prepare_review(tmp_path, [discover("Work on site five days a week.")])
+    assert queued(unchanged) == []
+
+    second, _ = prepare_review(tmp_path, [discover("This role is fully remote.")])
+    [changed] = queued(second)
+    assert changed["candidate_id"] == queued(first)[0]["candidate_id"]
+    assert "Design access controls" in changed["description"]
+    assert "This role is fully remote." in changed["description"]
+    assert "German C1." in changed["description"]
 
 
 @pytest.mark.parametrize("context_path", [
