@@ -204,9 +204,8 @@ def extract_eightfold_detail_sections(content: str) -> dict[str, str]:
         EIGHTFOLD_DETAIL_STOP_HEADINGS,
         ignored_lines=EIGHTFOLD_DETAIL_IGNORED_LINES,
     )
-    # Unstructured JobPosting text can contain both duties and qualifications
-    # on one line. Marker snippets can duplicate that line or omit later text.
-    description = detail_text if from_json_ld and not (tasks and qualifications) else ""
+    # Keep unstructured JobPosting text when the section parser cannot split it.
+    description = detail_text if not (tasks and qualifications) else ""
     if not tasks:
         tasks = helpers.extract_visible_text_marker_snippet(
             detail_text,
@@ -235,7 +234,11 @@ def extract_eightfold_detail_sections(content: str) -> dict[str, str]:
         "qualifications": qualifications,
         "compensation": compensation,
     }
-    sections["description"] = description or " ".join(part for part in sections.values() if part)
+    if from_json_ld:
+        sections["description"] = description or " ".join(part for part in sections.values() if part)
+    else:
+        # Section headings do not delimit all relevant HTML posting text.
+        sections["description"] = helpers.visible_text_from_html(content)
     return sections
 
 

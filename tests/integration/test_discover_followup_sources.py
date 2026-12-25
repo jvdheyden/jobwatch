@@ -397,7 +397,7 @@ def test_discover_infineon_api_enriches_kept_candidates_from_detail_pages(monkey
           <h2>You are best equipped for this task if you have</h2>
           <p>{qualifications}</p>
           <h2>Contact</h2>
-          <p>This contact copy should not be included.</p>
+          <p>Contact our recruitment team.</p>
         </body></html>
         """
 
@@ -409,17 +409,21 @@ def test_discover_infineon_api_enriches_kept_candidates_from_detail_pages(monkey
     assert coverage.status == "complete"
     assert coverage.direct_job_pages_opened == 2
     candidates = {job["posting_id"]: job for job in discover_jobs.coverage_to_dict(coverage)["candidates"]}
-    assert {posting_id: job["description"] for posting_id, job in candidates.items()} == {
-        str(posting_id): f"{tasks} {qualifications}"
-        for posting_id, (_, tasks, qualifications) in postings.items()
-    }
+    assert set(candidates) == {"101", "102"}
+    _, tasks, qualifications = postings[102]
+    assert candidates["102"]["description"] == f"{tasks} {qualifications}"
     architect = candidates["101"]
+    _, tasks, qualifications = postings[101]
+    assert architect["description"] == (
+        f"In your new role you will {tasks} You are best equipped for this task if you have {qualifications} "
+        "Contact Contact our recruitment team."
+    )
     assert architect["matched_terms"] == ["cryptography", "security"]
     assert "Enumerated through Eightfold PCSx search for 'security'" in architect["notes"]
     assert "Tasks: Design identity security architecture for zero trust authentication." in architect["notes"]
     assert "Qualifications: Experience with cryptography, secure hardware, and protocol design." in architect["notes"]
     assert "Build a reference implementation" not in architect["notes"]
-    assert "contact copy" not in architect["notes"]
+    assert "recruitment team" not in architect["notes"]
 
 
 @pytest.mark.parametrize("final_page", ["complete", "empty", "repeated", "error"])
