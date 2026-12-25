@@ -244,14 +244,14 @@ def extract_eightfold_detail_sections(content: str) -> dict[str, str]:
 
 def apply_eightfold_detail_text(candidate: Candidate, content: str, terms: list[str]) -> bool:
     sections = extract_eightfold_detail_sections(content)
-    helpers.set_candidate_description(candidate, sections.pop("description"))
-    detail_text = " ".join(part for part in sections.values() if part)
+    description = sections["description"]
     original_notes = candidate.notes
     original_terms = list(candidate.matched_terms)
-    if detail_text:
+    if description:
         candidate.matched_terms = sorted(
-            set(candidate.matched_terms + helpers.match_terms_with_aliases(detail_text, terms, THALES_PAYLOAD_TERM_ALIASES))
+            set(candidate.matched_terms + helpers.match_terms_with_aliases(description, terms, THALES_PAYLOAD_TERM_ALIASES))
         )
+        helpers.set_candidate_description(candidate, description)
 
     note_parts = [candidate.notes] if candidate.notes else []
     if sections["tasks"]:
@@ -277,9 +277,12 @@ def enrich_infineon_candidate_details(
     failed_urls: list[str] = []
     missing_detail_urls: list[str] = []
     source_url = source.url.rstrip("/")
-    matched_ids = {candidate.posting_id for candidate in candidates_by_url.values()}
+    matched_keys = {candidate.posting_id or candidate.url for candidate in candidates_by_url.values()}
     pending = list(candidates_by_url.values())
-    pending += [candidate for job_id, candidate in detail_only.items() if job_id not in matched_ids]
+    pending += [
+        candidate for key, candidate in detail_only.items()
+        if key not in matched_keys and candidate.url not in candidates_by_url
+    ]
     for candidate in pending:
         needs_match = not candidate.matched_terms
         if candidate.url.rstrip("/") == source_url:
@@ -293,10 +296,7 @@ def enrich_infineon_candidate_details(
         apply_eightfold_detail_text(candidate, detail_html, terms)
         if not candidate.description:
             missing_detail_urls.append(candidate.url)
-        elif needs_match and helpers.match_terms_with_aliases(
-            candidate.description, [INFINEON_DETAIL_SEARCH_TERM], THALES_PAYLOAD_TERM_ALIASES
-        ):
-            candidate.matched_terms = sorted(set(candidate.matched_terms + [INFINEON_DETAIL_SEARCH_TERM]))
+        elif needs_match and candidate.matched_terms:
             helpers.merge_candidate(candidates_by_url, candidate)
 
     if failed_urls:
@@ -322,7 +322,7 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
     infineon = source.discovery_mode == "infineon_api"
     page_limit = INFINEON_MAX_PAGES if infineon else EIGHTFOLD_MAX_PAGES
     detail_only: dict[str, Candidate] = {}
-    terms_by_id: dict[str, list[str]] = {}
+    queries_by_key: dict[str, list[str]] = {}
 
     for term in terms:
         term_pages_scanned = 0
@@ -348,7 +348,8 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
 
             data = payload.get("data", {}) if isinstance(payload, dict) else {}
             positions = data.get("positions", [])
-            term_total = int(data.get("count", term_total or 0) or 0)
+            reported_total = int(data.get("count", term_total) or 0)
+            term_total = max(term_total, reported_total) if infineon else reported_total
             if not positions:
                 if infineon and len(term_ids) < term_total:
                     limitations.append(f"Infineon search for '{term}' returned an empty page at offset {start} before its reported total")
@@ -356,22 +357,22 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
 
             term_pages_scanned += 1
             total_pages_scanned += 1
-            if infineon:
-                page_ids = {str(row.get("id") or row.get("atsJobId") or row.get("positionUrl") or "") for row in positions} - {""}
-                if not page_ids - term_ids:
-                    limitations.append(f"Infineon search for '{term}' made no progress at offset {start}")
-                    break
-                term_ids.update(page_ids)
+            previous_term_count = len(term_ids)
             for position in positions:
                 job_id = str(position.get("id") or position.get("atsJobId") or "")
-                if job_id:
-                    raw_seen_ids.add(job_id)
+                position_url = position.get("positionUrl")
+                url = urljoin(source.url, position_url) if position_url else ""
+                if infineon and url:
+                    url = helpers.normalize_url_without_fragment(url)
+                key = (job_id or url) if infineon else job_id
+                if key:
+                    raw_seen_ids.add(key)
                     if infineon:
-                        matched_queries = terms_by_id.setdefault(job_id, [])
+                        term_ids.add(key)
+                        matched_queries = queries_by_key.setdefault(key, [])
                         if term not in matched_queries:
                             matched_queries.append(term)
                 title = position.get("name") or "unknown"
-                url = urljoin(source.url, position.get("positionUrl") or "")
                 location = "; ".join(position.get("locations") or position.get("standardizedLocations") or []) or "unknown"
                 workplace_values = position.get("efcustomTextWorkplaceType") or []
                 remote = workplace_values[0] if workplace_values else (position.get("workLocationOption") or "unknown")
@@ -383,10 +384,7 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
                 matched_terms = sorted(
                     set(helpers.match_terms_with_aliases(searchable_text, terms, THALES_PAYLOAD_TERM_ALIASES))
                 )
-                check_detail = (
-                    infineon and term.casefold() == INFINEON_DETAIL_SEARCH_TERM
-                    and job_id and position.get("positionUrl")
-                )
+                check_detail = infineon and term.casefold() == INFINEON_DETAIL_SEARCH_TERM and url
                 if not matched_terms and not check_detail:
                     continue
                 candidate = Candidate(
@@ -403,8 +401,11 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
                 if matched_terms:
                     helpers.merge_candidate(candidates_by_url, candidate)
                 else:
-                    detail_only.setdefault(job_id, candidate)
+                    detail_only.setdefault(key, candidate)
 
+            if infineon and len(term_ids) == previous_term_count:
+                limitations.append(f"Infineon search for '{term}' made no progress at offset {start}")
+                break
             start += len(positions)
             fetched = len(term_ids) if infineon else start
             if term_total and fetched >= term_total:
@@ -423,8 +424,8 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
 
     direct_job_pages_opened = 0
     if infineon:
-        for job_id, candidate in detail_only.items():
-            candidate.notes = f"Enumerated through Eightfold PCSx searches: {', '.join(terms_by_id[job_id])}"
+        for key, candidate in detail_only.items():
+            candidate.notes = f"Enumerated through Eightfold PCSx searches: {', '.join(queries_by_key[key])}"
         direct_job_pages_opened = enrich_infineon_candidate_details(
             source,
             candidates_by_url,
