@@ -75,12 +75,9 @@ When relevant, also read:
 
 Do not read the entire repo by default for tiny localized edits. Read enough to understand the affected subsystem and avoid breaking architectural boundaries.
 
-## Code understanding
-When explaining code, prefer call diagrams and (if relevant) state diagrams.
-
 ## Planning and handoff
 
-When you create a plan for non-trivial repo-development work, save it as Markdown under `docs/plans/` before or alongside implementation. For multi-step plans, pair each implementation step with a concrete verification check.
+When you create a plan for non-trivial repo-development work, save it as Markdown under `docs/plans/` in the master checkout before or alongside implementation. For multi-step plans, pair each implementation step with a concrete verification check.
 
 Use this default path shape:
 
@@ -108,6 +105,18 @@ Progress tracking rules:
 - If a plan becomes obsolete, mark `Status: complete` or explain why it was superseded.
 - When you mark `Status: complete` also move the corresponding entry in `docs/roadmap.md` to Completed, if it exists.
 
+## Worktree and pull request workflow
+
+- Implement each non-trivial feature or fix in a dedicated worktree and branch based on the latest upstream master.
+- After implementation and verification, commit, push, and open a PR. Include the rationale, implementation summary, verification results, and remaining limitations in the PR description.
+- When addressing an existing PR, fetch its remote branch and create a dedicated worktree, reusing an existing one if available.
+- After successfully publishing the PR or pushing revisions, verify that the remote PR head matches the local branch tip, then delete the worktree and local branch if safe.
+- After verifying that the PR head matches the local branch tip, remove the worktree and delete its local branch if safe.
+- Retain the remote branch until the PR is merged.
+- Do not merge the PR unless explicitly requested.
+- If publication fails or work is paused, retain the worktree.
+- Report the PR URL and cleanup outcome.
+
 ## Skill mirroring
 - Canonical skill files live in `.agents/skills/`.
 - After changing any skill, run `bash scripts/sync_claude_skills.sh` to refresh the generated mirrors in `.claude/skills/`.
@@ -129,7 +138,7 @@ After making changes, always:
 2. Report how you verified it.
 3. State whether `scripts/test.sh` passed or failed.
 4. Mention any remaining caveats or assumptions.
-5. Suggest a succinct commit message.
+5. Report the commit message, PR URL, and worktree cleanup outcome when applicable; otherwise suggest a succinct commit message.
 6. For substantial changes, and if no PR exists yet, provide a concise, copy-paste-ready GitHub PR title and description in the chat. Use the implementation plan as the starting point, but describe the changes actually made rather than the original intentions. Structure the response as:
 
 - **Title:** A short, descriptive PR title.
