@@ -346,7 +346,7 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
                 payload = http.fetch_json(endpoint, timeout_seconds)
                 data = payload.get("data") if isinstance(payload, dict) else None
                 positions = data.get("positions") if isinstance(data, dict) else None
-                if not isinstance(positions, list) or not all(isinstance(row, dict) for row in positions):
+                if not isinstance(positions, list):
                     raise ValueError("invalid Eightfold listings response")
                 reported_total = int(data.get("count", term_total))
                 if reported_total < 0:
@@ -368,14 +368,34 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
             term_pages_scanned += 1
             total_pages_scanned += 1
             previous_term_count = len(term_ids)
+            malformed_rows = 0
             for position in positions:
-                job_id = str(position.get("id") or position.get("atsJobId") or "")
-                position_url = position.get("positionUrl")
-                url = urljoin(source.url, position_url) if position_url else ""
-                if url:
-                    url = helpers.normalize_url_without_fragment(url)
-                key = job_id or url
-                if not key:
+                if not isinstance(position, dict):
+                    malformed_rows += 1
+                    continue
+                try:
+                    job_id = str(position.get("id") or position.get("atsJobId") or "")
+                    position_url = position.get("positionUrl")
+                    url = helpers.normalize_url_without_fragment(urljoin(source.url, position_url)) if position_url else ""
+                    key = job_id or url
+                    if not key:
+                        raise ValueError("missing position identity")
+                    title = position.get("name") or "unknown"
+                    locations = position.get("locations") or position.get("standardizedLocations") or []
+                    workplace_values = position.get("efcustomTextWorkplaceType") or []
+                    if not isinstance(locations, list) or not isinstance(workplace_values, list):
+                        raise ValueError("invalid position metadata list")
+                    location = "; ".join(locations) or "unknown"
+                    remote = workplace_values[0] if workplace_values else (position.get("workLocationOption") or "unknown")
+                    department = position.get("department") or ""
+                    display_job_id = str(position.get("displayJobId") or "")
+                    searchable_text = " ".join(
+                        part for part in [title, location, remote, department, display_job_id] if part
+                    )
+                    if not isinstance(remote, str):
+                        raise ValueError("invalid workplace type")
+                except (TypeError, ValueError):
+                    malformed_rows += 1
                     continue
                 raw_seen_ids.add(key)
                 term_ids.add(key)
@@ -383,15 +403,6 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
                     matched_queries = queries_by_key.setdefault(key, [])
                     if term not in matched_queries:
                         matched_queries.append(term)
-                title = position.get("name") or "unknown"
-                location = "; ".join(position.get("locations") or position.get("standardizedLocations") or []) or "unknown"
-                workplace_values = position.get("efcustomTextWorkplaceType") or []
-                remote = workplace_values[0] if workplace_values else (position.get("workLocationOption") or "unknown")
-                department = position.get("department") or ""
-                display_job_id = str(position.get("displayJobId") or "")
-                searchable_text = " ".join(
-                    part for part in [title, location, remote, department, display_job_id] if part
-                )
                 matched_terms = sorted(
                     set(helpers.match_terms_with_aliases(searchable_text, terms, THALES_PAYLOAD_TERM_ALIASES))
                 )
@@ -414,6 +425,10 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
                 else:
                     detail_only.setdefault(key, candidate)
 
+            if malformed_rows:
+                limitations.append(
+                    f"{source.source} search for '{term}' skipped {malformed_rows} malformed positions at offset {start}"
+                )
             if len(term_ids) == previous_term_count:
                 limitations.append(f"{source.source} search for '{term}' made no progress at offset {start}")
                 break
