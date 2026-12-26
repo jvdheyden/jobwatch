@@ -1702,6 +1702,7 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                 term_visible_total = 0
                 term_declared_total: int | None = None
                 term_hit_page_cap = False
+                term_count_conflict = False
                 page_num = 1
                 while page_num <= strategy.max_pages:
                     result = strategy.extract_page(page, source, term, terms, page_num)
@@ -1725,6 +1726,9 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                     for candidate in result.candidates:
                         merge_candidate(candidates_by_url, candidate)
                     term_page_signatures.add(result.page_signature)
+                    if source.source == "Meta" and result.declared_total is not None:
+                        term_count_conflict = result.declared_total < term_visible_total
+                        term_declared_total = None if term_count_conflict else result.declared_total
                     if result.visible_results == 0:
                         break
                     if term_declared_total is not None and term_visible_total >= term_declared_total:
@@ -1756,6 +1760,9 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                         )
                 else:
                     result_summaries.append(f"{term}={term_pages_scanned}p/{term_visible_total}")
+                if term_count_conflict:
+                    status = "partial"
+                    limitations.append(f"Meta browser search for '{term}' showed more visible jobs than its displayed count")
                 if term_hit_page_cap and (term_declared_total is None or term_visible_total < term_declared_total):
                     status = "partial"
                     limitations.append(f"{source.source} browser search for '{term}' hit the page cap ({strategy.max_pages})")

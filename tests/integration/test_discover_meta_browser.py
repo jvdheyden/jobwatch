@@ -580,3 +580,35 @@ def test_meta_waits_for_delayed_cards_and_preserves_partial_details(monkeypatch)
     assert [(c.url, c.description) for c in coverage.candidates] == [
         (detail_url, "Responsibilities: Build privacy libraries."),
     ]
+
+
+@pytest.mark.parametrize("later_count", ["2 Items", "0 Items", ""])
+def test_meta_follows_show_more_when_visible_cards_contradict_the_count(monkeypatch, later_count):
+    from browser_fixtures import install_browser
+
+    card_selector = 'a[href^="/profile/job_details/"]'
+    original = {"href": "/profile/job_details/1", "text": "Writer"}
+    late_match = {"href": "/profile/job_details/2", "text": "Privacy Engineer"}
+    detail_url = "https://www.metacareers.com/profile/job_details/2"
+    fake = install_browser(monkeypatch, [
+        {card_selector: [original], "body": [{"text": "0 Items"}], "button:Show more": [{}]},
+        {card_selector: [original, late_match], "body": [{"text": later_count}], "button:Show more": []},
+        {"body": [{"text": "Responsibilities\nMaintain user data privacy."}]},
+    ])
+    original_goto = fake.page.goto
+
+    def goto(url, **kwargs):
+        original_goto(url, **kwargs)
+        if url == detail_url:
+            fake.page.index = 2
+
+    monkeypatch.setattr(fake.page, "goto", goto)
+    source = discover_jobs.SourceConfig("Meta", "https://www.metacareers.com/jobs", "browser", None, "every_run")
+    coverage = browser_source.discover_browser(source, ["privacy"], 1)
+    assert [(job.url, job.description) for job in coverage.candidates] == [
+        (detail_url, "Responsibilities: Maintain user data privacy."),
+    ]
+    assert coverage.enumerated_jobs == 2
+    assert coverage.status == ("complete" if later_count == "2 Items" else "partial")
+    if coverage.status == "partial":
+        assert any("count" in note and "visible" in note for note in coverage.limitations)
