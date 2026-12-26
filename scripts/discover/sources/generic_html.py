@@ -345,7 +345,60 @@ def enrich_amodo_candidate(candidate: Candidate, html: str, terms: list[str]) ->
     return True
 
 
+def discover_bergwaldprojekt(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
+    html = http.fetch_text(source.url, timeout_seconds)
+    main = re.search(r"<main\b[^>]*>(.*?)</main>", html, flags=re.IGNORECASE | re.DOTALL)
+    sections = re.split(
+        r'<section\b(?=[^>]*data-component-id="bwp:layout")[^>]*\sid="([^"]+)"[^>]*>',
+        main[1] if main else "",
+        flags=re.IGNORECASE,
+    )
+    candidates: list[Candidate] = []
+    limitations: list[str] = []
+    role_ids: set[str] = set()
+    for role_id, section in zip(sections[1::2], sections[2::2], strict=True):
+        headings = [
+            helpers.strip_html_fragment(text)
+            for text in re.findall(r'<h3\b[^>]*class="[^"]*headline-text--title__title[^"]*"[^>]*>(.*?)</h3>',
+                                   section, flags=re.IGNORECASE | re.DOTALL)
+        ]
+        if not headings or "Bewerbungsverfahren" not in headings[1:]:
+            continue
+        description_html = re.search(
+            r'<div\b[^>]*class="headline-text__content text-formatted"[^>]*>(.*?)</div>',
+            section,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if not description_html:
+            limitations.append(f"Bergwaldprojekt opening '{role_id}' had no description.")
+            continue
+        if role_id in role_ids:
+            continue
+        role_ids.add(role_id)
+        title = headings[0]
+        description = helpers.visible_text_from_html(description_html[1])
+        matched = sorted(set(helpers.match_terms(f"{title} {description}", terms)))
+        if not matched:
+            continue
+        candidate = Candidate(source.source, title, urljoin(source.url, f"#{role_id}"), source.url,
+                              posting_id=role_id, matched_terms=matched)
+        helpers.set_candidate_description(candidate, description)
+        candidates.append(candidate)
+    if not role_ids and not limitations:
+        limitations.append("Bergwaldprojekt did not expose a recognized vacancy section.")
+    return Coverage(
+        source=source.source, source_url=source.url, discovery_mode=source.discovery_mode,
+        cadence_group=source.cadence_group, last_checked=source.last_checked, due_today=False,
+        status="partial" if limitations else "complete", listing_pages_scanned=1, search_terms_tried=terms,
+        result_pages_scanned=f"inline_roles={len(role_ids)}", direct_job_pages_opened=0,
+        enumerated_jobs=len(role_ids), matched_jobs=len(candidates), limitations=limitations, candidates=candidates,
+    )
+
+
 def discover_html(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
+    board = urlparse(source.url)
+    if board.hostname in {"bergwaldprojekt.de", "www.bergwaldprojekt.de"} and board.path.rstrip("/") == "/ueber-uns/stellen":
+        return discover_bergwaldprojekt(source, terms, timeout_seconds)
     if is_wuppertal_jobs_source(source.url):
         return discover_wuppertal_hr4you(source, terms, timeout_seconds)
     if urlparse(source.url).netloc.lower() in {"bwi.de", "www.bwi.de"}:
