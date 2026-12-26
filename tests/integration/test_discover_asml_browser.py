@@ -198,3 +198,29 @@ def test_discover_trailofbits_browser_reports_missing_browser_binaries_as_partia
     assert result.limitations == [
         "Playwright browser binaries are not installed; run ./.venv/bin/python -m playwright install chromium"
     ]
+
+
+
+def test_asml_reaches_page_after_thirty_and_reconciles_final_count(monkeypatch):
+    import json
+    from browser_fixtures import install_browser
+    from contract.test_source_contract import FIXTURES, _source_for_mode
+
+    fixture = json.loads((FIXTURES / "asml_browser" / "response.json").read_text())
+    card = fixture[0]["a.search-results__item"][0]
+    next_selector = 'nav[aria-label="Pagination"] li.pagination-next button[role="link"]'
+    active_selector = 'nav[aria-label="Pagination"] li.pagination-link.active button[role="link"]'
+    pages = []
+    for index in range(1, 32):
+        pages.append({
+            'a.search-results__item': [dict(card, href=f'/en/careers/find-your-job/security-engineer-{index}')],
+            '.pagination-results strong': [{'text': '31'}],
+            next_selector: [{'disabled': index == 31}],
+            active_selector: [{'text': str(index)}],
+        })
+    fake = install_browser(monkeypatch, pages)
+    coverage = discover_jobs.discover_source(_source_for_mode('asml_browser'), ['security'], 1)
+    assert coverage.status == 'complete', coverage.limitations
+    assert coverage.result_pages_scanned == 'all_jobs=31p/31of31'
+    assert any(c.url.endswith('/security-engineer-31') for c in coverage.candidates)
+    assert fake.closed
