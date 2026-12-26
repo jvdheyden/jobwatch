@@ -1965,3 +1965,82 @@ def test_discover_personio_page_falls_back_to_xml_feed(monkeypatch):
     assert candidate.title == "Senior Security Engineer"
     assert candidate.url == "https://example.jobs.personio.de/job/4242"
     assert candidate.location == "Berlin"
+
+
+def test_ibm_title_search_uses_supported_query_and_keeps_later_jobs(monkeypatch):
+    from urllib.error import HTTPError
+
+    source = discover_jobs.SourceConfig(
+        "IBM", "https://www.ibm.com/careers/search", "ibm_api", None, "every_run",
+    )
+    terms = ["post-quantum", "security architect"]
+    monkeypatch.setattr(ibm_provider, "IBM_RESULTS_PAGE_SIZE", 2)
+    offsets = []
+    first = {
+        "_id": "one",
+        "_source": {
+            "title": "Post-quantum Security Engineer",
+            "url": "https://careers.ibm.com/careers/JobDetail?jobId=1",
+            "description": "Work with industry partners to develop...",
+        },
+    }
+    second = {
+        "_id": "two",
+        "_source": {
+            "title": "Security Architect",
+            "url": "https://careers.ibm.com/careers/JobDetail?jobId=2",
+        },
+    }
+    reject_offset = None
+
+    def post(url, payload, timeout, headers=None):
+        assert payload["query"] == {
+            "bool": {"must": [{
+                "simple_query_string": {
+                    "query": r'"post\-quantum" | "security architect"',
+                    "fields": ["title"],
+                },
+            }]},
+        }
+        offset = payload["from"]
+        offsets.append(offset)
+        if offset == reject_offset:
+            raise HTTPError(url, 400, "Bad Request", {}, None)
+        hits = [first, first] if offset == 0 else [second]
+        return {"hits": {"total": {"value": 3}, "hits": hits}}
+
+    monkeypatch.setattr(discover_http, "post_json", post)
+    coverage = discover_jobs.discover_ibm_api(source, terms, 5)
+    assert offsets == [0, 2]
+    assert coverage.enumerated_jobs == 2
+    assert coverage.result_pages_scanned == "full_index=2p/2of3"
+    assert coverage.status == "partial"
+    assert [job.url for job in coverage.candidates] == [
+        "https://careers.ibm.com/careers/JobDetail?jobId=1",
+        "https://careers.ibm.com/careers/JobDetail?jobId=2",
+    ]
+    assert not coverage.candidates[0].description
+
+    reject_offset = 2
+    partial = discover_jobs.discover_ibm_api(source, terms, 5)
+    assert partial.status == "partial"
+    assert [job.title for job in partial.candidates] == ["Post-quantum Security Engineer"]
+    assert "offset 2: HTTP 400" in partial.limitations[0]
+
+    reject_offset = 0
+    failed = discover_jobs.discover_ibm_api(source, terms, 5)
+    assert failed.status == "failed"
+    assert failed.enumerated_jobs == 0
+
+
+def test_ibm_explicit_empty_search_is_complete(monkeypatch):
+    source = discover_jobs.SourceConfig(
+        "IBM Research", "https://www.ibm.com/careers/search", "ibm_api", None, "every_run",
+    )
+    monkeypatch.setattr(
+        discover_http, "post_json", lambda *a, **k: {"hits": {"total": {"value": 0}, "hits": []}},
+    )
+    coverage = discover_jobs.discover_ibm_api(source, ["postdoctoral"], 5)
+    assert coverage.status == "complete"
+    assert coverage.result_pages_scanned == "full_index=0p/0of0"
+    assert coverage.candidates == []
