@@ -10,7 +10,6 @@ Expected source URL shape:
 from __future__ import annotations
 
 import time
-from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 
@@ -164,19 +163,6 @@ def _request_error(exc: Exception) -> str:
     return f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
 
 
-def _retry_after_seconds(exc: HTTPError) -> float:
-    value = (exc.headers.get("Retry-After", "") if exc.headers else "").strip()
-    if value.isascii() and value.isdecimal():
-        return float(value)
-    try:
-        retry_at = parsedate_to_datetime(value)
-        if retry_at.tzinfo is not None:
-            return max(0.0, retry_at.timestamp() - time.time())
-    except (ValueError, OverflowError, OSError):
-        pass
-    return WORKDAY_DEFAULT_THROTTLE_DELAY
-
-
 def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     parsed_source = urlparse(source.url)
     if "myworkdayjobs.com" not in parsed_source.netloc:
@@ -223,7 +209,7 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
                 rate_limited = isinstance(exc, HTTPError) and exc.code == 429
                 if rate_limited:
                     throttle_attempts += 1
-                    throttle_delay = _retry_after_seconds(exc)
+                    throttle_delay = http.retry_after_seconds(exc, WORKDAY_DEFAULT_THROTTLE_DELAY)
                     if probing_recovery:
                         throttle_stop_reason = "the recovery query also returned HTTP 429"
                     elif throttle_delay > throttle_wait_remaining:

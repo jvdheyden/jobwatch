@@ -558,7 +558,7 @@ def test_discover_eightfold_api_infers_microsoft_domain_and_filters_results(monk
         cadence_group="every_3_runs",
     )
 
-    def fake_fetch_json(url: str, timeout_seconds: int):
+    def fake_fetch_json(url: str, timeout_seconds: int, **kwargs):
         query = parse_qs(urlparse(url).query)
         assert query["domain"] == ["microsoft.com"]
         assert query["query"] == ["cryptography"]
@@ -613,7 +613,7 @@ def test_discover_eightfold_api_reports_page_cap(monkeypatch):
         cadence_group="every_3_runs",
     )
 
-    def fake_fetch_json(url: str, timeout_seconds: int):
+    def fake_fetch_json(url: str, timeout_seconds: int, **kwargs):
         start = int(parse_qs(urlparse(url).query)["start"][0])
         return {
             "data": {
@@ -2307,7 +2307,7 @@ def test_microsoft_pagination_keeps_distinct_jobs_and_reports_incomplete_terms(m
     def row(posting):
         return {"id": posting, "name": f"Security Engineer {posting}", "positionUrl": f"/careers/job/{posting}"}
 
-    def fetch(url, timeout):
+    def fetch(url, timeout, **kwargs):
         start = int(parse_qs(urlparse(url).query)["start"][0])
         offsets.append(start)
         if start == 0:
@@ -2340,7 +2340,7 @@ def test_eightfold_skips_bad_rows_at_a_later_offset(monkeypatch, bad_row):
                                        "eightfold_api", None, "every_run")
     offsets = []
 
-    def fetch(url, timeout):
+    def fetch(url, timeout, **kwargs):
         offset = int(parse_qs(urlparse(url).query)["start"][0])
         offsets.append(offset)
         rows = {

@@ -8,6 +8,7 @@ import json
 import socket
 import ssl
 import time
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
@@ -85,7 +86,22 @@ class _IPv4HTTPSHandler(HTTPSHandler):
         )
 
 
-def fetch_text(url: str, timeout_seconds: int, headers: dict[str, str] | None = None) -> str:
+def retry_after_seconds(exc: HTTPError, fallback: float) -> float:
+    value = (exc.headers.get("Retry-After", "") if exc.headers else "").strip()
+    if value.isascii() and value.isdecimal():
+        return float(value)
+    try:
+        retry_at = parsedate_to_datetime(value)
+        if retry_at.tzinfo is not None:
+            return max(0.0, retry_at.timestamp() - time.time())
+    except (ValueError, OverflowError, OSError):
+        pass
+    return fallback
+
+
+def fetch_text(
+    url: str, timeout_seconds: int, headers: dict[str, str] | None = None, *, raise_on_rate_limit: bool = False,
+) -> str:
     last_error: Exception | None = None
     for attempt in range(3):
         try:
@@ -102,6 +118,8 @@ def fetch_text(url: str, timeout_seconds: int, headers: dict[str, str] | None = 
                     body = gzip.decompress(body)
                 return body.decode(content_type, errors="replace")
         except Exception as exc:
+            if raise_on_rate_limit and isinstance(exc, HTTPError) and exc.code == 429:
+                raise
             last_error = exc
             if attempt == 2:
                 break
@@ -133,7 +151,11 @@ def fetch_text_ipv4(url: str, timeout_seconds: int) -> str:
     raise last_error
 
 
-def fetch_json(url: str, timeout_seconds: int, headers: dict[str, str] | None = None) -> Any:
+def fetch_json(
+    url: str, timeout_seconds: int, headers: dict[str, str] | None = None, *, raise_on_rate_limit: bool = False,
+) -> Any:
+    if raise_on_rate_limit:
+        return json.loads(fetch_text(url, timeout_seconds, headers=headers, raise_on_rate_limit=True))
     return json.loads(fetch_text(url, timeout_seconds, headers=headers))
 
 

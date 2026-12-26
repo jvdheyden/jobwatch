@@ -77,7 +77,7 @@ def _install_fixture(monkeypatch: pytest.MonkeyPatch, fixture_dir: Path, stem: s
         monkeypatch.setattr(
             http,
             "fetch_json",
-            lambda url, timeout_seconds, headers=None: payload[url] if isinstance(payload, dict) and url in payload else payload,
+            lambda url, timeout_seconds, headers=None, **kwargs: payload[url] if isinstance(payload, dict) and url in payload else payload,
         )
         monkeypatch.setattr(http, "post_json", lambda url, data, timeout_seconds, headers=None, **kwargs: payload)
         installed = True
@@ -235,7 +235,7 @@ def test_provider_transport_failure_is_truthful(mode, _adapter, monkeypatch, err
         from browser_fixtures import install_browser
         install_browser(monkeypatch, [{}], error=error)
 
-    def raise_url_error(url: str, timeout_seconds: int, headers: dict[str, str] | None = None):
+    def raise_url_error(url: str, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         del url, timeout_seconds, headers
         raise error
 
