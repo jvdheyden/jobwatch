@@ -21,6 +21,7 @@ from source_quality import (
     generated_at,
     infer_integration_test_hint,
     load_source_coverage,
+    positive_timeout_seconds,
     reviewed_description_coverage,
     review_source_with_llm,
     source_slug,
@@ -68,13 +69,13 @@ def main() -> int:
     )
     parser.add_argument(
         "--timeout-seconds",
-        type=int,
+        type=positive_timeout_seconds,
         default=DEFAULT_TIMEOUT_SECONDS,
         help="Network timeout in seconds for canary checks and evaluation page fetches (default: %(default)s)",
     )
     parser.add_argument(
         "--reviewer-timeout-seconds",
-        type=int,
+        type=positive_timeout_seconds,
         default=DEFAULT_REVIEW_TIMEOUT_SECONDS,
         help="Timeout in seconds for the LLM reviewer subprocess (default: %(default)s)",
     )
