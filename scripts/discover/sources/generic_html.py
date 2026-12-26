@@ -131,6 +131,26 @@ def looks_like_non_job_link(text: str, href: str) -> bool:
     )
 
 
+def probe_asdro_homepage(source: SourceConfig, terms: list[str], links: list[dict[str, str]]) -> Coverage:
+    careers_urls = sorted({
+        urljoin(source.url, link["href"])
+        for link in links
+        if helpers.normalize_whitespace(link["text"]).casefold() in {"karriere", "stellenangebote", "careers", "jobs"}
+        and urlparse(urljoin(source.url, link["href"])).scheme in {"http", "https"}
+        and not is_same_page_link(source.url, urljoin(source.url, link["href"]))
+    })
+    limitation = "ASDRO's homepage did not expose a linked careers board."
+    if careers_urls:
+        limitation = "ASDRO's homepage linked possible careers pages without establishing vacancy coverage: " + ", ".join(careers_urls)
+    return Coverage(
+        source=source.source, source_url=source.url, discovery_mode=source.discovery_mode,
+        cadence_group=source.cadence_group, last_checked=source.last_checked, due_today=False,
+        status="partial", listing_pages_scanned=1, search_terms_tried=terms,
+        result_pages_scanned="homepage_probe=1", direct_job_pages_opened=0,
+        enumerated_jobs=0, matched_jobs=0, limitations=[limitation],
+    )
+
+
 def collect_job_links(html: str, base_url: str, path_fragment: str) -> dict[str, str]:
     parser = helpers.LinkCollector()
     parser.feed(html)
@@ -355,6 +375,9 @@ def discover_html(source: SourceConfig, terms: list[str], timeout_seconds: int) 
     html = fetch_listing(source.url, timeout_seconds)
     parser = helpers.LinkCollector()
     parser.feed(html)
+    source_location = urlparse(source.url)
+    if source_location.hostname in {"asdro.de", "www.asdro.de"} and source_location.path in {"", "/"}:
+        return probe_asdro_homepage(source, terms, parser.links)
     candidates: list[Candidate] = []
     seen_urls: set[str] = set()
     enumerated_urls: set[str] = set()
