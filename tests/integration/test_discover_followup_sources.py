@@ -1927,6 +1927,40 @@ def test_ashby_null_detail_preserves_other_roles_and_explicit_empty_board(monkey
     assert verified_empty.enumerated_jobs == 0
 
 
+
+@pytest.mark.parametrize("error_stage", ["board", "detail"])
+def test_ashby_keeps_usable_graphql_data_alongside_field_errors(monkeypatch, error_stage):
+    source = discover_jobs.SourceConfig(
+        "Ashby", "https://jobs.ashbyhq.com/example", "ashby_api", None, "every_run",
+    )
+    board = {"jobBoard": {"teams": [], "jobPostings": [
+        {"id": "job-1", "title": "Security Engineer", "compensationTierSummary": None},
+    ]}}
+    detail = {"jobPosting": {
+        "descriptionHtml": "<p>Perform security design reviews.</p>",
+        "compensationTierSummary": None,
+    }}
+
+    def post(url, payload, timeout, headers=None):
+        stage = "board" if payload["operationName"] == "ApiJobBoardWithTeams" else "detail"
+        response = {"data": board if stage == "board" else detail}
+        if stage == error_stage:
+            path = ["jobBoard", "jobPostings", 0] if stage == "board" else ["jobPosting"]
+            response["errors"] = [{"message": "upstream internal diagnostic", "path": [*path, "compensationTierSummary"]}]
+        return response
+
+    monkeypatch.setattr(discover_http, "post_json", post)
+    coverage = discover_jobs.discover_ashby_api(source, ["security"], 5)
+
+    assert coverage.status == "partial"
+    assert coverage.enumerated_jobs == coverage.direct_job_pages_opened == 1
+    assert [(job.url, job.description) for job in coverage.candidates] == [
+        ("https://jobs.ashbyhq.com/example/job-1", "Perform security design reviews."),
+    ]
+    assert any(error_stage in note.lower() and "GraphQL" in note for note in coverage.limitations)
+    assert all("upstream internal diagnostic" not in note for note in coverage.limitations)
+
+
 def test_discover_ashby_api_enriches_candidates_with_detail_sections(monkeypatch):
     source = discover_jobs.SourceConfig(
         source="Example Ashby",
