@@ -151,7 +151,9 @@ def test_enbw_enriched_role_ignores_template_token_and_skips_closed_vacancy(tmp_
         html = filled + f'<div id="csrfToken">{token}</div>'
         if body:
             data = {"jobDetail": {"data": {"job": {"description": f"<p>{body}</p><p>{stable_reference}</p>"}}}}
-            html += f"<script>phApp.ddo = {json.dumps(data)};</script>"
+            html += f"<script>phApp.ddo={json.dumps(data)};</script>"
+        else:
+            html += '<script>phApp.ddo={"jobDetail":{"status":200,"hits":0,"data":{}}};</script>'
         monkeypatch.setattr(http, "fetch_text", lambda *_: html)
         enrich_candidate_descriptions(coverage, 5)
         assert coverage.matched_jobs == len(coverage.candidates)

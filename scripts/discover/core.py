@@ -207,10 +207,7 @@ def enrich_candidate_descriptions(
         def fetch_description(url: str, timeout: int) -> str:
             return helpers.visible_text_from_html(http.fetch_text(url, timeout, headers=BND_HTTP_HEADERS))
     elif coverage.discovery_mode == "enbw_phenom":
-        from discover.sources.enbw import enbw_job_description
-
-        def fetch_description(url: str, timeout: int) -> str | None:
-            return enbw_job_description(http.fetch_text(url, timeout))
+        from discover.sources.enbw import fetch_enbw_job_description as fetch_description
     else:
         if coverage.discovery_mode in {"thales_html", "thales_browser"}:
             from discover.sources.thales import thales_description as extract_description
@@ -263,6 +260,8 @@ def enrich_candidate_descriptions(
         coverage.matched_jobs = len(coverage.candidates)
     if failures:
         coverage.limitations.append(f"JD fetch failed for {failures} candidate(s)")
+        if coverage.discovery_mode == "enbw_phenom" and coverage.status == "complete":
+            coverage.status = "partial"
     if budget_exhausted_at is not None:
         unfilled = sum(1 for c in coverage.candidates if not c.description)
         coverage.limitations.append(
