@@ -28,9 +28,13 @@ Behaviour:
   keyword query.
 - Parses the ``phApp.ddo`` / ``eagerLoadRefineSearch`` payload embedded in the
   static HTML; no JavaScript is executed.
-- Opens matched job detail pages within the shared ``JD_FETCH_*`` limits and
-  stores the embedded ``jobDetail`` description, bounded through
-  ``helpers.set_candidate_description``.
+- Skips the remaining term searches after
+  ``PHENOM_MAX_FAILED_SEARCHES_IN_A_ROW`` failures in a row.
+- Opens matched job detail pages and stores the embedded ``jobDetail``
+  description, bounded through ``helpers.set_candidate_description``.
+- Starts no request later than ``PHENOM_SCAN_SECONDS`` into the scan. Matched jobs
+  whose page was not opened by then say so in their description, and coverage is
+  partial.
 
 Supported source ``filters``: none; encode native Phenom parameters in the
 source URL.
@@ -53,7 +57,6 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse
 
 from discover import helpers, http
-from discover.constants import JD_FETCH_HARD_CEILING, JD_FETCH_WALL_CLOCK_BUDGET_SECONDS
 from discover.core import Candidate, Coverage, SourceConfig
 from discover.registry import SourceAdapter
 
@@ -62,11 +65,16 @@ from discover.registry import SourceAdapter
 PHENOM_BOARD_PAGE_SIZE = 500
 PHENOM_MAX_BOARD_PAGES = 20
 PHENOM_MAX_PAGES_PER_TERM = 5
+PHENOM_MAX_FAILED_SEARCHES_IN_A_ROW = 2
+# Half of run_track.sh's 1800-second discovery limit, which all sources share. It
+# still opens about 100 job pages at 8.5 seconds each, as measured on a slow host.
+PHENOM_SCAN_SECONDS = 900
 PHENOM_DDO_MARKER = "phApp.ddo = "
 PHENOM_SEARCH_MARKER = '"eagerLoadRefineSearch":'
 PHENOM_SEARCH_PATH = "/search-results"
 PHENOM_SEARCH_QUERY_KEYS = {"keywords", "from", "s"}
 UNTITLED = "unknown"
+PHENOM_UNOPENED_DESCRIPTION = "Not available: the scan reached its time limit before opening this posting."
 
 
 def extract_phenom_search_payload(html: str) -> dict[str, Any] | None:
@@ -197,14 +205,17 @@ def enrich_phenom_candidate_details(
     candidates_by_url: dict[str, Candidate],
     timeout_seconds: int,
     limitations: list[str],
-) -> tuple[int, int]:
-    """Return how many detail pages were opened and how many the fetch limits left out."""
+    deadline: float,
+) -> int:
     direct_job_pages_opened = 0
     failed = 0
-    deadline = time.monotonic() + JD_FETCH_WALL_CLOCK_BUDGET_SECONDS
+    unopened = 0
     for candidate in candidates_by_url.values():
-        if direct_job_pages_opened + failed >= JD_FETCH_HARD_CEILING or time.monotonic() >= deadline:
-            break
+        if time.monotonic() >= deadline:
+            unopened += 1
+            # Left empty, the shared description step would store page navigation instead.
+            helpers.set_candidate_description(candidate, PHENOM_UNOPENED_DESCRIPTION)
+            continue
         try:
             description = phenom_detail_description(http.fetch_text(candidate.url, timeout_seconds))
         except Exception:
@@ -214,7 +225,12 @@ def enrich_phenom_candidate_details(
         helpers.set_candidate_description(candidate, description)
     if failed:
         limitations.append(f"Phenom detail page errored for {failed} of {len(candidates_by_url)} matched roles")
-    return direct_job_pages_opened, len(candidates_by_url) - direct_job_pages_opened - failed
+    if unopened:
+        limitations.append(
+            f"Phenom scan limit of {PHENOM_SCAN_SECONDS} seconds left {unopened} of "
+            f"{len(candidates_by_url)} matched roles without a description"
+        )
+    return direct_job_pages_opened
 
 
 @dataclass
@@ -331,6 +347,7 @@ def read_phenom_listing(
     keywords: str,
     timeout_seconds: int,
     *,
+    deadline: float,
     page_size: int | None,
     max_pages: int,
     passes: int = 1,
@@ -352,6 +369,9 @@ def read_phenom_listing(
         unusable_rows = False
         listing.problem = "capped"
         for _ in range(max_pages):
+            if time.monotonic() >= deadline:
+                listing.problem = "out of time"
+                return listing
             try:
                 html = http.fetch_text(
                     build_phenom_search_url(source.url, keywords, offset, page_size), timeout_seconds
@@ -423,6 +443,8 @@ def phenom_search_limitations(searches: list[PhenomListing]) -> list[str]:
         "stalled": "Phenom search repeated or returned an empty page before exhausting the listing",
         "incomplete": "Phenom search returned fewer distinct, identified jobs than its reported total",
         "untotalled": "Phenom search reported no usable total",
+        "out of time": f"Phenom scan limit of {PHENOM_SCAN_SECONDS} seconds reached",
+        "skipped": "Phenom search skipped after repeated failures",
     }
     limitations.extend(
         f"{reason} for {len(by_problem[problem])} of {len(searches)} searches"
@@ -433,11 +455,13 @@ def phenom_search_limitations(searches: list[PhenomListing]) -> list[str]:
 
 
 def discover_phenom_html(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
+    deadline = time.monotonic() + PHENOM_SCAN_SECONDS
     board = read_phenom_listing(
         source,
         terms,
         "",
         timeout_seconds,
+        deadline=deadline,
         page_size=PHENOM_BOARD_PAGE_SIZE,
         max_pages=PHENOM_MAX_BOARD_PAGES,
         passes=2,
@@ -447,17 +471,23 @@ def discover_phenom_html(source: SourceConfig, terms: list[str], timeout_seconds
         scope_keywords = phenom_url_keywords(source.url)
         # A board that yields nothing may be refusing the page size, so search with its default.
         page_size = PHENOM_BOARD_PAGE_SIZE if board.distinct_jobs else None
-        searches = [
-            read_phenom_listing(
+        failed_in_a_row = 0
+        for term in terms:
+            keywords = helpers.normalize_whitespace(f"{scope_keywords} {term}")
+            if failed_in_a_row >= PHENOM_MAX_FAILED_SEARCHES_IN_A_ROW:
+                searches.append(PhenomListing(keywords, problem="skipped"))
+                continue
+            search = read_phenom_listing(
                 source,
                 terms,
-                helpers.normalize_whitespace(f"{scope_keywords} {term}"),
+                keywords,
                 timeout_seconds,
+                deadline=deadline,
                 page_size=page_size,
                 max_pages=PHENOM_MAX_PAGES_PER_TERM,
             )
-            for term in terms
-        ]
+            searches.append(search)
+            failed_in_a_row = failed_in_a_row + 1 if search.problem in {"errored", "unreadable"} else 0
 
     listings = [board, *searches]
     limitations = phenom_search_limitations(searches)
@@ -468,14 +498,9 @@ def discover_phenom_html(source: SourceConfig, terms: list[str], timeout_seconds
             # Searches that miss a known match may miss others the board listing did not reach.
             limitations.append(f"Phenom term searches left out {len(omitted)} matched roles the board listing showed")
     candidates_by_url = merge_phenom_candidates(listings)
-    direct_job_pages_opened, details_left = enrich_phenom_candidate_details(candidates_by_url, timeout_seconds, limitations)
-    status = "partial" if limitations else "complete"
-    if details_left:
-        # The jobs themselves were listed, so this does not make the coverage partial.
-        limitations.append(
-            f"Phenom detail fetch limit reached; {details_left} of {len(candidates_by_url)} matched roles "
-            "left to the shared description step"
-        )
+    direct_job_pages_opened = enrich_phenom_candidate_details(
+        candidates_by_url, timeout_seconds, limitations, deadline
+    )
 
     board_label = f"whole board ({board.problem})" if board.problem else "whole board"
     return Coverage(
@@ -485,7 +510,7 @@ def discover_phenom_html(source: SourceConfig, terms: list[str], timeout_seconds
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status=status,
+        status="partial" if limitations else "complete",
         listing_pages_scanned=sum(listing.pages for listing in listings),
         search_terms_tried=terms,
         result_pages_scanned=", ".join(

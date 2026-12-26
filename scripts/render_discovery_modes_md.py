@@ -245,7 +245,7 @@ MODE_DETAILS = {
     "phenom_html": {
         "url_shape": "Phenom-hosted `https://<host>/<locale-path>/search-results` page, optionally with `keywords=` and other native query parameters, e.g. `https://careers.bcg.com/global/en/search-results?keywords=BCG%20X`.",
         "filters": "encode `keywords=` and other native Phenom parameters in the source URL",
-        "limitations": "Lists the whole board once at up to 500 jobs per page and matches terms locally against title, teaser, skills, category and location; URL keywords act as a scope filter. If that listing is incomplete or needs more than 20 pages, also runs one keyword search per term with a cap of 5 result pages each. Opens matched job-detail pages for the embedded description, up to 200 pages or 60 seconds.",
+        "limitations": "Lists the whole board once at up to 500 jobs per page and matches terms locally against title, teaser, skills, category and location; URL keywords act as a scope filter. If that listing is incomplete or needs more than 20 pages, also runs one keyword search per term with a cap of 5 result pages each. Opens matched job-detail pages for the embedded description. Starts no request after 900 seconds; jobs left without a description by then make the coverage partial.",
     },
     "pinpoint_api": {
         "url_shape": "`https://<company>.pinpointhq.com/`",
