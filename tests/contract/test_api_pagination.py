@@ -25,7 +25,7 @@ def test_pagination_does_not_claim_complete_when_jobs_are_missing(mode, scenario
         if mode == 'ibm_api':
             return {'hits': {'total': {'value': 2}, 'hits': [] if empty else [{'_id': str(n), '_source': {'title': f'Security Engineer {n}', 'url': f'https://careers.ibm.com/job/{n}'}}]}}
         return {'eagerLoadRefineSearch': {'hits': 1, 'totalHits': 2, 'data': {'jobs': [] if empty else [{'jobId': str(n), 'title': f'Security Engineer {n}'}]}}}
-    def post(url, data, timeout_seconds, headers=None):
+    def post(url, data, timeout_seconds, headers=None, **kwargs):
         return payload(data.get('offset', data.get('from', 0)))
     def text(url, timeout_seconds, headers=None):
         from urllib.parse import parse_qs, urlparse
