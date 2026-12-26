@@ -186,6 +186,7 @@ def enrich_candidate_descriptions(
 
     attempts = 0
     failures = 0
+    closed_urls: set[str] = set()
     budget_exhausted_at: int | None = None
     started_at = time.monotonic()
     deadline = started_at + max_seconds
@@ -204,6 +205,8 @@ def enrich_candidate_descriptions(
 
         def fetch_description(url: str, timeout: int) -> str:
             return helpers.visible_text_from_html(http.fetch_text(url, timeout, headers=BND_HTTP_HEADERS))
+    elif coverage.discovery_mode == "enbw_phenom":
+        from discover.sources.enbw import fetch_enbw_job_description as fetch_description
     else:
         if coverage.discovery_mode in {"thales_html", "thales_browser"}:
             from discover.sources.thales import thales_description as extract_description
@@ -242,7 +245,10 @@ def enrich_candidate_descriptions(
         except Exception:
             failures += 1
             continue
-        if (coverage.discovery_mode == "workday_api" and not text) or (
+        if text is None:
+            closed_urls.add(url)
+            continue
+        if (coverage.discovery_mode in {"workday_api", "enbw_phenom"} and not text) or (
             coverage.discovery_mode == "bundeswehr_jobsuche" and helpers.is_bundeswehr_loading_shell(text)
         ):
             failures += 1
@@ -251,8 +257,13 @@ def enrich_candidate_descriptions(
             failures += 1
             continue
         helpers.set_candidate_description(candidate, text, char_budget=char_budget)
+    if closed_urls:
+        coverage.candidates[:] = [candidate for candidate in coverage.candidates if candidate.url not in closed_urls]
+        coverage.matched_jobs = len(coverage.candidates)
     if failures:
         coverage.limitations.append(f"JD fetch failed for {failures} candidate(s)")
+        if coverage.discovery_mode == "enbw_phenom" and coverage.status == "complete":
+            coverage.status = "partial"
     if budget_exhausted_at is not None:
         unfilled = sum(1 for c in coverage.candidates if not c.description)
         coverage.limitations.append(

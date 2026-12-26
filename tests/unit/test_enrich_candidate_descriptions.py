@@ -473,3 +473,38 @@ def test_workday_fallback_reads_job_posting_and_rejects_loading_shell(monkeypatc
     assert active.description == "Build and maintain security services."
     assert unavailable.description == ""
     assert coverage.limitations == ["JD fetch failed for 1 candidate(s)"]
+
+
+def test_enbw_requires_positive_closure_evidence_and_recovers_both_structured_formats(monkeypatch):
+    from urllib.error import HTTPError
+
+    board = "https://careers.enbw.com/de/de/search-results"
+    notice = "<h2>The job you are trying to apply for has been filled.</h2>"
+    cases = {
+        "native": notice + '<script>phApp.ddo={"jobDetail":{"hits":1,"data":{"job":'
+                         '{"description":"<p>Develop access controls.</p>"}}}};</script>',
+        "jsonld": notice + '<script type = "application/ld+json">{"@type":"JobPosting",'
+                         '"description":"<p>Audit secure services.</p>"}</script>',
+        "uncertain": notice + '<script>phApp.ddo={"jobDetail":{"status":503,"hits":0,"data":{}}};</script>',
+        "closed": notice + '<script>phApp.ddo = {"jobDetail":{"status":200,"hits":0,"data":{}}};</script>',
+    }
+
+    def fetch(url, timeout):
+        key = url.rsplit("/", 1)[-1]
+        if key == "gone":
+            raise HTTPError(url, 410, "Gone", {}, None)
+        return cases[key]
+
+    candidates = [Candidate("EnBW", "Security Engineer", f"{board}/{key}", board) for key in (*cases, "gone")]
+    coverage = _coverage(candidates)
+    coverage.discovery_mode = "enbw_phenom"
+    monkeypatch.setattr(http, "fetch_text", fetch)
+    enrich_candidate_descriptions(coverage, 5)
+    assert coverage.status == "partial"
+    assert coverage.matched_jobs == 3
+    assert [(job.url.rsplit("/", 1)[-1], job.description) for job in coverage.candidates] == [
+        ("native", "Develop access controls."),
+        ("jsonld", "Audit secure services."),
+        ("uncertain", ""),
+    ]
+    assert any("JD fetch failed for 1" in note for note in coverage.limitations)

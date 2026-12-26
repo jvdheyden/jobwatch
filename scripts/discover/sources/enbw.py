@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urlparse
 
 from discover import helpers, http
 from discover.core import Candidate, Coverage, SourceConfig
 from discover.registry import SourceAdapter
+from discover.sources.phenom import read_phenom_job_detail, read_phenom_job_posting
 
 
 ENBW_RESULTS_PAGE_SIZE = 10
@@ -34,6 +36,32 @@ def build_enbw_apply_url(source_url: str, job_seq_no: str) -> str:
     parsed = urlparse(source_url)
     base = f"{parsed.scheme}://{parsed.netloc}"
     return helpers.normalize_url_without_fragment(f"{base}/de/de/apply?{urlencode({'jobSeqNo': job_seq_no})}")
+
+
+def enbw_job_description(content: str) -> str | None:
+    """Return a structured job body, or None for a confirmed filled posting."""
+    embedded_job, confirmed_empty = read_phenom_job_detail(content)
+    job_posting = read_phenom_job_posting(content)
+    for job in (embedded_job, job_posting):
+        description = job.get("description")
+        if isinstance(description, str):
+            text = helpers.visible_text_from_html(description)
+            if text:
+                return text
+    if confirmed_empty and not job_posting:
+        visible = helpers.visible_text_from_html(content).casefold()
+        if "the job you are trying to apply for has been filled" in visible:
+            return None
+    return ""
+
+
+def fetch_enbw_job_description(url: str, timeout_seconds: int) -> str | None:
+    try:
+        return enbw_job_description(http.fetch_text(url, timeout_seconds))
+    except HTTPError as exc:
+        if exc.code == 410:
+            return None
+        raise
 
 
 def discover_enbw_phenom(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
