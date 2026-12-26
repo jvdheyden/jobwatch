@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 from html import unescape
+from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
 from discover import helpers, http
@@ -17,6 +18,13 @@ VERFASSUNGSSCHUTZ_RSS_URL = "https://www.verfassungsschutz.de/SiteGlobals/Functi
 AUSWAERTIGES_AMT_ACTION_RE = re.compile(
     r'(?:action|dataUrl)="(?P<endpoint>/ajax/json-filterlist/[^"]+)"',
     flags=re.IGNORECASE,
+)
+BND_HTTP_HEADERS = {"User-Agent": "jobwatch"}
+BND_EMPTY_RE = re.compile(
+    r'<div[^>]*id="sprg415980"[^>]*>\s*'
+    r'<div class="row align-center">\s*<div class="column small-12 large-8 text-center">\s*'
+    r'<h2>\s*</h2>\s*<p class="subheadline">\s*</p>\s*</div>\s*</div>\s*</div>',
+    re.IGNORECASE,
 )
 BND_RESULT_RE = re.compile(
     r'<a[^>]+href="(?P<href>[^"]*SharedDocs/Stellenangebote/DE/Stellenangebote/[^"]*)"[^>]*class="c-career-item__link"[^>]*>'
@@ -288,13 +296,24 @@ def discover_bnd_career_search(source: SourceConfig, terms: list[str], timeout_s
 
     for term in terms:
         try:
-            html = http.fetch_text(build_bnd_search_url(source.url, term, 1), timeout_seconds)
-        except Exception:
+            html = http.fetch_text(
+                build_bnd_search_url(source.url, term, 1), timeout_seconds, headers=BND_HTTP_HEADERS,
+            )
+        except Exception as exc:
+            if not limitations:
+                detail = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+                limitations.append(f"BND listing request for {term!r} failed: {detail}")
+            errored_terms.append(term)
+            continue
+        matches = list(BND_RESULT_RE.finditer(html))
+        if not matches and not BND_EMPTY_RE.search(html):
+            if not limitations:
+                limitations.append(f"BND returned an unrecognized listing page for {term!r}")
             errored_terms.append(term)
             continue
         listing_pages_scanned += 1
         term_seen = 0
-        for match in BND_RESULT_RE.finditer(html):
+        for match in matches:
             absolute_url = helpers.normalize_url_without_fragment(urljoin(base_url, unescape(match.group("href"))))
             raw_urls.add(absolute_url)
             title = helpers.strip_html_fragment(match.group("title")) or "unknown"
@@ -336,7 +355,7 @@ def discover_bnd_career_search(source: SourceConfig, terms: list[str], timeout_s
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="partial" if limitations else "complete",
+        status=("partial" if listing_pages_scanned else "failed") if limitations else "complete",
         listing_pages_scanned=listing_pages_scanned,
         search_terms_tried=terms,
         result_pages_scanned=", ".join(result_summaries) if result_summaries else "none",
