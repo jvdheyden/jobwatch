@@ -1874,6 +1874,59 @@ def test_discover_alphatheta_falls_back_to_generic_enumeration(monkeypatch):
     assert candidate.url == "https://alphatheta.com/careers/security-engineer"
 
 
+@pytest.mark.parametrize(
+    ("response", "reason"),
+    [
+        ({"data": None}, "data object"),
+        ({"data": {"jobBoard": None}}, "no jobBoard"),
+        ({"data": {"jobBoard": {"teams": []}}}, "jobPostings list"),
+        ({"data": {"jobBoard": {"jobPostings": {}}}}, "jobPostings list"),
+        ({"data": None, "errors": [{"message": "raw upstream diagnostic"}]}, "GraphQL errors"),
+    ],
+)
+def test_ashby_invalid_board_is_failed_not_empty(monkeypatch, response, reason):
+    source = discover_jobs.SourceConfig("Ashby", "https://jobs.ashbyhq.com/example", "ashby_api", None, "every_run")
+    monkeypatch.setattr(discover_http, "post_json", lambda *args, **kwargs: response)
+    coverage = discover_jobs.discover_ashby_api(source, ["security"], 5)
+    assert coverage.status == "failed"
+    assert reason in coverage.limitations[0]
+    assert "raw upstream diagnostic" not in coverage.limitations[0]
+
+
+def test_ashby_null_detail_preserves_other_roles_and_explicit_empty_board(monkeypatch):
+    source = discover_jobs.SourceConfig(
+        "Ashby", "https://jobs.ashbyhq.com/Example%20Org", "ashby_api", None, "every_run",
+    )
+    postings = [
+        {"id": "missing", "title": "Security Engineer"},
+        {"id": "healthy", "title": "Security Architect"},
+    ]
+
+    def post(url, payload, timeout, headers=None):
+        variables = payload["variables"]
+        assert variables["organizationHostedJobsPageName"] == "Example Org"
+        if payload["operationName"] == "ApiJobBoardWithTeams":
+            return {"data": {"jobBoard": {"teams": None, "jobPostings": postings}}}
+        if variables["jobPostingId"] == "missing":
+            return {"data": {"jobPosting": None}}
+        return {"data": {"jobPosting": {"descriptionHtml": "<p>Conduct secure design reviews.</p>"}}}
+
+    monkeypatch.setattr(discover_http, "post_json", post)
+    coverage = discover_jobs.discover_ashby_api(source, ["security"], 5)
+    assert coverage.status == "partial"
+    assert coverage.direct_job_pages_opened == 1
+    assert "no jobPosting record" in coverage.limitations[0]
+    assert [(job.url, job.description) for job in coverage.candidates] == [
+        ("https://jobs.ashbyhq.com/Example%20Org/missing", ""),
+        ("https://jobs.ashbyhq.com/Example%20Org/healthy", "Conduct secure design reviews."),
+    ]
+
+    postings.clear()
+    verified_empty = discover_jobs.discover_ashby_api(source, ["security"], 5)
+    assert verified_empty.status == "complete"
+    assert verified_empty.enumerated_jobs == 0
+
+
 def test_discover_ashby_api_enriches_candidates_with_detail_sections(monkeypatch):
     source = discover_jobs.SourceConfig(
         source="Example Ashby",
@@ -2081,56 +2134,3 @@ def test_discover_personio_page_falls_back_to_xml_feed(monkeypatch):
     assert candidate.title == "Senior Security Engineer"
     assert candidate.url == "https://example.jobs.personio.de/job/4242"
     assert candidate.location == "Berlin"
-
-
-@pytest.mark.parametrize(
-    ("response", "reason"),
-    [
-        ({"data": None}, "data object"),
-        ({"data": {"jobBoard": None}}, "no jobBoard"),
-        ({"data": {"jobBoard": {"teams": []}}}, "jobPostings list"),
-        ({"data": {"jobBoard": {"jobPostings": {}}}}, "jobPostings list"),
-        ({"data": None, "errors": [{"message": "raw upstream diagnostic"}]}, "GraphQL errors"),
-    ],
-)
-def test_ashby_invalid_board_is_failed_not_empty(monkeypatch, response, reason):
-    source = discover_jobs.SourceConfig("Ashby", "https://jobs.ashbyhq.com/example", "ashby_api", None, "every_run")
-    monkeypatch.setattr(discover_http, "post_json", lambda *args, **kwargs: response)
-    coverage = discover_jobs.discover_ashby_api(source, ["security"], 5)
-    assert coverage.status == "failed"
-    assert reason in coverage.limitations[0]
-    assert "raw upstream diagnostic" not in coverage.limitations[0]
-
-
-def test_ashby_null_detail_preserves_other_roles_and_explicit_empty_board(monkeypatch):
-    source = discover_jobs.SourceConfig(
-        "Ashby", "https://jobs.ashbyhq.com/Example%20Org", "ashby_api", None, "every_run",
-    )
-    postings = [
-        {"id": "missing", "title": "Security Engineer"},
-        {"id": "healthy", "title": "Security Architect"},
-    ]
-
-    def post(url, payload, timeout, headers=None):
-        variables = payload["variables"]
-        assert variables["organizationHostedJobsPageName"] == "Example Org"
-        if payload["operationName"] == "ApiJobBoardWithTeams":
-            return {"data": {"jobBoard": {"teams": None, "jobPostings": postings}}}
-        if variables["jobPostingId"] == "missing":
-            return {"data": {"jobPosting": None}}
-        return {"data": {"jobPosting": {"descriptionHtml": "<p>Conduct secure design reviews.</p>"}}}
-
-    monkeypatch.setattr(discover_http, "post_json", post)
-    coverage = discover_jobs.discover_ashby_api(source, ["security"], 5)
-    assert coverage.status == "partial"
-    assert coverage.direct_job_pages_opened == 1
-    assert "no jobPosting record" in coverage.limitations[0]
-    assert [(job.url, job.description) for job in coverage.candidates] == [
-        ("https://jobs.ashbyhq.com/Example%20Org/missing", ""),
-        ("https://jobs.ashbyhq.com/Example%20Org/healthy", "Conduct secure design reviews."),
-    ]
-
-    postings.clear()
-    verified_empty = discover_jobs.discover_ashby_api(source, ["security"], 5)
-    assert verified_empty.status == "complete"
-    assert verified_empty.enumerated_jobs == 0
