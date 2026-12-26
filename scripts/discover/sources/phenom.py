@@ -10,41 +10,57 @@ parameter on the source URL is preserved on the search requests.
 
 Behaviour:
 
-- Runs one keyword search per configured term and pages through the results
-  with ``from=<offset>`` (without ``s=1``, which makes Phenom drop the keyword
-  query) up to ``PHENOM_MAX_PAGES_PER_TERM`` pages per term.
-- When the source URL carries ``keywords=``, those keywords are prepended to
-  every term query and a posting is only kept when its searchable payload also
-  contains them. Phenom keyword search ranks fuzzily instead of filtering, so
-  the URL keywords act as the configured scope of the source.
+- Lists the whole board once without keywords, asking for
+  ``PHENOM_BOARD_PAGE_SIZE`` jobs per page, and matches the configured terms
+  locally. Phenom keyword search ranks fuzzily and can leave out postings that
+  contain the keywords, so the listing does not depend on it.
+- ``keywords=`` in the source URL is the configured scope of the source: a
+  posting is only kept when its searchable payload also contains those keywords.
+- Ranking can shift between page requests, which repeats some jobs and skips
+  others. A listing is complete only when it yields as many distinct, identified
+  jobs as the reported total; the board is read a second time to reach that.
+- When the board listing stays incomplete, fails, or needs more than
+  ``PHENOM_MAX_BOARD_PAGES`` pages (some tenants ignore ``size`` and serve 10 jobs
+  per page), one keyword search per term runs as well, up to
+  ``PHENOM_MAX_PAGES_PER_TERM`` pages each. Coverage is then complete only when
+  every term search is.
+- Pages with ``from=<offset>`` and without ``s=1``, which makes Phenom drop the
+  keyword query.
 - Parses the ``phApp.ddo`` / ``eagerLoadRefineSearch`` payload embedded in the
   static HTML; no JavaScript is executed.
-- Opens matched job detail pages and stores the embedded ``jobDetail``
-  description, bounded through ``helpers.set_candidate_description``.
+- Opens matched job detail pages within the shared ``JD_FETCH_*`` limits and
+  stores the embedded ``jobDetail`` description, bounded through
+  ``helpers.set_candidate_description``.
 
 Supported source ``filters``: none; encode native Phenom parameters in the
 source URL.
 
-Known limitations: queries whose results exceed the per-term page cap, or whose
-pagination repeats or runs empty before the reported total, are reported as a
-coverage limitation. Tenants with bespoke URL layouts keep their
-dedicated providers (``thales_html``, ``enbw_phenom``).
+Known limitations: terms are matched against title, teaser, skills, category and
+location, not the full description. Term searches that exceed the page cap, or
+end before the reported total, are reported as a coverage limitation. Tenants
+with bespoke URL layouts keep their dedicated providers (``thales_html``,
+``enbw_phenom``).
 """
 
 from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse
 
 from discover import helpers, http
+from discover.constants import JD_FETCH_HARD_CEILING, JD_FETCH_WALL_CLOCK_BUDGET_SECONDS
 from discover.core import Candidate, Coverage, SourceConfig
 from discover.registry import SourceAdapter
 
 
-PHENOM_RESULTS_PAGE_SIZE = 10
+# Phenom serves at most 500 jobs per page.
+PHENOM_BOARD_PAGE_SIZE = 500
+PHENOM_MAX_BOARD_PAGES = 20
 PHENOM_MAX_PAGES_PER_TERM = 5
 PHENOM_DDO_MARKER = "phApp.ddo = "
 PHENOM_SEARCH_MARKER = '"eagerLoadRefineSearch":'
@@ -66,14 +82,18 @@ def phenom_url_keywords(source_url: str) -> str:
     return helpers.normalize_whitespace(" ".join(value for key, value in query if key == "keywords"))
 
 
-def build_phenom_search_url(source_url: str, keywords: str, offset: int) -> str:
+def build_phenom_search_url(source_url: str, keywords: str, offset: int, page_size: int | None = None) -> str:
     parsed = urlparse(source_url)
+    replaced_keys = PHENOM_SEARCH_QUERY_KEYS | ({"size"} if page_size else set())
     params = [
         (key, value)
         for key, value in parse_qsl(parsed.query, keep_blank_values=True)
-        if key not in PHENOM_SEARCH_QUERY_KEYS
+        if key not in replaced_keys
     ]
-    params.append(("keywords", keywords))
+    if keywords:
+        params.append(("keywords", keywords))
+    if page_size:
+        params.append(("size", str(page_size)))
     if offset:
         # Phenom drops the keyword query when the `s=1` flag accompanies `from=`,
         # so paging sends the offset alone.
@@ -176,10 +196,14 @@ def enrich_phenom_candidate_details(
     candidates_by_url: dict[str, Candidate],
     timeout_seconds: int,
     limitations: list[str],
-) -> int:
+) -> tuple[int, int]:
+    """Return how many detail pages were opened and how many the fetch limits left out."""
     direct_job_pages_opened = 0
     failed = 0
+    deadline = time.monotonic() + JD_FETCH_WALL_CLOCK_BUDGET_SECONDS
     for candidate in candidates_by_url.values():
+        if direct_job_pages_opened + failed >= JD_FETCH_HARD_CEILING or time.monotonic() >= deadline:
+            break
         try:
             detail_html = http.fetch_text(candidate.url, timeout_seconds)
         except Exception:
@@ -189,108 +213,234 @@ def enrich_phenom_candidate_details(
         helpers.set_candidate_description(candidate, phenom_detail_description(detail_html))
     if failed:
         limitations.append(f"Phenom detail page fetch errored for {failed} of {len(candidates_by_url)} matched roles")
-    return direct_job_pages_opened
+    return direct_job_pages_opened, len(candidates_by_url) - direct_job_pages_opened - failed
+
+
+@dataclass
+class PhenomListing:
+    """Everything one search yielded, and why it stopped before being complete."""
+
+    keywords: str
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    distinct_ids: set[str] = field(default_factory=set)
+    total: int | None = None
+    pages: int = 0
+    problem: str = ""
+
+    def summary(self, label: str) -> str:
+        total = "unknown" if self.total is None else self.total
+        return f"{label}={self.pages}p/{len(self.distinct_ids)}of{total}"
+
+
+def phenom_row_id(row: object, *keys: str) -> str:
+    if not isinstance(row, dict):
+        return ""
+    values = (helpers.normalize_whitespace(helpers.join_text(row.get(key))) for key in keys)
+    return next((value for value in values if value), "")
+
+
+def phenom_row_identity(row: object) -> str:
+    """Identify a posting; empty unless the row can be identified and matched."""
+    # `jobId` can repeat across postings that `totalHits` counts separately.
+    return phenom_row_id(row, "jobSeqNo", "jobId", "reqId") if phenom_row_id(row, "title") else ""
+
+
+def read_phenom_results_page(html: str) -> tuple[list[object], int | None] | None:
+    """Return a page's rows and usable total, or None when it has no readable result."""
+    try:
+        payload = extract_phenom_search_payload(html)
+    except (ValueError, RecursionError):
+        return None
+    if payload is None or payload.get("status") not in (None, 200, "200"):
+        return None
+    data = payload.get("data")
+    rows = data.get("jobs") if isinstance(data, dict) else data
+    if rows is None:
+        rows = []
+    if not isinstance(rows, list):
+        return None
+    total_text = str(payload.get("totalHits"))
+    total = int(total_text) if total_text.isdecimal() else None
+    return rows, None if total == 0 and rows else total
+
+
+def read_phenom_listing(
+    source_url: str,
+    keywords: str,
+    timeout_seconds: int,
+    *,
+    page_size: int | None,
+    max_pages: int,
+    passes: int = 1,
+) -> PhenomListing:
+    """Read one search until it yields its reported total of distinct jobs.
+
+    Each pass requests at most ``max_pages`` pages. A pass that ends short is
+    repeated while ``passes`` allow, keeping what earlier passes found.
+    """
+    listing = PhenomListing(keywords)
+    had_unusable_rows = False
+    total_disproved = False
+    for _ in range(passes):
+        offset = 0
+        pass_ids: set[str] = set()
+        unusable_rows = False
+        listing.problem = "capped"
+        for _ in range(max_pages):
+            try:
+                html = http.fetch_text(
+                    build_phenom_search_url(source_url, keywords, offset, page_size), timeout_seconds
+                )
+            except Exception:
+                listing.problem = "errored"
+                return listing
+            page = read_phenom_results_page(html)
+            if page is None:
+                listing.problem = "unreadable"
+                return listing
+            rows, total = page
+            listing.pages += 1
+            listing.rows.extend(row for row in rows if isinstance(row, dict))
+            offset += len(rows)
+            page_ids = {phenom_row_identity(row) for row in rows}
+            if "" in page_ids:
+                unusable_rows = True
+                page_ids.remove("")
+            repeated = page_ids <= pass_ids
+            pass_ids |= page_ids
+            listing.distinct_ids |= page_ids
+            if total is not None:
+                # The board can change while it is read, so keep the largest total.
+                listing.total = max(listing.total or 0, total)
+
+            # A total below the jobs read in one pass is wrong and proves nothing.
+            total_disproved = total_disproved or (listing.total is not None and len(pass_ids) > listing.total)
+            total_usable = listing.total is not None and not total_disproved
+            read_to_end = total_usable and offset >= listing.total
+            if (
+                total_usable
+                and len(listing.distinct_ids) >= listing.total
+                and not unusable_rows
+                and (read_to_end or not had_unusable_rows)
+            ):
+                listing.problem = ""
+                return listing
+            if read_to_end:
+                listing.problem = "incomplete"
+                break
+            if not rows or repeated:
+                listing.problem = "stalled" if total_usable else "untotalled"
+                break
+            if passes > 1 and listing.pages == 1 and total_usable and listing.total > len(rows) * max_pages:
+                # Out of reach at this page size; leave the requests to the term searches.
+                return listing
+        had_unusable_rows = had_unusable_rows or unusable_rows
+        if listing.problem == "capped":
+            return listing
+    return listing
+
+
+def phenom_search_limitations(searches: list[PhenomListing]) -> list[str]:
+    by_problem: dict[str, list[str]] = {}
+    for search in searches:
+        by_problem.setdefault(search.problem, []).append(search.keywords)
+    limitations = [
+        f"Phenom search payload for '{keywords}' was not found or not readable in the page HTML"
+        for keywords in by_problem.get("unreadable", [])
+    ]
+    if errored := by_problem.get("errored"):
+        limitations.append("Errored Phenom searches: " + ", ".join(sorted(set(errored))))
+    reasons = {
+        "capped": f"Phenom page cap of {PHENOM_MAX_PAGES_PER_TERM} pages per term reached",
+        "stalled": "Phenom search repeated or returned an empty page before exhausting the listing",
+        "incomplete": "Phenom search returned fewer distinct, identified jobs than its reported total",
+        "untotalled": "Phenom search reported no usable total",
+    }
+    limitations.extend(
+        f"{reason} for {len(by_problem[problem])} of {len(searches)} searches"
+        for problem, reason in reasons.items()
+        if problem in by_problem
+    )
+    return limitations
+
+
+def match_phenom_rows(
+    source: SourceConfig, terms: list[str], listings: list[tuple[str, PhenomListing]]
+) -> tuple[dict[str, Candidate], set[str]]:
+    """Match every listed row, so any occurrence of a job can supply the evidence."""
+    scope_keywords = phenom_url_keywords(source.url)
+    candidates_by_url: dict[str, Candidate] = {}
+    rows = [
+        (phenom_row_id(row, "jobId", "reqId", "jobSeqNo"), phenom_row_id(row, "title"), row, label)
+        for label, listing in listings
+        for row in listing.rows
+    ]
+    titled_ids = {job_id for job_id, title, _, _ in rows if title}
+    for job_id, title, row, label in rows:
+        # An untitled row would get its own URL, so prefer a titled row of the same job.
+        if not job_id or (not title and job_id in titled_ids):
+            continue
+        title = title or "unknown"
+        location = phenom_job_location(row)
+        searchable_text = phenom_job_searchable_text(row, title, location)
+        if scope_keywords and not helpers.match_terms(searchable_text, [scope_keywords]):
+            continue
+        matched_terms = sorted(set(helpers.match_terms(searchable_text, terms)))
+        if not matched_terms:
+            continue
+        helpers.merge_candidate(
+            candidates_by_url,
+            Candidate(
+                employer=source.source,
+                title=title,
+                url=build_phenom_job_url(source.url, job_id, title),
+                posting_id=job_id,
+                source_url=source.url,
+                location=location,
+                matched_terms=matched_terms,
+                notes=f"Enumerated through Phenom search-results HTML for {label}",
+            ),
+        )
+    return candidates_by_url, {job_id for job_id, _, _, _ in rows if job_id}
 
 
 def discover_phenom_html(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
-    candidates_by_url: dict[str, Candidate] = {}
-    raw_seen_ids: set[str] = set()
-    limitations: list[str] = []
-    result_summaries: list[str] = []
-    errored_queries: list[str] = []
-    capped_queries: list[str] = []
-    stalled_queries: list[str] = []
-    listing_pages_scanned = 0
-    scope_keywords = phenom_url_keywords(source.url)
-
-    for term in terms:
-        keywords = helpers.normalize_whitespace(f"{scope_keywords} {term}")
-        offset = 0
-        pages = 0
-        seen = 0
-        total: int | None = None
-        page_signatures: set[str] = set()
-        while pages < PHENOM_MAX_PAGES_PER_TERM:
-            search_url = build_phenom_search_url(source.url, keywords, offset)
-            try:
-                html = http.fetch_text(search_url, timeout_seconds)
-            except Exception:
-                errored_queries.append(keywords)
-                break
-            payload = extract_phenom_search_payload(html)
-            if payload is None:
-                limitations.append(f"Phenom search payload for '{keywords}' was not found in the page HTML")
-                break
-            jobs = [job for job in (payload.get("data") or {}).get("jobs") or [] if isinstance(job, dict)]
-            hits = int(payload.get("hits") or len(jobs))
-            total = int(payload.get("totalHits") or len(jobs))
-            pages += 1
-            listing_pages_scanned += 1
-            if not jobs:
-                if seen < total:
-                    stalled_queries.append(keywords)
-                break
-            signature = ",".join(
-                str(job.get("jobSeqNo") or job.get("jobId") or job.get("reqId") or "") for job in jobs
+    board = read_phenom_listing(
+        source.url,
+        "",
+        timeout_seconds,
+        page_size=PHENOM_BOARD_PAGE_SIZE,
+        max_pages=PHENOM_MAX_BOARD_PAGES,
+        passes=2,
+    )
+    searches: list[PhenomListing] = []
+    if board.problem or not board.distinct_ids:
+        scope_keywords = phenom_url_keywords(source.url)
+        # A board that fails may be rejecting the page size, so search with its default.
+        page_size = None if board.problem in {"errored", "unreadable"} else PHENOM_BOARD_PAGE_SIZE
+        searches = [
+            read_phenom_listing(
+                source.url,
+                helpers.normalize_whitespace(f"{scope_keywords} {term}"),
+                timeout_seconds,
+                page_size=page_size,
+                max_pages=PHENOM_MAX_PAGES_PER_TERM,
             )
-            if signature in page_signatures:
-                stalled_queries.append(keywords)
-                break
-            page_signatures.add(signature)
-            seen += len(jobs)
+            for term in terms
+        ]
 
-            for job in jobs:
-                job_id = helpers.normalize_whitespace(
-                    helpers.join_text(job.get("jobId") or job.get("reqId") or job.get("jobSeqNo"))
-                )
-                if not job_id:
-                    continue
-                raw_seen_ids.add(job_id)
-                title = helpers.normalize_whitespace(helpers.join_text(job.get("title"))) or "unknown"
-                location = phenom_job_location(job)
-                searchable_text = phenom_job_searchable_text(job, title, location)
-                if scope_keywords and not helpers.match_terms(searchable_text, [scope_keywords]):
-                    continue
-                matched_terms = sorted(set(helpers.match_terms(searchable_text, terms)))
-                if not matched_terms:
-                    continue
-                helpers.merge_candidate(
-                    candidates_by_url,
-                    Candidate(
-                        employer=source.source,
-                        title=title,
-                        url=build_phenom_job_url(source.url, job_id, title),
-                        posting_id=job_id,
-                        source_url=source.url,
-                        location=location,
-                        matched_terms=matched_terms,
-                        notes=f"Enumerated through Phenom search-results HTML for '{keywords}'",
-                    ),
-                )
-
-            if seen >= total:
-                break
-            offset += hits or PHENOM_RESULTS_PAGE_SIZE
-
-        total_label = total if total is not None else seen
-        result_summaries.append(f"{keywords}={pages}p/{seen}of{total_label}")
-        if total is not None and seen < total and pages >= PHENOM_MAX_PAGES_PER_TERM:
-            capped_queries.append(keywords)
-
-    if errored_queries:
-        limitations.append("Errored Phenom searches: " + ", ".join(sorted(set(errored_queries))))
-    if capped_queries:
+    listings = [("the whole board", board), *((f"'{search.keywords}'", search) for search in searches)]
+    candidates_by_url, seen_ids = match_phenom_rows(source, terms, listings)
+    limitations = phenom_search_limitations(searches)
+    direct_job_pages_opened, details_left = enrich_phenom_candidate_details(candidates_by_url, timeout_seconds, limitations)
+    status = "partial" if limitations else "complete"
+    if details_left:
+        # The jobs themselves were listed, so this does not make the coverage partial.
         limitations.append(
-            f"Phenom page cap of {PHENOM_MAX_PAGES_PER_TERM} pages per term reached for "
-            f"{len(capped_queries)} of {len(terms)} searches"
+            f"Phenom detail fetch limit reached; {details_left} of {len(candidates_by_url)} matched roles not opened"
         )
-    if stalled_queries:
-        limitations.append(
-            "Phenom search repeated or returned an empty page before exhausting the listing for "
-            f"{len(stalled_queries)} of {len(terms)} searches"
-        )
-    direct_job_pages_opened = enrich_phenom_candidate_details(candidates_by_url, timeout_seconds, limitations)
 
+    board_label = f"whole board ({board.problem})" if board.problem else "whole board"
     return Coverage(
         source=source.source,
         source_url=source.url,
@@ -298,12 +448,14 @@ def discover_phenom_html(source: SourceConfig, terms: list[str], timeout_seconds
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="partial" if limitations else "complete",
-        listing_pages_scanned=listing_pages_scanned,
+        status=status,
+        listing_pages_scanned=sum(listing.pages for _, listing in listings),
         search_terms_tried=terms,
-        result_pages_scanned=", ".join(result_summaries) if result_summaries else "none",
+        result_pages_scanned=", ".join(
+            [board.summary(board_label), *(search.summary(search.keywords) for search in searches)]
+        ),
         direct_job_pages_opened=direct_job_pages_opened,
-        enumerated_jobs=len(raw_seen_ids),
+        enumerated_jobs=len(seen_ids),
         matched_jobs=len(candidates_by_url),
         limitations=limitations,
         candidates=list(candidates_by_url.values()),

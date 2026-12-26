@@ -466,7 +466,7 @@ New source support should usually add or extend one of these provider modules ra
 - Supported filters/options: encode `keywords=` and other native Phenom parameters in the source URL
 - Contract fixtures: `tests/fixtures/sources/phenom_html/`
 - Requirements: none
-- Known limitations: Runs one embedded-payload keyword search per configured term (URL keywords are prepended and act as a scope filter) with a cap of 5 result pages per term; opens matched job-detail pages for the embedded description.
+- Known limitations: Lists the whole board once at up to 500 jobs per page and matches terms locally against title, teaser, skills, category and location; URL keywords act as a scope filter. If that listing is incomplete or needs more than 20 pages, also runs one keyword search per term with a cap of 5 result pages each. Opens matched job-detail pages for the embedded description, up to 200 pages or 60 seconds.
 
 ### `pinpoint_api`
 
