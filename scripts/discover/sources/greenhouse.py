@@ -154,18 +154,34 @@ def discover_greenhouse_api(source: SourceConfig, terms: list[str], timeout_seco
     token = greenhouse_board_token(source.url)
     api_url = f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs?content=true"
     payload = http.fetch_json(api_url, timeout_seconds)
-    jobs = payload.get("jobs", []) if isinstance(payload, dict) else []
+    jobs = payload.get("jobs") if isinstance(payload, dict) else None
+    if not isinstance(jobs, list):
+        raise ValueError("Greenhouse response is missing a jobs list")
     candidates_by_url: dict[str, Candidate] = {}
+    enumerated_jobs = 0
 
     for job in jobs:
         if not isinstance(job, dict):
             continue
-        title = job.get("title", "unknown")
-        location_payload = job.get("location", {})
-        if not isinstance(location_payload, dict):
-            location_payload = {}
-        location = location_payload.get("name") or "unknown"
-        content = job.get("content", "")
+        title = job.get("title")
+        content = job.get("content")
+        if not isinstance(title, str) or not title.strip() or (content is not None and not isinstance(content, str)):
+            continue
+        candidate_url = job.get("absolute_url")
+        if token.casefold() == "consensys" and job.get("id"):
+            candidate_url = consensys_greenhouse_job_url(source.url, job)
+        try:
+            if not isinstance(candidate_url, str):
+                continue
+            parsed_url = urlparse(candidate_url)
+            if parsed_url.scheme not in {"https", "http"} or not parsed_url.hostname:
+                continue
+        except ValueError:
+            continue
+        location_payload = job.get("location")
+        location = location_payload.get("name") if isinstance(location_payload, dict) else None
+        location = location if isinstance(location, str) and location.strip() else "unknown"
+        enumerated_jobs += 1
         content_html = unescape(content or "")
         # Coinbase appends the same hiring and privacy text to each posting.
         # Preserve the raw-content matching behavior on other Greenhouse boards.
@@ -174,9 +190,6 @@ def discover_greenhouse_api(source: SourceConfig, terms: list[str], timeout_seco
         matched = helpers.match_terms(searchable_text, terms)
         if not matched:
             continue
-        candidate_url = job.get("absolute_url") or source.url
-        if token.casefold() == "consensys":
-            candidate_url = consensys_greenhouse_job_url(source.url, job)
         candidate = Candidate(
             employer=source.source,
             title=title,
@@ -192,6 +205,11 @@ def discover_greenhouse_api(source: SourceConfig, terms: list[str], timeout_seco
         )
         helpers.merge_candidate(candidates_by_url, candidate)
 
+    if jobs and not enumerated_jobs:
+        raise ValueError("Greenhouse jobs list contains no usable postings")
+    skipped = len(jobs) - enumerated_jobs
+    limitations = [f"Greenhouse skipped {skipped} malformed job rows"] if skipped else []
+
     return Coverage(
         source=source.source,
         source_url=source.url,
@@ -199,14 +217,14 @@ def discover_greenhouse_api(source: SourceConfig, terms: list[str], timeout_seco
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="complete",
+        status="partial" if limitations else "complete",
         listing_pages_scanned=1,
         search_terms_tried=terms,
         result_pages_scanned="local_filter=1",
         direct_job_pages_opened=0,
-        enumerated_jobs=len(jobs),
+        enumerated_jobs=enumerated_jobs,
         matched_jobs=len(candidates_by_url),
-        limitations=[],
+        limitations=limitations,
         candidates=list(candidates_by_url.values()),
     )
 
