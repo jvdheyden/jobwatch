@@ -180,3 +180,22 @@ def test_google_continues_when_the_advertised_total_grows(monkeypatch, cap):
         assert coverage.status == 'complete'
         assert coverage.result_pages_scanned == 'security=3p/41of41'
         assert [c.url for c in coverage.candidates] == [board.url + '/41-security-engineer']
+
+
+def test_google_preserves_a_match_from_a_repeated_page(monkeypatch):
+    board = _source_for_mode('browser')
+    rows = [[str(i), 'Writer', '', None, None, None, None, 'Google', None, [['Remote']]] for i in range(1, 21)]
+    repeated = copy.deepcopy(rows[::-1])
+    repeated[-1][3] = ["Responsibilities", "<p>Write security documentation.</p>"]
+
+    def snapshot(jobs):
+        script = "AF_initDataCallback({key: 'ds:1', data:" + json.dumps([jobs, None, 40, 20]) + ', sideChannel: {}});'
+        return {'script': [{'text': script}]}
+
+    install_browser(monkeypatch, [snapshot(rows), snapshot(repeated)])
+    coverage = core.discover_source(board, ['security'], 1)
+    assert coverage.status == 'partial'
+    assert coverage.enumerated_jobs == 20
+    [job] = coverage.candidates
+    assert job.url == board.url + '/1-writer'
+    assert 'Write security documentation.' in job.description
