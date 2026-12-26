@@ -124,33 +124,55 @@ def discover_pcd_team(source: SourceConfig, terms: list[str], timeout_seconds: i
 
 def discover_qedit_inline(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     html = http.fetch_text(source.url, timeout_seconds)
-    body = helpers.strip_html_fragment(html)
-    title = "Cryptography Engineer"
+    section = re.search(
+        r"<h2\b[^>]*>\s*Open Positions\s*</h2>(.*?)(?=<h[12]\b|</main>|</body>|$)",
+        html,
+        re.IGNORECASE | re.DOTALL,
+    )
     candidates: list[Candidate] = []
     limitations: list[str] = []
-    enumerated_jobs = 0
-
-    match = re.search(r"Open Positions\s+Cryptography Engineer\s+\+\s+(.*?)(?:Please contact|QEDIT Office Life|$)", body)
-    if match:
-        enumerated_jobs = 1
-        snippet = helpers.normalize_whitespace(f"{title} {match.group(1)}")
-        matched_terms = sorted(set(helpers.match_terms(snippet, terms)))
-        if matched_terms:
-            candidates.append(
-                Candidate(
-                    employer=source.source,
-                    title=title,
-                    url=source.url,
-                    source_url=source.url,
-                    matched_terms=matched_terms,
-                    notes="Inline careers page posting",
+    postings: dict[str, tuple[str, str]] = {}
+    if section:
+        roles = re.split(r"<h3\b[^>]*>(.*?)</h3>", section[1], flags=re.IGNORECASE | re.DOTALL)
+        for title_html, body_html in zip(roles[1::2], roles[2::2], strict=True):
+            title = helpers.strip_html_fragment(title_html).rstrip(" +")
+            detail = " ".join(
+                helpers.extract_visible_text_lines_from_html(
+                    re.split(r"<p\b[^>]*>\s*Please contact", body_html, maxsplit=1, flags=re.IGNORECASE)[0]
                 )
             )
-    else:
-        limitations.append("Expected inline 'Cryptography Engineer' role was not found on the careers page.")
+            posting_id = helpers.slugify_title(title)
+            if not posting_id or not detail:
+                limitations.append("An inline opening was missing its title or description.")
+                continue
+            posting = (title, detail)
+            if postings.setdefault(posting_id, posting) != posting:
+                limitations.append(f"Multiple inline openings share the title '{title}' without distinct identifiers.")
 
-    if "Cryptography Interns" in body:
-        limitations.append("Page mentions biannual cryptography interns, but not as a direct current opening.")
+        explicitly_empty = (
+            len(roles) == 1
+            and "we don't have any open positions right now." in helpers.strip_html_fragment(section[1]).casefold()
+        )
+        if not explicitly_empty and not postings:
+            limitations.append("The Open Positions section did not expose a recognized opening or empty state.")
+    else:
+        limitations.append("The Open Positions section was not found on the QEDIT careers page.")
+
+    for posting_id, (title, detail) in postings.items():
+        matched_terms = sorted(set(helpers.match_terms(f"{title} {detail}", terms)))
+        if not matched_terms:
+            continue
+        candidate = Candidate(
+            employer=source.source,
+            title=title,
+            url=source.url,
+            source_url=source.url,
+            posting_id=posting_id,
+            matched_terms=matched_terms,
+            notes="Inline careers page posting",
+        )
+        helpers.set_candidate_description(candidate, detail)
+        candidates.append(candidate)
 
     return Coverage(
         source=source.source,
@@ -159,12 +181,12 @@ def discover_qedit_inline(source: SourceConfig, terms: list[str], timeout_second
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="complete" if enumerated_jobs else "partial",
+        status="partial" if limitations else "complete",
         listing_pages_scanned=1,
         search_terms_tried=terms,
-        result_pages_scanned="inline_roles=1",
+        result_pages_scanned=f"inline_roles={len(postings)}",
         direct_job_pages_opened=0,
-        enumerated_jobs=enumerated_jobs,
+        enumerated_jobs=len(postings),
         matched_jobs=len(candidates),
         limitations=limitations,
         candidates=candidates,
