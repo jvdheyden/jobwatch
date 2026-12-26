@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from urllib.parse import urljoin, urlparse
 
 from discover import helpers, http
@@ -131,26 +132,26 @@ def discover_qedit_inline(source: SourceConfig, terms: list[str], timeout_second
     )
     candidates: list[Candidate] = []
     limitations: list[str] = []
-    postings: dict[str, tuple[str, str]] = {}
+    postings: dict[tuple[str, str, str], None] = {}
     if section:
-        roles = re.split(r"<h3\b[^>]*>(.*?)</h3>", section[1], flags=re.IGNORECASE | re.DOTALL)
-        for title_html, body_html in zip(roles[1::2], roles[2::2], strict=True):
-            title = helpers.strip_html_fragment(title_html).rstrip(" +")
+        roles = list(re.finditer(r"<h3\b([^>]*)>(.*?)</h3>", section[1], flags=re.IGNORECASE | re.DOTALL))
+        for index, role in enumerate(roles):
+            title = helpers.strip_html_fragment(role[2]).rstrip(" +")
+            end = roles[index + 1].start() if index + 1 < len(roles) else len(section[1])
+            body_html = section[1][role.end():end]
             detail = " ".join(
                 helpers.extract_visible_text_lines_from_html(
                     re.split(r"<p\b[^>]*>\s*Please contact", body_html, maxsplit=1, flags=re.IGNORECASE)[0]
                 )
             )
-            posting_id = helpers.slugify_title(title)
-            if not posting_id or not detail:
+            if not title or not detail:
                 limitations.append("An inline opening was missing its title or description.")
                 continue
-            posting = (title, detail)
-            if postings.setdefault(posting_id, posting) != posting:
-                limitations.append(f"Multiple inline openings share the title '{title}' without distinct identifiers.")
+            anchor = re.search(r"""\sid\s*=\s*(["'])([^"'\s]+)\1""", role[1], flags=re.IGNORECASE)
+            postings.setdefault((anchor[2] if anchor else "", title, detail), None)
 
         explicitly_empty = (
-            len(roles) == 1
+            not roles
             and "we don't have any open positions right now." in helpers.strip_html_fragment(section[1]).casefold()
         )
         if not explicitly_empty and not postings:
@@ -158,16 +159,22 @@ def discover_qedit_inline(source: SourceConfig, terms: list[str], timeout_second
     else:
         limitations.append("The Open Positions section was not found on the QEDIT careers page.")
 
-    for posting_id, (title, detail) in postings.items():
+    identities = Counter(anchor or helpers.slugify_title(title) for anchor, title, _ in postings)
+    for anchor, title, detail in postings:
+        posting_id = anchor or helpers.slugify_title(title)
+        ambiguous = not posting_id or identities[posting_id] > 1
+        if ambiguous:
+            limitations.append(f"An inline opening titled '{title}' had no unique identifier.")
         matched_terms = sorted(set(helpers.match_terms(f"{title} {detail}", terms)))
         if not matched_terms:
             continue
         candidate = Candidate(
             employer=source.source,
             title=title,
-            url=source.url,
+            url=urljoin(source.url, f"#{anchor}") if anchor else source.url,
             source_url=source.url,
-            posting_id=posting_id,
+            posting_id="" if ambiguous else posting_id,
+            identity_ambiguous=ambiguous,
             matched_terms=matched_terms,
             notes="Inline careers page posting",
         )
@@ -188,7 +195,7 @@ def discover_qedit_inline(source: SourceConfig, terms: list[str], timeout_second
         direct_job_pages_opened=0,
         enumerated_jobs=len(postings),
         matched_jobs=len(candidates),
-        limitations=limitations,
+        limitations=list(dict.fromkeys(limitations)),
         candidates=candidates,
     )
 
