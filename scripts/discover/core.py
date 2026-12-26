@@ -208,6 +208,8 @@ def enrich_candidate_descriptions(
     else:
         if coverage.discovery_mode in {"thales_html", "thales_browser"}:
             from discover.sources.thales import thales_description as extract_description
+        elif coverage.discovery_mode == "workday_api":
+            from discover.sources.workday import workday_html_description as extract_description
         else:
             extract_description = helpers.visible_text_from_html
 
@@ -241,7 +243,9 @@ def enrich_candidate_descriptions(
         except Exception:
             failures += 1
             continue
-        if coverage.discovery_mode == "bundeswehr_jobsuche" and helpers.is_bundeswehr_loading_shell(text):
+        if (coverage.discovery_mode == "workday_api" and not text) or (
+            coverage.discovery_mode == "bundeswehr_jobsuche" and helpers.is_bundeswehr_loading_shell(text)
+        ):
             failures += 1
             continue
         helpers.set_candidate_description(candidate, text, char_budget=char_budget)

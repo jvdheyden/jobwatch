@@ -9,11 +9,13 @@ Expected source URL shape:
 
 from __future__ import annotations
 
+from urllib.error import HTTPError
 from urllib.parse import urlparse
 
 from discover import helpers, http
 from discover.core import Candidate, Coverage, SourceConfig
 from discover.registry import SourceAdapter
+from discover.sources.eightfold import extract_eightfold_json_ld_description
 
 
 WORKDAY_RESULTS_PAGE_SIZE = 20
@@ -148,6 +150,15 @@ def fetch_workday_job_detail(source_url: str, external_path: str, timeout_second
     return info if isinstance(info, dict) else {}
 
 
+def workday_html_description(html: str) -> str:
+    # Public vacancy HTML is an app shell, with its role body in JobPosting JSON-LD.
+    return helpers.visible_text_from_html(extract_eightfold_json_ld_description(html))
+
+
+def _request_error(exc: Exception) -> str:
+    return f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+
+
 def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     parsed_source = urlparse(source.url)
     if "myworkdayjobs.com" not in parsed_source.netloc:
@@ -165,8 +176,12 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
     term_summaries: list[str] = []
     errored_terms: list[str] = []
     total_pages_scanned = 0
+    valid_listing_responses = 0
+    tried_terms: list[str] = []
+    rate_limited = False
 
     for term in terms:
+        tried_terms.append(term)
         term_pages_scanned = 0
         term_total = 0
         offset = 0
@@ -176,16 +191,29 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
             payload = {"limit": WORKDAY_RESULTS_PAGE_SIZE, "offset": offset, "searchText": term}
             try:
                 response = http.post_json(endpoint, payload, timeout_seconds, headers={"Referer": source.url})
-            except Exception:
+            except Exception as exc:
+                if not errored_terms:
+                    limitations.append(f"Workday listing failed for {term!r} at offset {offset}: {_request_error(exc)}")
                 errored_terms.append(term)
+                rate_limited = isinstance(exc, HTTPError) and exc.code == 429
+                if rate_limited and len(errored_terms) > 1:
+                    limitations.append(f"Workday listing rate limited for {term!r} at offset {offset}: HTTP 429")
                 break
 
-            if not isinstance(response, dict) or not isinstance(response.get("jobPostings"), list):
-                limitations.append(f"Workday response for '{term}' is missing the jobPostings list")
+            postings = response.get("jobPostings") if isinstance(response, dict) else None
+            reported_total = response.get("total") if isinstance(response, dict) else None
+            if (
+                not isinstance(postings, list)
+                or not all(isinstance(posting, dict) for posting in postings)
+                or type(reported_total) is not int
+                or reported_total < 0
+                or (offset == 0 and not postings and reported_total > 0)
+            ):
+                limitations.append(f"Malformed Workday listing response for {term!r} at offset {offset}")
                 break
-            postings = response["jobPostings"]
-            if term_total == 0:
-                term_total = int(response.get("total", 0) or 0) if isinstance(response, dict) else 0
+            valid_listing_responses += 1
+            if offset == 0:
+                term_total = reported_total
             if not postings:
                 break
 
@@ -243,6 +271,11 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
         if len(term_ids) < term_total:
             limitations.append(f"Workday search for '{term}' enumerated {len(term_ids)} of {term_total} jobs")
         term_summaries.append(f"{term}={term_pages_scanned}p/{term_total}")
+        if rate_limited:
+            skipped = terms[len(tried_terms):]
+            if skipped:
+                limitations.append("Workday terms skipped after HTTP 429: " + ", ".join(skipped))
+            break
 
     direct_job_pages_opened = 0
     for candidate_url, external_path in external_paths_by_url.items():
@@ -251,16 +284,22 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
             continue
         try:
             posting_info = fetch_workday_job_detail(source.url, external_path, timeout_seconds)
-        except Exception:
-            limitations.append(f"Detail fetch failed for {candidate_url}")
+        except Exception as exc:
+            limitations.append(f"Detail fetch failed for {candidate_url}: {_request_error(exc)}")
             continue
         direct_job_pages_opened += 1
-        job_description_html = posting_info.get("jobDescription") or ""
+        job_description_html = posting_info.get("jobDescription")
+        if not isinstance(job_description_html, str) or not helpers.visible_text_from_html(job_description_html):
+            limitations.append(f"Workday detail response missing vacancy text for {candidate_url}")
+            continue
         sections = extract_workday_detail_sections(job_description_html)
         detail_parts = build_workday_detail_note_parts(sections)
         if detail_parts:
             candidate.notes = "; ".join(part for part in [candidate.notes, *detail_parts] if part)
         helpers.set_candidate_description(candidate, helpers.visible_text_from_html(job_description_html))
+        job_id = posting_info.get("jobReqId")
+        if isinstance(job_id, str):
+            candidate.posting_id = job_id
 
     if errored_terms:
         limitations.append("Errored terms: " + ", ".join(sorted(set(errored_terms))))
@@ -272,9 +311,9 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="partial" if limitations else "complete",
+        status=("partial" if valid_listing_responses else "failed") if limitations else "complete",
         listing_pages_scanned=total_pages_scanned,
-        search_terms_tried=terms,
+        search_terms_tried=tried_terms,
         result_pages_scanned=", ".join(term_summaries) if term_summaries else "none",
         direct_job_pages_opened=direct_job_pages_opened,
         enumerated_jobs=len(raw_seen_ids),
