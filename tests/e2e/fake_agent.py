@@ -16,6 +16,9 @@ track = os.environ['JOB_AGENT_TRACK']
 today = os.environ['JOB_AGENT_TODAY']
 prompt = sys.stdin.read()
 behavior = os.environ.get('TEST_AGENT_BEHAVIOR', 'success')
+with (root / 'agent-invocations.txt').open('a') as calls:
+    calls.write(f'{today}\n')
+
 if behavior == 'failure':
     raise SystemExit(7)
 if behavior == 'timeout':

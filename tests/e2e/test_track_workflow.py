@@ -66,6 +66,12 @@ def review_input(root):
     return read(root, (root / 'agent-review-input.txt').read_text())
 
 
+def latest_prepared_review(root):
+    paths = (root / 'artifacts/reviews/demo').glob('*.json')
+    latest = max((path for path in paths if len(path.stem) == 32), key=lambda path: path.stat().st_mtime_ns)
+    return json.loads(latest.read_text())
+
+
 @pytest.mark.parametrize('provider', ['codex', 'claude', 'gemini'])
 def test_track_runs_real_postprocessing_and_delivery(workflow, provider):
     root, board, run = workflow
@@ -112,11 +118,50 @@ def test_complete_failed_and_complete_runs_preserve_then_close_jobs(workflow):
 def test_empty_run_renders_and_delivers_empty_digest(workflow):
     root, board, run = workflow
     board['jobs'] = []
-    result, log = run()
+    result, log = run(behavior='failure')
     assert result.returncode == 0, log
-    assert read(root, 'artifacts/digests/demo/2030-01-15.json')['runs'][0]['top_matches'] == []
+    [initial] = read(root, 'artifacts/digests/demo/2030-01-15.json')['runs']
+    assert initial['top_matches'] == []
+    assert initial['source_notes'][0]['status'] == 'complete'
+    assert initial['source_notes'][0]['search_terms_tried'] == ['cryptography']
+    assert initial['discovery_artifacts'] == ['artifacts/discovery/demo/2030-01-15.json']
     assert read(root, 'tracks/demo/seen_jobs.json')['jobs'] == []
+    assert not (root / 'agent-invocations.txt').exists()
+    assert not (root / 'tracks/demo/candidate_review_history.json').exists()
+    [receipt_path] = (root / 'artifacts/reviews/demo').glob('*.receipt.json')
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt['run_id'] == receipt_path.name.split('.')[0]
+    assert receipt['batches'] == []
     assert (root / 'graph/pages/Demo Job Digest 2030-01-15.md').exists()
+
+
+def test_no_sources_due_and_empty_delivery_retry_skip_the_agent(workflow):
+    root, board, run = workflow
+    source_path = root / 'tracks/demo/sources.json'
+    config = json.loads(source_path.read_text())
+    config['sources'][0]['cadence_group'] = 'every_3_runs'
+    source_path.write_text(json.dumps(config))
+    assert run(deliver=False)[0].returncode == 0
+    history_path = root / 'tracks/demo/candidate_review_history.json'
+    history = history_path.read_bytes()
+    bad_graph = root / 'not-a-directory'
+    bad_graph.write_text('occupied')
+
+    stamp = '2030-01-16'
+    result, log = run(stamp, behavior='failure', graph=bad_graph)
+    assert result.returncode != 0, log
+    path = root / f'artifacts/digests/demo/{stamp}.json'
+    first = path.read_bytes()
+    [initial] = json.loads(first)['runs']
+    assert 'No sources were due' in initial['executive_summary']
+    assert initial['source_notes'] == []
+
+    result, log = run(stamp, behavior='failure')
+    assert result.returncode == 0, log
+    assert path.read_bytes() == first
+    assert (root / 'agent-invocations.txt').read_text().splitlines() == ['2030-01-15']
+    assert history_path.read_bytes() == history
+    assert (root / f'graph/pages/Demo Job Digest {stamp}.md').exists()
 
 
 @pytest.mark.parametrize('behavior', [
@@ -156,7 +201,8 @@ def test_review_input_keeps_coverage_and_sends_only_new_or_changed_bodies(workfl
 
     result, log = run('2030-01-16', behavior='no_reports', deliver=False)
     assert result.returncode == 0, log
-    second = review_input(root)
+    second = latest_prepared_review(root)
+    assert (root / 'agent-invocations.txt').read_text().splitlines() == ['2030-01-15']
     assert second['run_id'] != first['run_id']
     assert second['review_counts'] == {'queued': 0, 'skipped': 100, 'deferred': 0}
     assert second['sources'][0]['candidates'] == []
@@ -166,7 +212,7 @@ def test_review_input_keeps_coverage_and_sends_only_new_or_changed_bodies(workfl
         k: v for k, v in full.items() if k != 'candidates'
     }
     note = read(root, 'artifacts/digests/demo/2030-01-16.json')['runs'][0]['source_notes'][0]
-    assert note['note'] == '100 original matches'
+    assert note['note'] == '100 matches. 100 previously reviewed. 0 previously deferred.'
 
     board['jobs'] += [101, 102]
     board['descriptions']['/jobs/3'] = 'Build cryptography libraries in Rust and Go.'
@@ -203,7 +249,7 @@ def test_partial_review_deferral_and_same_day_receipt_without_digest_update(work
     ]
     result, log = run(deliver=False)
     assert result.returncode == 0, log
-    assert review_input(root)['review_counts'] == {'queued': 0, 'skipped': 2, 'deferred': 1}
+    assert latest_prepared_review(root)['review_counts'] == {'queued': 0, 'skipped': 2, 'deferred': 1}
     assert digest.read_bytes() == first
 
     board['descriptions'].update({'/jobs/1': 'Now using Go.', '/jobs/2': 'Build cryptography services.'})
@@ -259,6 +305,7 @@ def test_retry_cannot_reuse_stale_agent_output(workflow):
     root, board, run = workflow
     assert run()[0].returncode == 0
     previous = (root / 'tracks/demo/seen_jobs.json').read_bytes()
+    board['jobs'].append(3)
     result, log = run(behavior='missing')
     assert result.returncode != 0, log
     assert (root / 'tracks/demo/seen_jobs.json').read_bytes() == previous

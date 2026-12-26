@@ -147,7 +147,10 @@ flowchart LR
 The sequence diagram shows what happens for a single scheduled run.
 
 Before discovery, `run_track.sh` resolves and logs the [scheduled agent's model policy](machine_setup.md#agent-model-selection).
-Both `find-jobs` and `rank-jobs` run in the same session. Manual runs through
+When a fresh, validated review input has zero queued candidates, the runner
+writes the run-bound receipt and, when needed, an initial digest from the
+discovery coverage. A valid same-day digest stays in place. Otherwise the agent
+runs `find-jobs` and `rank-jobs` in the same session. Manual runs through
 `run_track.sh` use the same policy.
 
 ```mermaid
@@ -167,10 +170,13 @@ sequenceDiagram
   Track->>Disc: discover_jobs.py --track <slug> --today <date>
   Disc-->>Track: artifacts/discovery/<track>/<date>.json
   Track->>Track: prepare review artifact from discovery and track review history
-  Track->>Agent: invoke with review artifact and tracks/<track>/AGENTS.md
-  Agent->>Agent: find-jobs (role/domain/constraint admission, dedupe)
-  Agent->>Agent: rank-jobs (holistic score and recommendation)
-  Agent-->>Track: structured digest and run-specific review receipt
+  alt Fresh review input with an empty queue
+    Track->>Track: write empty receipt and create an initial digest if needed
+  else Candidate review or discovery fallback
+    Track->>Agent: invoke with track instructions and available discovery evidence
+    Agent->>Agent: find-jobs and rank-jobs
+    Agent-->>Track: structured digest and review receipt when applicable
+  end
   Track->>Track: validate digest and receipt, then record acknowledgments
   Track->>Post: render_digest.py (markdown)
   Track->>Post: update_source_state.py
