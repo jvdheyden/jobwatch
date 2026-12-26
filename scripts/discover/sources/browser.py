@@ -1059,7 +1059,7 @@ def discover_asml_browser(source: SourceConfig, terms: list[str], timeout_second
     pages_scanned = 0
     declared_total: int | None = None
     timeout_ms = max(timeout_seconds * 1000, DEFAULT_BROWSER_TIMEOUT_MS)
-    max_pages = 30
+    max_pages = 40
 
     try:
         with sync_playwright() as playwright:
@@ -1078,12 +1078,18 @@ def discover_asml_browser(source: SourceConfig, terms: list[str], timeout_second
             while page_num <= max_pages:
                 result = extract_asml_jobs(page, source, terms, page_num)
                 pages_scanned += 1
+                if declared_total == 0 and not result.raw_ids:
+                    break
                 limitations.extend(result.limitations)
-                for raw_id in result.raw_ids:
-                    raw_seen_ids.add(raw_id)
+                if result.raw_ids and raw_seen_ids.issuperset(result.raw_ids):
+                    limitations.append(f"ASML browser page {page_num} repeated previously seen jobs")
+                    break
+                raw_seen_ids.update(result.raw_ids)
                 for candidate in result.candidates:
                     merge_candidate(candidates_by_url, candidate)
-                if result.visible_results == 0:
+                if result.visible_results == 0 or (
+                    declared_total is not None and len(raw_seen_ids) >= declared_total
+                ):
                     break
                 next_page_num = page_num + 1
                 if next_page_num > max_pages:
@@ -1097,35 +1103,15 @@ def discover_asml_browser(source: SourceConfig, terms: list[str], timeout_second
         setup_issue = playwright_browsers_missing_coverage(source, terms, exc)
         if setup_issue is not None:
             return setup_issue
-        return Coverage(
-            source=source.source,
-            source_url=source.url,
-            discovery_mode=source.discovery_mode,
-            cadence_group=source.cadence_group,
-            last_checked=source.last_checked,
-            due_today=False,
-            status="partial",
-            listing_pages_scanned="unknown",
-            search_terms_tried=terms,
-            result_pages_scanned="unknown",
-            direct_job_pages_opened=0,
-            enumerated_jobs=0,
-            matched_jobs=0,
-            limitations=[f"ASML browser discovery failed: {exc}"],
-            candidates=[],
-        )
+        limitations.append(f"ASML browser discovery failed: {exc}")
 
     result_summary = (
         f"all_jobs={pages_scanned}p/{len(raw_seen_ids)}of{declared_total}"
         if declared_total is not None
         else f"all_jobs={pages_scanned}p/{len(raw_seen_ids)}"
     )
-    status = "complete"
     if declared_total is not None and len(raw_seen_ids) < declared_total:
-        status = "partial"
         limitations.append(f"ASML browser enumeration surfaced {len(raw_seen_ids)} of {declared_total} jobs")
-    elif any("page cap" in limitation.lower() for limitation in limitations):
-        status = "partial"
 
     return Coverage(
         source=source.source,
@@ -1134,7 +1120,7 @@ def discover_asml_browser(source: SourceConfig, terms: list[str], timeout_second
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status=status,
+        status="partial" if limitations else "complete",
         listing_pages_scanned=pages_scanned,
         search_terms_tried=terms,
         result_pages_scanned=result_summary,
