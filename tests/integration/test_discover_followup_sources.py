@@ -2332,3 +2332,28 @@ def test_microsoft_pagination_keeps_distinct_jobs_and_reports_incomplete_terms(m
         assert any("offset 2" in note for note in coverage.limitations)
     if failure == "http":
         assert any("HTTP 503" in note for note in coverage.limitations)
+
+
+@pytest.mark.parametrize("bad_row", [{"id": 2, "locations": [None]}, None])
+def test_eightfold_skips_bad_rows_at_a_later_offset(monkeypatch, bad_row):
+    source = discover_jobs.SourceConfig("Microsoft", "https://apply.careers.microsoft.com/careers",
+                                       "eightfold_api", None, "every_run")
+    offsets = []
+
+    def fetch(url, timeout):
+        offset = int(parse_qs(urlparse(url).query)["start"][0])
+        offsets.append(offset)
+        rows = {
+            0: [{"id": 1, "name": "Security Engineer", "positionUrl": "/careers/job/1"}],
+            1: [bad_row, {"id": 3, "name": "Security Architect", "positionUrl": "/careers/job/3"}],
+            3: [],
+        }
+        return {"data": {"count": 3, "positions": rows[offset]}}
+
+    monkeypatch.setattr(discover_http, "fetch_json", fetch)
+    coverage = discover_jobs.discover_source(source, ["security"], timeout_seconds=5)
+    assert offsets == [0, 1, 3]
+    assert coverage.status == "partial"
+    assert coverage.enumerated_jobs == 2
+    assert {job.posting_id for job in coverage.candidates} == {"1", "3"}
+    assert any("malformed" in warning and "offset 1" in warning for warning in coverage.limitations)
