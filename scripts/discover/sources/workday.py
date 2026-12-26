@@ -24,6 +24,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
+from itertools import chain
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 
@@ -207,6 +208,16 @@ def is_temporary_workday_error(exc: Exception) -> bool:
     return isinstance(exc, OSError)
 
 
+def is_readable_workday_posting(posting: object) -> bool:
+    return isinstance(posting, dict) and all(
+        isinstance(posting.get(key) or "", str) for key in ("title", "externalPath", "locationsText", "postedOn")
+    )
+
+
+def workday_posting_id(posting: dict) -> str:
+    return posting.get("externalPath") or posting.get("title") or "unknown"
+
+
 @dataclass
 class WorkdayListing:
     """Scan state of one search; an empty query lists the whole board."""
@@ -220,6 +231,7 @@ class WorkdayListing:
     page_signatures: set[str] = field(default_factory=set)
     requested: bool = False
     valid_responses: int = 0
+    total_missing: bool = False
     error: str = ""
 
     @property
@@ -246,7 +258,7 @@ class WorkdayBoardScan:
         self.endpoint = endpoint
         self.source_url = source_url
         self.timeout_seconds = timeout_seconds
-        self.postings: dict[str, tuple[dict, str]] = {}
+        self.postings: dict[str, list[tuple[dict, str]]] = {}
         self.pages = 0
         self.consecutive_failures = 0
         self.paused_since_success = False
@@ -323,43 +335,56 @@ class WorkdayBoardScan:
             self.consecutive_failures = 0
 
     def _read_page(self, listing: WorkdayListing, offset: int, response: object) -> None:
-        postings = response.get("jobPostings") if isinstance(response, dict) else None
-        total = response.get("total") if isinstance(response, dict) else None
-        if (
-            not isinstance(postings, list)
-            or not all(isinstance(posting, dict) for posting in postings)
-            or type(total) is not int
-            or total < 0
-        ):
+        answer = response if isinstance(response, dict) else {}
+        postings, reported_total = answer.get("jobPostings"), answer.get("total")
+        if not isinstance(postings, list):
             listing.mark_failed(offset, "malformed listing response")
             return
-        if not listing.total:
-            # Workday only reports the total on the first page.
-            listing.total = total
-            listing.pending.extend(range(offset + WORKDAY_RESULTS_PAGE_SIZE, listing.total, WORKDAY_RESULTS_PAGE_SIZE))
-        if not postings:
-            if offset < listing.total:
-                listing.mark_failed(offset, "empty page before the reported total")
-            else:
-                listing.valid_responses += 1
+        readable = [posting for posting in postings if is_readable_workday_posting(posting)]
+        for posting in readable:
+            self._keep_posting(posting, listing.query)
+        # Reject an unusable page before it changes the listing, so that a retry starts clean.
+        if len(readable) < len(postings):
+            listing.mark_failed(offset, "page with unreadable job postings")
+            return
+        if reported_total is not None and (type(reported_total) is not int or reported_total < 0):
+            listing.mark_failed(offset, "malformed listing response")
+            return
+        # Workday only reports the total on the first page.
+        total = listing.total or reported_total or 0
+        if not postings and offset < total:
+            listing.mark_failed(offset, "empty page before the reported total")
             return
         listing.valid_responses += 1
-        signature = ",".join(
-            str(posting.get("externalPath") or posting.get("title") or "") for posting in postings[:10]
-        )
-        if not signature or signature in listing.page_signatures:
+        listing.total_missing = listing.total_missing or (reported_total is None and not total)
+        if not postings:
+            return
+        if not listing.total:
+            listing.total = total
+            listing.pending.extend(range(offset + WORKDAY_RESULTS_PAGE_SIZE, total, WORKDAY_RESULTS_PAGE_SIZE))
+        signature = ",".join(posting.get("externalPath") or posting.get("title") or "" for posting in postings)
+        page_ids = {workday_posting_id(posting) for posting in postings}
+        full_page = len(postings) == WORKDAY_RESULTS_PAGE_SIZE
+        nothing_new = not total and full_page and page_ids <= listing.ids
+        if not signature or signature in listing.page_signatures or nothing_new:
             # The host ignores the offset, so further pages would repeat too.
             listing.pending.clear()
+            if not total:
+                # Nothing else shows that jobs are missing.
+                listing.mark_failed(offset, "page repeated and no total reported")
             return
         listing.page_signatures.add(signature)
         listing.pages += 1
         self.pages += 1
-        for posting in postings:
-            raw_id = posting.get("externalPath") or posting.get("title") or "unknown"
-            listing.ids.add(raw_id)
-            self.postings.setdefault(raw_id, (posting, listing.query))
-        if not listing.total and len(postings) == WORKDAY_RESULTS_PAGE_SIZE:
+        listing.ids |= page_ids
+        if not total and full_page:
             listing.pending.append(offset + len(postings))
+
+    def _keep_posting(self, posting: dict, query: str) -> None:
+        """Keep each differing row of a job, since any of them can hold the matching text."""
+        rows = self.postings.setdefault(workday_posting_id(posting), [])
+        if all(posting != row for row, _ in rows):
+            rows.append((posting, query))
 
 
 def scan_workday_board(scan: WorkdayBoardScan, terms: list[str]) -> list[WorkdayListing]:
@@ -405,6 +430,9 @@ def workday_listing_limitations(listings: list[WorkdayListing], stop_reason: str
     skipped = [listing.label for listing in listings if not listing.requested]
     if skipped:
         limitations.append(f"Workday terms skipped because {stop_reason}: {summarize_workday_terms(skipped)}")
+    unconfirmed = [listing.label for listing in listings if listing.total_missing]
+    if unconfirmed:
+        limitations.append(f"Workday reported no total for: {summarize_workday_terms(unconfirmed)}")
     short = [
         f"'{listing.label}' {len(listing.ids)} of {listing.total} jobs"
         for listing in listings
@@ -431,7 +459,7 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
 
     candidates_by_url: dict[str, Candidate] = {}
     external_paths_by_url: dict[str, str] = {}
-    for posting, query in scan.postings.values():
+    for posting, query in chain.from_iterable(scan.postings.values()):
         external_path = posting.get("externalPath") or ""
         title = posting.get("title") or "unknown"
         absolute_url = build_workday_job_url(source.url, external_path)

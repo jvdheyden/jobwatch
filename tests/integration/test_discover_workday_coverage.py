@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
+from dataclasses import asdict
 from email.message import Message
+from pathlib import Path
 from urllib.error import HTTPError
 
 import pytest
@@ -11,6 +14,7 @@ import pytest
 from discover import http
 from discover.core import SourceConfig, discover_source
 from discover.sources import workday
+from update_source_state import complete_source_ids
 
 
 SOURCE = SourceConfig(
@@ -20,6 +24,7 @@ SOURCE = SourceConfig(
     last_checked=None,
     cadence_group="every_run",
 )
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "sources" / "workday_api"
 TERMS = ["security engineer", "cryptography", "privacy"]
 DETAIL = {"jobPostingInfo": {"jobDescription": "Build security tools."}}
 
@@ -246,6 +251,27 @@ def test_term_searches_take_turns_so_a_stop_leaves_no_term_behind(monkeypatch):
     ]
 
 
+def test_no_requests_follow_a_cooldown_longer_than_the_budget(monkeypatch, waits):
+    board = FakeBoard(100)
+
+    def post(url, payload, timeout_seconds, headers=None, **kwargs):
+        page = board.post(url, payload, timeout_seconds)
+        if payload["offset"] == 40:
+            headers = Message()
+            headers["Retry-After"] = "3600"
+            raise HTTPError(url, 429, "Too Many Requests", headers, None)
+        return page
+
+    monkeypatch.setattr(http, "post_json", post)
+    monkeypatch.setattr(http, "fetch_json", lambda *a, **k: DETAIL)
+
+    coverage = discover_source(SOURCE, TERMS, 5)
+
+    assert board.requests == [("", 0), ("", 20), ("", 40)]
+    assert waits == []
+    assert coverage.status == "partial"
+
+
 def test_missing_board_does_not_pause(monkeypatch, waits):
     def post(url, payload, timeout_seconds, headers=None, **kwargs):
         raise HTTPError(url, 404, "Not Found", Message(), None)
@@ -380,3 +406,246 @@ def test_scan_stops_after_repeated_refusals_and_summarizes_unsearched_terms(monk
         "Errored terms: term 0, term 1, term 2, term 3, term 4 and 3 more (HTTP 429 bot-protection challenge)",
         "Workday terms skipped because requests kept failing with HTTP 429 bot-protection challenge: term 8",
     ]
+
+
+DUPLICATE_ROWS = json.loads((FIXTURES / "duplicates.json").read_text())["jobPostings"]
+MATCH = {"title": "Security Engineer, Platform", "externalPath": "/job/match"}
+
+
+def _jobs(*numbers: int) -> list[dict]:
+    return [{"title": f"Store Assistant {n}", "externalPath": f"/job/{n}"} for n in numbers]
+
+
+def _discover_terms(monkeypatch, answer: Callable[[str, int, int], dict], terms: list[str]):
+    """Scan a host whose board listing is empty, so only `answer(term, offset, attempt)` holds jobs.
+
+    A page that names no total gets 0, as on the later pages of a real board.
+    """
+    requests: list[tuple[str, int]] = []
+    details: list[str] = []
+
+    def post(url, payload, timeout_seconds, headers=None, **kwargs):
+        key = (payload["searchText"], payload["offset"])
+        requests.append(key)
+        page = answer(*key, requests.count(key)) if key[0] else {"jobPostings": []}
+        return {"total": 0} | page
+
+    def fetch_detail(url, timeout_seconds):
+        details.append(url)
+        return DETAIL
+
+    monkeypatch.setattr(http, "post_json", post)
+    monkeypatch.setattr(http, "fetch_json", fetch_detail)
+    return discover_source(SOURCE, terms, 5), requests[1:], details
+
+
+def _advances_last_checked(coverage) -> bool:
+    return bool(complete_source_ids({"sources": [asdict(coverage) | {"source_id": "example"}]}, {"example"}))
+
+
+@pytest.mark.parametrize("rows", [DUPLICATE_ROWS, DUPLICATE_ROWS[::-1]], ids=["match_last", "match_first"])
+def test_any_row_of_a_repeated_job_can_hold_the_match(monkeypatch, rows):
+    coverage, _, details = _discover_terms(
+        monkeypatch, lambda term, offset, attempt: {"total": 2, "jobPostings": rows}, ["cryptography"]
+    )
+
+    assert [(job.title, job.matched_terms) for job in coverage.candidates] == [("Security Engineer", ["cryptography"])]
+    assert coverage.enumerated_jobs == 1
+    assert len(details) == 1
+    assert coverage.limitations == [
+        "Workday search enumerated only part of the results: 'cryptography' 1 of 2 jobs"
+    ]
+
+
+def test_row_from_a_later_term_can_hold_the_only_match(monkeypatch):
+    rows = dict(zip(["privacy", "cryptography"], DUPLICATE_ROWS))
+
+    coverage, _, details = _discover_terms(
+        monkeypatch, lambda term, offset, attempt: {"total": 1, "jobPostings": [rows[term]]}, list(rows)
+    )
+
+    assert coverage.status == "complete"
+    assert [job.matched_terms for job in coverage.candidates] == [["cryptography"]]
+    assert coverage.enumerated_jobs == 1
+    assert len(details) == 1
+
+
+def test_matches_from_differing_rows_are_merged_into_one_job(monkeypatch):
+    coverage, _, details = _discover_terms(
+        monkeypatch,
+        lambda term, offset, attempt: {"total": 2, "jobPostings": DUPLICATE_ROWS},
+        ["cryptography", "security"],
+    )
+
+    assert [job.matched_terms for job in coverage.candidates] == [["cryptography", "security"]]
+    assert len(details) == 1
+
+
+def test_same_row_in_every_term_search_is_noted_once(monkeypatch):
+    coverage, _, _ = _discover_terms(
+        monkeypatch, lambda term, offset, attempt: {"total": 1, "jobPostings": [dict(MATCH)]}, ["privacy", "security"]
+    )
+
+    assert coverage.candidates[0].notes.count("Enumerated through Workday jobs API") == 1
+
+
+BAD_ROWS = pytest.mark.parametrize(
+    "bad_row",
+    [None, {"title": "Broken", "externalPath": ["/job/x"]}, {"title": 7, "externalPath": "/job/x"}],
+    ids=["null", "unhashable_path", "numeric_title"],
+)
+
+
+@BAD_ROWS
+@pytest.mark.parametrize("total", [None, 0, 25], ids=["missing_total", "no_total", "total"])
+def test_corrected_page_is_read_in_full_and_paging_continues(monkeypatch, bad_row, total):
+    first_page = [*_jobs(*range(19)), MATCH]
+
+    def answer(term, offset, attempt):
+        if offset:
+            return {"jobPostings": _jobs(*range(20, 25))}
+        if attempt == 1:
+            return {"total": total, "jobPostings": [*first_page[:12], bad_row, *first_page[13:]]}
+        return {"total": total, "jobPostings": first_page}
+
+    coverage, requests, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert requests == [("security engineer", 0), ("security engineer", 0), ("security engineer", 20)]
+    assert coverage.enumerated_jobs == 25
+    # A missing total cannot confirm that every job was listed.
+    assert coverage.status == ("partial" if total is None else "complete")
+    assert coverage.limitations == (["Workday reported no total for: security engineer"] if total is None else [])
+
+
+@BAD_ROWS
+def test_page_that_stays_malformed_is_partial_and_keeps_its_readable_matches(monkeypatch, bad_row):
+    page = {"jobPostings": [*_jobs(*range(12)), bad_row, *_jobs(*range(13, 19)), MATCH]}
+
+    coverage, _, _ = _discover_terms(monkeypatch, lambda term, offset, attempt: page, ["security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.status == "partial"
+    assert coverage.limitations == [
+        "Errored terms: security engineer (page with unreadable job postings)"
+    ]
+    assert not _advances_last_checked(coverage)
+
+
+@pytest.mark.parametrize("bad_rows", [[*_jobs(*range(19)), None], []], ids=["unreadable_row", "empty"])
+def test_total_of_a_rejected_page_is_not_trusted(monkeypatch, bad_rows):
+    jobs = [*_jobs(*range(39)), MATCH]
+
+    def answer(term, offset, attempt):
+        if not offset and attempt == 1:
+            return {"total": 20, "jobPostings": bad_rows}
+        return {"total": 0 if offset else 40, "jobPostings": jobs[offset : offset + 20]}
+
+    coverage, _, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.status == "complete"
+
+
+def test_page_that_only_starts_like_an_earlier_one_is_still_read(monkeypatch):
+    pages = {0: _jobs(*range(20)), 20: [*_jobs(*range(10)), *_jobs(*range(20, 29)), MATCH], 40: _jobs(30)}
+
+    coverage, _, _ = _discover_terms(
+        monkeypatch, lambda term, offset, attempt: {"jobPostings": pages[offset]}, ["security engineer"]
+    )
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.enumerated_jobs == 31
+    assert coverage.status == "complete"
+
+
+@pytest.mark.parametrize("rotate", [0, 1], ids=["same_order", "new_order_each_time"])
+def test_repeated_page_without_a_total_is_partial_and_ends(monkeypatch, rotate):
+    jobs = _jobs(*range(20))
+
+    def answer(term, offset, attempt):
+        shift = rotate * (offset // 20 + attempt) % 20
+        # The empty page only ends the test if paging does not end by itself.
+        return {"jobPostings": jobs[shift:] + jobs[:shift] if offset < 400 else []}
+
+    coverage, requests, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert [offset for _, offset in requests] == [0, 20, 20]
+    assert coverage.status == "partial"
+    assert coverage.limitations == ["Errored terms: security engineer (page repeated and no total reported)"]
+    assert not _advances_last_checked(coverage)
+
+
+def test_short_last_page_of_known_jobs_completes_a_board_without_total(monkeypatch):
+    pages = {0: [*_jobs(*range(19)), MATCH], 20: _jobs(3)}
+
+    coverage, _, _ = _discover_terms(
+        monkeypatch, lambda term, offset, attempt: {"jobPostings": pages[offset]}, ["security engineer"]
+    )
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.status == "complete"
+
+
+def test_reordered_page_of_known_jobs_does_not_hide_later_pages(monkeypatch):
+    pages = {0: _jobs(*range(20)), 20: _jobs(*reversed(range(20))), 40: [MATCH]}
+
+    coverage, _, _ = _discover_terms(
+        monkeypatch,
+        lambda term, offset, attempt: {"total": 0 if offset else 41, "jobPostings": pages[offset]},
+        ["security engineer"],
+    )
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.status == "partial"
+
+
+def test_null_fields_do_not_make_a_page_malformed(monkeypatch):
+    row = MATCH | {"locationsText": None, "postedOn": None, "bulletFields": None}
+
+    coverage, _, _ = _discover_terms(
+        monkeypatch, lambda term, offset, attempt: {"total": 1, "jobPostings": [row]}, ["security engineer"]
+    )
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.status == "complete"
+
+
+def test_malformed_pages_do_not_end_the_scan_for_later_terms(monkeypatch):
+    # The same bad row comes back in the board listing and in every search.
+    def post(url, payload, timeout_seconds, headers=None, **kwargs):
+        jobs = [MATCH] if payload["searchText"] == "security engineer" else _jobs(1)
+        return {"total": 100, "jobPostings": [None, *jobs]}
+
+    monkeypatch.setattr(http, "post_json", post)
+    monkeypatch.setattr(http, "fetch_json", lambda *a, **k: DETAIL)
+
+    coverage = discover_source(SOURCE, [f"term {n}" for n in range(9)] + ["security engineer"], 5)
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.status == "partial"
+
+
+def test_repeated_pages_do_not_end_the_scan_for_deeper_terms(monkeypatch):
+    # Without totals, six terms repeat their only page; the last term still has pages to read.
+    shallow = [f"term {n}" for n in range(6)]
+    deep = {0: _jobs(*range(100, 120)), 20: _jobs(*range(120, 140)), 40: [MATCH]}
+
+    def answer(term, offset, attempt):
+        return {"jobPostings": deep[offset] if term == "security engineer" else _jobs(*range(20))}
+
+    coverage, _, _ = _discover_terms(monkeypatch, answer, [*shallow, "security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.status == "partial"
+
+
+@pytest.mark.parametrize("total", ["20", -1, True], ids=["text", "negative", "boolean"])
+def test_page_with_an_invalid_total_is_partial_and_keeps_its_matches(monkeypatch, total):
+    coverage, _, _ = _discover_terms(
+        monkeypatch, lambda term, offset, attempt: {"total": total, "jobPostings": [MATCH]}, ["security engineer"]
+    )
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.status == "partial"
+    assert coverage.limitations == ["Errored terms: security engineer (malformed listing response)"]
