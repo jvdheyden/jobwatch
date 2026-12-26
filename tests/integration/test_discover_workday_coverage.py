@@ -312,6 +312,47 @@ def test_unusable_deep_pages_do_not_cost_a_request_each(monkeypatch, bad_page):
     assert coverage.status == "partial"
 
 
+def test_one_bad_row_on_every_deep_page_hides_no_other_job(monkeypatch):
+    # The board has no ranking to help: the match is in the middle of the last page.
+    board = FakeBoard(2000)
+    board.jobs[1990] = {"title": "Engineer", "externalPath": "/job/deep", "bulletFields": ["Cryptography"]}
+
+    def post(url, payload, timeout_seconds, headers=None, **kwargs):
+        page = board.post(url, payload, timeout_seconds)
+        if payload["offset"] >= 100:
+            page["jobPostings"][0] = None
+        return page
+
+    monkeypatch.setattr(http, "post_json", post)
+    monkeypatch.setattr(http, "fetch_json", lambda *a, **k: DETAIL)
+
+    coverage = discover_source(SOURCE, ["cryptography"] + [f"term {n}" for n in range(19)], 5)
+
+    assert _titles(coverage) == ["Engineer"]
+    assert coverage.status == "partial"
+    # One term reads all 100 pages. The others end once five pages bring nothing new, and so does each final retry.
+    assert len(board.requests) <= 1 + 100 + 19 * 10 + 20 * 5
+
+
+def test_rows_that_change_with_every_request_do_not_lift_the_request_limit(monkeypatch):
+    board = FakeBoard(2000)
+
+    def post(url, payload, timeout_seconds, headers=None, **kwargs):
+        page = board.post(url, payload, timeout_seconds)
+        if payload["offset"] >= 100:
+            page["jobPostings"] = [job | {"postedOn": f"Request {len(board.requests)}"} for job in page["jobPostings"]]
+            page["jobPostings"][0] = None
+        return page
+
+    monkeypatch.setattr(http, "post_json", post)
+    monkeypatch.setattr(http, "fetch_json", lambda *a, **k: DETAIL)
+
+    coverage = discover_source(SOURCE, [f"term {n}" for n in range(20)], 5)
+
+    assert len(board.requests) <= 1 + 100 + 19 * 10 + 20 * 5
+    assert coverage.status == "partial"
+
+
 def test_listing_goes_on_after_a_burst_of_unusable_pages(monkeypatch):
     board = FakeBoard(
         400,
@@ -323,6 +364,16 @@ def test_listing_goes_on_after_a_burst_of_unusable_pages(monkeypatch):
 
     assert coverage.status == "complete"
     assert coverage.enumerated_jobs == 400
+
+
+def test_final_retry_reads_unread_pages_before_failed_ones(monkeypatch):
+    # Five pages in a row stay unusable; trying them first again would end the listing before the good pages.
+    board = FakeBoard(400, refuse=lambda query, offset, attempt: 100 <= offset < 200, bad_page={"error": "unavailable"})
+
+    coverage = _discover(monkeypatch, board, [f"term {n}" for n in range(9)] + ["security engineer"])
+
+    assert coverage.enumerated_jobs == 300
+    assert coverage.status == "partial"
 
 
 def test_scattered_unusable_pages_do_not_hide_later_pages(monkeypatch):

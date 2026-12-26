@@ -353,11 +353,15 @@ class WorkdayBoardScan:
             listing.mark_unusable(offset, "malformed listing response")
             return
         readable = [posting for posting in postings if is_readable_workday_posting(posting)]
+        has_new_jobs = any(workday_posting_id(posting) not in self.postings for posting in readable)
         for posting in readable:
             self._keep_posting(posting, listing.query)
         # Reject an unusable page before it changes the listing, so that a retry starts clean.
         if len(readable) < len(postings):
             listing.mark_unusable(offset, "page with unreadable job postings")
+            if has_new_jobs:
+                # The listing still brings jobs, so go on with its next pages.
+                listing.unusable_in_a_row = 0
             return
         if reported_total is not None and (type(reported_total) is not int or reported_total < 0):
             listing.mark_unusable(offset, "malformed listing response")
