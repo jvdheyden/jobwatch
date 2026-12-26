@@ -39,6 +39,8 @@ class Locator:
         return element.get('card_text', element.get('text', ''))
 
     def evaluate_all(self, expression):
+        if "getAttribute('href')" in expression:
+            return [element.get("href") for element in self.elements]
         assert not self.elements, "Only absent cookie overlays are recorded"
 
     def click(self, **kwargs):
@@ -62,13 +64,19 @@ class Page:
     def locator(self, selector):
         selectors = self.pages[self.index]
         # Cookie controls are optional UI capabilities.
-        if selector.startswith('#onetrust-'):
+        optional_controls = {
+            '[role="dialog"]:visible:has-text("Accept cookies from Meta Careers on this browser?")',
+        }
+        if selector.startswith('#onetrust-') or (selector in optional_controls and selector not in selectors):
             return Locator([], self)
         assert selector in selectors, f'Unrecorded browser selector: {selector}'
         return Locator(selectors[selector], self)
 
     def get_by_role(self, role, **kwargs):
         return self.locator(f"{role}:{kwargs.get('name', '')}")
+
+    def get_by_text(self, pattern):
+        return Locator([], self)
 
     def close(self):
         pass

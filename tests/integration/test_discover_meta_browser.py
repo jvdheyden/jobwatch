@@ -634,5 +634,129 @@ def test_meta_with_a_count_matching_the_first_page_reports_unread_remaining_card
     assert coverage.enumerated_jobs == 1
     assert not coverage.candidates
     assert coverage.status == "partial"
-    indication = "page cap" if cap == 1 else "Show more"
+    indication = "page cap" if cap == 1 else "results pager"
     assert any(indication in note for note in coverage.limitations)
+
+
+@pytest.mark.parametrize("later_page_available", [True, False], ids=["delayed-cards", "stalled-pager"])
+def test_meta_follows_numbered_results_and_ignores_teams_show_more(monkeypatch, later_page_available):
+    from browser_fixtures import Locator, install_browser
+
+    card_selector = 'a[href^="/profile/job_details/"]'
+    card = {"href": "/profile/job_details/415", "text": "Writer"}
+    late_job = {"href": "/profile/job_details/426", "text": "Privacy Engineer"}
+    earlier_job = {"href": "/profile/job_details/438", "text": "Secure Protocol Engineer"}
+    official = "https://www.metacareers.com"
+    pages = [
+        {card_selector: [card], "body": [{"text": "2 Items\nPage 1 of 2"}]},
+        {card_selector: [card], "body": [{"text": "2 Items\nPage 1 of 2"}]},
+        {card_selector: [card], "body": [{"text": "2 Items\nPage 2 of 2"}]},
+        {card_selector: [late_job], "body": [{"text": "2 Items\nPage 2 of 2"}]},
+        {card_selector: [earlier_job], "body": [{"text": "1 Item\nPage 1 of 1"}]},
+        {"body": [{"text": "Responsibilities\nMaintain user data privacy."}]},
+        {"body": [{"text": "Responsibilities\nDesign secure protocols."}]},
+    ]
+    fake = install_browser(monkeypatch, pages)
+    original_locator = fake.page.locator
+    clicked = []
+
+    class Control(Locator):
+        def nth(self, index):
+            return Control(self.elements[index:index + 1], self.page)
+
+        def locator(self, selector):
+            if selector == "xpath=..":
+                return self
+            if "Button to select next week" in selector:
+                return Control([{"text": "next result page"}], self.page)
+            assert "Accept All" in selector
+            return Control([{"text": "Accept All"}], self.page)
+
+        def get_by_role(self, role, *, name, exact):
+            assert role == "button" and name == "Accept All" and exact
+            return Control([{"text": name}], self.page)
+
+        def click(self, **kwargs):
+            label = self.elements[0]["text"]
+            clicked.append(label)
+            if label == "Show more":
+                return  # The Teams filter has a separate Show more control.
+            assert label != "next result page" or self.page.index == 1
+            super().click(**kwargs)
+
+        def wait_for(self, **kwargs):
+            assert self.page.index == 1
+
+    def locator(selector):
+        if "Show more" in selector:
+            elements = [{"text": "Show more"}] if selector != "button:Show more" and fake.page.index in (0, 1, 4) else []
+            return Control(elements, fake.page)
+        if "dialog" in selector:
+            elements = [{"text": "Accept cookies from Meta Careers on this browser?"}] if fake.page.index == 0 else []
+            return Control(elements, fake.page)
+        return original_locator(selector)
+
+    def get_by_text(pattern):
+        lines = pages[fake.page.index]["body"][0]["text"].splitlines()
+        return Control([{"text": line} for line in lines if pattern.fullmatch(line)], fake.page)
+
+    def goto(url, **kwargs):
+        fake.page.visited.append(url)
+        term = parse_qs(urlparse(url).query).get("q", [""])[0]
+        if term:
+            fake.page.index = 4 if term == "protocol" else 0
+        else:
+            fake.page.index = {official + late_job["href"]: 5, official + earlier_job["href"]: 6}[url]
+
+    def render_delayed_cards(*args, **kwargs):
+        if fake.page.index == 2:
+            if later_page_available:
+                fake.page.index = 3
+            else:
+                raise TimeoutError("The page marker changed but job cards did not")
+
+    monkeypatch.setattr(fake.page, "locator", locator)
+    monkeypatch.setattr(fake.page, "get_by_text", get_by_text, raising=False)
+    monkeypatch.setattr(fake.page, "goto", goto)
+    monkeypatch.setattr(fake.page, "wait_for_function", render_delayed_cards)
+    source = discover_jobs.SourceConfig("Meta", official + "/jobs", "browser", None, "every_run", source_id="meta")
+    coverage = discover_jobs.discover_source(source, ["protocol", "privacy"], 1)
+
+    expected = {(official + earlier_job["href"], "Responsibilities: Design secure protocols.")}
+    if later_page_available:
+        expected.add((official + late_job["href"], "Responsibilities: Maintain user data privacy."))
+    assert {(candidate.url, candidate.description) for candidate in coverage.candidates} == expected
+    assert clicked == ["Accept All", "next result page"]
+    assert coverage.search_terms_tried == ["protocol", "privacy"]
+    assert coverage.enumerated_jobs == (3 if later_page_available else 2)
+    assert coverage.status == ("complete" if later_page_available else "partial")
+    assert complete_source_ids({"sources": [asdict(coverage)]}, {"meta"}) == (
+        {"meta"} if later_page_available else set()
+    )
+
+
+def test_meta_retains_jobs_when_pagination_control_is_unreadable(monkeypatch):
+    from browser_fixtures import install_browser
+
+    card = {"href": "/profile/job_details/519", "text": "Privacy Engineer"}
+    fake = install_browser(monkeypatch, [{
+        'a[href^="/profile/job_details/"]': [card],
+        "body": [{"text": "11 Items\nResponsibilities\nMaintain user data privacy."}],
+    }])
+    original_locator = fake.page.locator
+
+    def locator(selector):
+        if "Show more" in selector:
+            raise TimeoutError("Cannot inspect the results controls")
+        return original_locator(selector)
+
+    monkeypatch.setattr(fake.page, "locator", locator)
+    site = "https://www.metacareers.com"
+    source = discover_jobs.SourceConfig("Meta", site + "/jobs", "browser", None, "every_run", source_id="meta")
+    coverage = discover_jobs.discover_source(source, ["privacy"], 1)
+
+    assert coverage.status == "partial"
+    assert coverage.enumerated_jobs == 1
+    assert [candidate.url for candidate in coverage.candidates] == [site + card["href"]]
+    assert any("could not inspect Show more" in note for note in coverage.limitations)
+    assert complete_source_ids({"sources": [asdict(coverage)]}, {"meta"}) == set()

@@ -35,6 +35,10 @@ GOOGLE_LOCATION_FILTERS = (
 
 META_CARD_SELECTOR = 'a[href^="/profile/job_details/"]'
 META_EMPTY_MESSAGE = "There are currently no open roles matching your search."
+META_PAGE_LABEL = re.compile(r"^Page (\d+) of (\d+)$", flags=re.MULTILINE)
+META_NEXT_PAGE_SELECTOR = '[role="button"][aria-label="Button to select next week"]:not([aria-disabled="true"])'
+META_COOKIE_DIALOG_SELECTOR = '[role="dialog"]:visible:has-text("Accept cookies from Meta Careers on this browser?")'
+META_MAX_RESULT_PAGES = 25
 
 META_TASK_HEADINGS = (
     "Responsibilities",
@@ -773,6 +777,7 @@ def extract_meta_jobs(page: Any, source: SourceConfig, term: str, terms: list[st
     text = page.locator("body").inner_text(timeout=5000)
     count_match = re.search(r"^([0-9][0-9,]*) Items?$", text, flags=re.MULTILINE)
     declared_total = int(count_match[1].replace(",", "")) if count_match else None
+    page_label = META_PAGE_LABEL.search(text)
     raw_ids: list[str] = []
     candidates: list[Candidate] = []
     seen_urls: set[str] = set()
@@ -808,6 +813,8 @@ def extract_meta_jobs(page: Any, source: SourceConfig, term: str, terms: list[st
 
     page_signature = f"{term}:{page_num}:{len(raw_ids)}:{','.join(raw_ids[:10])}" if raw_ids else f"{term}:{page_num}:empty"
     limitations: list[str] = []
+    if page_label and int(page_label[1]) != page_num:
+        limitations.append(f"Meta browser search for '{term}' yielded an unexpected page marker")
     if not raw_ids and not (declared_total == 0 and META_EMPTY_MESSAGE in text):
         limitations.append(f"Meta browser search for '{term}' showed no job cards or confirmed empty state")
     return BrowserPageResult(
@@ -817,6 +824,7 @@ def extract_meta_jobs(page: Any, source: SourceConfig, term: str, terms: list[st
         declared_total=declared_total,
         page_signature=page_signature,
         limitations=limitations,
+        page_count=int(page_label[2]) if page_label else None,
     )
 
 
@@ -1047,22 +1055,46 @@ def meta_show_more_button(page: Any) -> Any:
 
 
 def advance_meta_results(page: Any, source: SourceConfig, term: str, page_num: int) -> bool:
-    del source, term, page_num
+    del source, term
+    # Consent is confined to the browser's temporary, unauthenticated context.
+    dialog = page.locator(META_COOKIE_DIALOG_SELECTOR).first
+    if dialog.count():
+        dialog.get_by_role("button", name="Accept All", exact=True).first.click(timeout=4000)
+        dialog.wait_for(state="hidden", timeout=4000)
+
+    cards = page.locator(META_CARD_SELECTOR)
+    page_label = page.get_by_text(re.compile(rf"^Page {page_num - 1} of \d+$")).first
+    if page_label.count():
+        # The results pager uses week labels. Scope the selector to the pager
+        # because a separate Teams filter has a "Show more" control.
+        button = page_label.locator("xpath=..").locator(META_NEXT_PAGE_SELECTOR).first
+        if not button.count():
+            return False
+        before = cards.evaluate_all("cards => cards.map(card => card.getAttribute('href'))")
+        button.click(timeout=5000)
+        page.wait_for_function(
+            r"""([selector, number, before]) =>
+                (document.body?.innerText || '').includes('Page ' + number + ' of ')
+                && Array.from(document.querySelectorAll(selector)).some(
+                    card => !before.includes(card.getAttribute('href'))
+                )""",
+            arg=[META_CARD_SELECTOR, page_num, before],
+            timeout=8000,
+        )
+        return True
+
+    # Older layouts can still expose a cumulative results control.
     button = meta_show_more_button(page)
     if not button.count():
         return False
-    before_count = page.locator(META_CARD_SELECTOR).count()
-    try:
-        button.scroll_into_view_if_needed(timeout=5000)
-        button.click(timeout=5000)
-    except Exception:
-        return False
-    for _ in range(16):
-        page.wait_for_timeout(500)
-        after_count = page.locator(META_CARD_SELECTOR).count()
-        if after_count > before_count:
-            return True
-    return False
+    before_count = cards.count()
+    button.click(timeout=5000)
+    page.wait_for_function(
+        "([selector, count]) => document.querySelectorAll(selector).length > count",
+        arg=[META_CARD_SELECTOR, before_count],
+        timeout=8000,
+    )
+    return page.locator(META_CARD_SELECTOR).count() > before_count
 
 
 def advance_asml_results(page: Any, source: SourceConfig, page_num: int) -> bool:
@@ -1655,7 +1687,7 @@ BROWSER_STRATEGIES = {
         enrich_candidates=enrich_meta_candidates,
         supports_pagination=True,
         cumulative_results=True,
-        max_pages=10,
+        max_pages=META_MAX_RESULT_PAGES,
     ),
 }
 
@@ -1742,7 +1774,7 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                     term_pages_scanned += 1
                     pages_scanned += 1
                     term_seen_ids.update(result.raw_ids)
-                    if source.source == "Google":
+                    if source.source in {"Google", "Meta"}:
                         term_visible_total = len(term_seen_ids)
                     elif strategy.cumulative_results:
                         term_visible_total = max(term_visible_total, result.visible_results)
@@ -1765,7 +1797,21 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                         term_count_conflict = term_declared_total is not None and term_declared_total < term_visible_total
                     if result.visible_results == 0:
                         break
-                    meta_has_more = source.source == "Meta" and bool(meta_show_more_button(page).count())
+                    if source.source == "Meta":
+                        if result.page_count is not None:
+                            meta_has_more = page_num < result.page_count
+                            if not meta_has_more:
+                                break
+                        else:
+                            try:
+                                meta_has_more = bool(meta_show_more_button(page).count())
+                            except Exception as exc:
+                                status = "partial"
+                                limitations.append(
+                                    f"Meta browser search for '{term}' could not inspect Show more on page {page_num}: "
+                                    f"{type(exc).__name__}"
+                                )
+                                break
                     if (
                         term_declared_total is not None and term_visible_total >= term_declared_total
                         and not term_count_conflict and not meta_has_more
@@ -1799,7 +1845,7 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                     limitations.append(f"{source.source} browser search for '{term}' hit the page cap ({strategy.max_pages})")
                 elif meta_has_more:
                     status = "partial"
-                    limitations.append(f"Meta browser search for '{term}' did not advance through Show more")
+                    limitations.append(f"Meta browser search for '{term}' did not advance through the results pager")
             if strategy.enrich_candidates:
                 enrichment = strategy.enrich_candidates(page, candidates_by_url, terms, timeout_ms)
                 direct_job_pages_opened += enrichment.direct_job_pages_opened
