@@ -232,7 +232,7 @@ New source support should usually add or extend one of these provider modules ra
 
 - Provider: `discover.sources.greenhouse` / `discover_greenhouse_api`
 - Emits candidates: yes
-- URL/source shape: `https://job-boards.greenhouse.io/<board>`
+- URL/source shape: `https://job-boards.greenhouse.io/<board>` or the official Coinbase positions URL
 - Supported filters/options: none
 - Contract fixtures: `tests/fixtures/sources/greenhouse_api/`
 - Requirements: none

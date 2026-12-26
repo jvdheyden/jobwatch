@@ -66,7 +66,10 @@ GREENHOUSE_FALLBACK_IGNORED_HEADINGS = {
 
 
 def greenhouse_board_token(source_url: str) -> str:
-    path_bits = [bit for bit in urlparse(source_url).path.split("/") if bit]
+    board = urlparse(source_url)
+    if board.hostname in {"coinbase.com", "www.coinbase.com"} and board.path.rstrip("/") == "/careers/positions":
+        return "coinbase"
+    path_bits = [bit for bit in board.path.split("/") if bit]
     if not path_bits:
         raise ValueError(f"Could not derive Greenhouse board token from {source_url}")
     return path_bits[0]
@@ -139,6 +142,14 @@ def build_greenhouse_candidate_notes(content: str) -> str:
     return "; ".join(note_parts)
 
 
+def coinbase_description(content_html: str) -> str:
+    lines = helpers.extract_visible_text_lines_from_html(content_html)
+    for index, line in enumerate(lines):
+        if line.casefold().startswith(("application limit:", "equal opportunity employer:", "data privacy & arbitration:")):
+            return "\n".join(lines[:index])
+    return "\n".join(lines)
+
+
 def discover_greenhouse_api(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     token = greenhouse_board_token(source.url)
     api_url = f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs?content=true"
@@ -155,14 +166,14 @@ def discover_greenhouse_api(source: SourceConfig, terms: list[str], timeout_seco
             location_payload = {}
         location = location_payload.get("name") or "unknown"
         content = job.get("content", "")
-        searchable_text = f"{title} {location} {content}"
+        content_html = unescape(content or "")
+        # Coinbase appends the same hiring and privacy text to each posting.
+        # Preserve the raw-content matching behavior on other Greenhouse boards.
+        role_description = coinbase_description(content_html) if token.casefold() == "coinbase" else None
+        searchable_text = f"{title} {location} {content if role_description is None else role_description}"
         matched = helpers.match_terms(searchable_text, terms)
         if not matched:
             continue
-        # The boards API returns HTML-entity-encoded HTML; unescape once before
-        # parsing notes/description. Matching above stays on the raw content so
-        # deterministic matching semantics are unchanged.
-        content_html = unescape(content or "")
         candidate_url = job.get("absolute_url") or source.url
         if token.casefold() == "consensys":
             candidate_url = consensys_greenhouse_job_url(source.url, job)
@@ -176,7 +187,9 @@ def discover_greenhouse_api(source: SourceConfig, terms: list[str], timeout_seco
             notes=build_greenhouse_candidate_notes(content_html),
             posting_id=str(job.get("id") or ""),
         )
-        helpers.set_candidate_description(candidate, greenhouse_content_text(content_html))
+        helpers.set_candidate_description(
+            candidate, greenhouse_content_text(content_html) if role_description is None else role_description,
+        )
         helpers.merge_candidate(candidates_by_url, candidate)
 
     return Coverage(
