@@ -353,6 +353,12 @@ def discover_html(source: SourceConfig, terms: list[str], timeout_seconds: int) 
     duality_careers = is_duality_careers_source(source.url)
     fetch_listing = http.fetch_text_ipv4 if duality_careers else http.fetch_text
     html = fetch_listing(source.url, timeout_seconds)
+    board = urlparse(source.url)
+    if (
+        board.hostname in {"deutschewildtierstiftung.de", "www.deutschewildtierstiftung.de"}
+        and board.path.rstrip("/") == "/ueber-uns/stellenangebote"
+    ):
+        return discover_wildtier_vacancies(source, terms, html)
     parser = helpers.LinkCollector()
     parser.feed(html)
     candidates: list[Candidate] = []
@@ -424,6 +430,56 @@ def discover_html(source: SourceConfig, terms: list[str], timeout_seconds: int) 
                 coverage.limitations.append(f"Amodo vacancy body was missing for {candidate.url}")
         coverage.result_pages_scanned += f"; amodo_job_details={coverage.direct_job_pages_opened}"
     return coverage
+
+
+def discover_wildtier_vacancies(source: SourceConfig, terms: list[str], html: str) -> Coverage:
+    items = re.findall(
+        r"<li\b[^>]*\bdata-accordion-item\b[^>]*>(.*?)</div>\s*</li>",
+        html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    candidates: list[Candidate] = []
+    limitations: list[str] = []
+    seen_ids: set[str] = set()
+    for item in items:
+        header = re.search(r'<a\b[^>]*href="#([^"]+)"[^>]*>\s*<h3\b[^>]*>(.*?)</h3>',
+                           item, flags=re.IGNORECASE | re.DOTALL)
+        panel = re.search(r"<div\b[^>]*\bdata-tab-content\b[^>]*>(.*)", item, flags=re.IGNORECASE | re.DOTALL)
+        if not header or not panel:
+            limitations.append("A Wildtier Stiftung vacancy accordion was missing its title or job body.")
+            continue
+        role_id = header[1]
+        title = helpers.strip_html_fragment(header[2])
+        description = helpers.visible_text_from_html(panel[1])
+        if role_id in seen_ids:
+            continue
+        seen_ids.add(role_id)
+        if not title or not description:
+            limitations.append(f"Wildtier Stiftung opening '{role_id}' had no usable inline body.")
+            continue
+        matched = sorted(set(helpers.match_terms(f"{title} {description}", terms)))
+        if not matched:
+            continue
+        links = helpers.LinkCollector()
+        links.feed(panel[1])
+        pdf = next(
+            (urljoin(source.url, link["href"]) for link in links.links
+             if urlparse(link["href"]).path.lower().endswith(".pdf")),
+            "",
+        )
+        candidate = Candidate(source.source, title, urljoin(source.url, f"#{role_id}"), source.url,
+                              alternate_url=pdf, posting_id=role_id, matched_terms=matched)
+        helpers.set_candidate_description(candidate, description)
+        candidates.append(candidate)
+    if not items:
+        limitations.append("Wildtier Stiftung did not expose a recognized vacancy accordion.")
+    return Coverage(
+        source=source.source, source_url=source.url, discovery_mode=source.discovery_mode,
+        cadence_group=source.cadence_group, last_checked=source.last_checked, due_today=False,
+        status="partial" if limitations else "complete", listing_pages_scanned=1, search_terms_tried=terms,
+        result_pages_scanned=f"inline_roles={len(seen_ids)}", direct_job_pages_opened=0,
+        enumerated_jobs=len(seen_ids), matched_jobs=len(candidates), limitations=limitations, candidates=candidates,
+    )
 
 
 def discover_filtered_html_links(
