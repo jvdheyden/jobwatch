@@ -200,6 +200,11 @@ def enrich_candidate_descriptions(
 
         def fetch_description(url: str, timeout: int) -> str:
             return fetch_notion_description(url, timeout, deadline=deadline)
+    elif coverage.discovery_mode == "bnd_career_search":
+        from discover.sources.public_service import BND_HTTP_HEADERS
+
+        def fetch_description(url: str, timeout: int) -> str:
+            return helpers.visible_text_from_html(http.fetch_text(url, timeout, headers=BND_HTTP_HEADERS))
     else:
         if coverage.discovery_mode in {"thales_html", "thales_browser"}:
             from discover.sources.thales import thales_description as extract_description

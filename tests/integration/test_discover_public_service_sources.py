@@ -1339,10 +1339,16 @@ def test_discover_bnd_career_search_extracts_native_result_cards(monkeypatch):
       </a>
     </body></html>
     """
-    seen_urls: list[str] = []
+    from urllib.error import HTTPError
 
-    def fake_fetch_text(url: str, timeout_seconds: int) -> str:
+    seen_urls: list[str] = []
+    fail_one_term = False
+
+    def fake_fetch_text(url: str, timeout_seconds: int, headers=None) -> str:
+        assert headers == {"User-Agent": "jobwatch"}
         seen_urls.append(url)
+        if fail_one_term and "templateQueryString=Referent" in url:
+            raise HTTPError(url, 403, "Forbidden", {}, None)
         return html
 
     monkeypatch.setattr(discover_http, "fetch_text", fake_fetch_text)
@@ -1363,3 +1369,59 @@ def test_discover_bnd_career_search_extracts_native_result_cards(monkeypatch):
     assert candidate.location == "Pullach"
     assert candidate.url == "https://www.bnd.bund.de/SharedDocs/Stellenangebote/DE/Stellenangebote/AS-2026-038-ma-it-anforderungsmanagement-pullach.html?nn=415896"
     assert candidate.matched_terms == ["engineering"]
+
+    fail_one_term = True
+    partial = discover_jobs.discover_bnd_career_search(source, ["IT-Sicherheit", "Referent", "engineering"], 5)
+    assert partial.status == "partial"
+    assert partial.listing_pages_scanned == 2
+    assert [job.url for job in partial.candidates] == [candidate.url]
+
+
+def test_bnd_rejects_all_failed_queries_but_keeps_successful_empty_page(monkeypatch):
+    from urllib.error import HTTPError
+
+    source = discover_jobs.SourceConfig(
+        "BND",
+        "https://www.bnd.bund.de/SiteGlobals/Forms/Suche/erweiterte_Karrieresuche_Formular.html?cl2Categories_Abschluss=master",
+        "bnd_career_search", None, "every_run",
+    )
+    empty_listing = '''
+    <div class="l-content-wrapper btn-color--lila btn-txt-color--gold" id="sprg415980">
+      <div class="row align-center">
+        <div class="column small-12 large-8 text-center">
+          <h2></h2>
+          <p class="subheadline"></p>
+        </div>
+      </div>
+    </div>
+    '''
+    queried = []
+
+    def fetch(url, timeout, headers=None):
+        params = parse_qs(urlparse(url).query)
+        assert headers == {"User-Agent": "jobwatch"}
+        assert params["cl2Categories_Abschluss"] == ["master"]
+        term = params["templateQueryString"][0]
+        queried.append(term)
+        if term == "Störung":
+            raise HTTPError(url, 403, "Forbidden", {}, None)
+        if term == "Wartung":
+            return "<main>Temporary maintenance</main>"
+        return empty_listing
+
+    monkeypatch.setattr(discover_http, "fetch_text", fetch)
+
+    failed = discover_jobs.discover_bnd_career_search(source, ["Störung", "Wartung"], 5)
+    assert failed.status == "failed"
+    assert failed.listing_pages_scanned == 0
+    assert "HTTP 403" in failed.limitations[0]
+    assert queried == ["Störung", "Wartung"]
+
+    partial = discover_jobs.discover_bnd_career_search(source, ["Kryptographie", "Wartung"], 5)
+    assert partial.status == "partial"
+    assert partial.listing_pages_scanned == 1
+    assert partial.result_pages_scanned == "Kryptographie:1p/0"
+
+    empty = discover_jobs.discover_bnd_career_search(source, ["Kryptographie"], 5)
+    assert empty.status == "complete"
+    assert empty.candidates == []
