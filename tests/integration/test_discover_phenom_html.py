@@ -7,11 +7,12 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from discover import http
-from discover.constants import JD_DESCRIPTION_CHAR_BUDGET, JD_FETCH_HARD_CEILING
-from discover.core import SourceConfig, discover_source
+from discover.constants import JD_DESCRIPTION_CHAR_BUDGET
+from discover.core import SourceConfig, discover_source, enrich_candidate_descriptions
 from discover.sources.phenom import (
     PHENOM_MAX_BOARD_PAGES,
     PHENOM_MAX_PAGES_PER_TERM,
+    PHENOM_SCAN_SECONDS,
     build_phenom_job_url,
     build_phenom_search_url,
     discover_phenom_html,
@@ -410,23 +411,6 @@ def test_phenom_html_repeated_jobs_in_a_term_search_do_not_count_twice(monkeypat
     ]
 
 
-@pytest.mark.parametrize(("seconds_per_page", "opened"), [(0, JD_FETCH_HARD_CEILING), (20, 3)])
-def test_phenom_html_bounds_detail_pages_without_losing_matches(monkeypatch, seconds_per_page, opened):
-    listing = [_job(str(index), f"BCG X Product Lead {index}", "Own it.") for index in range(JD_FETCH_HARD_CEILING + 5)]
-    board = FakeBoard(monkeypatch, listing)
-    monkeypatch.setattr(time, "monotonic", lambda: len(board.details) * seconds_per_page)
-
-    coverage = board.scan("product lead")
-
-    assert coverage.status == "complete"
-    assert coverage.matched_jobs == len(listing)
-    assert coverage.direct_job_pages_opened == len(board.details) == opened
-    assert coverage.limitations == [
-        f"Phenom detail fetch limit reached; {len(listing) - opened} of {len(listing)} matched roles "
-        "left to the shared description step"
-    ]
-
-
 def test_phenom_html_total_disproved_once_stays_untrusted(monkeypatch):
     """The board claims 3 jobs, serves 4, and hides the lead behind an early empty page."""
     pages = {0: [_other(1), _other(2)], 2: [_other(3), _other(4)]}
@@ -566,22 +550,138 @@ def test_phenom_html_bad_detail_page_does_not_lose_the_other_jobs(monkeypatch, b
     assert coverage.limitations == ["Phenom detail page errored for 1 of 2 matched roles"]
 
 
-def test_phenom_html_failed_detail_pages_count_toward_the_limit(monkeypatch):
-    listing = [_job(str(index), f"BCG X Product Lead {index}", "Own it.") for index in range(JD_FETCH_HARD_CEILING + 5)]
-    attempts: list[str] = []
+def _slow_site(monkeypatch, listing, seconds_per_request: float, *, failing=()):
+    """Serve a site on a simulated clock; its page text has navigation but no job description."""
+    now = [0.0]
+    requests: list[str] = []
 
     def fetch(url: str, timeout_seconds: int) -> str:
+        requests.append(url)
+        now[0] += seconds_per_request
+        if any(part in url for part in failing):
+            raise OSError("timed out")
         if "/job/" in url:
-            attempts.append(url)
-            raise OSError("detail fetch failed")
-        return _search_page(listing)
+            return "<nav>Careers home</nav>" + _detail_page(f"<p>Duties for {url}</p>")
+        offset = int(_query(url).get("from", ["0"])[0])
+        return _search_page(listing[offset : offset + 500], total=len(listing))
 
     monkeypatch.setattr(http, "fetch_text", fetch)
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    return now, requests
 
-    coverage = discover_phenom_html(_source(), ["product lead"], 5)
 
-    assert len(attempts) == JD_FETCH_HARD_CEILING
-    assert coverage.matched_jobs == len(listing)
+def _scan_and_describe(*terms: str):
+    """Run a source the way the runner does: discovery, then the shared description step."""
+    coverage = discover_source(_source(), list(terms), 5)
+    enrich_candidate_descriptions(coverage, 5)
+    return coverage
+
+
+def _leads(count: int) -> list[dict[str, object]]:
+    return [_job(str(index), f"BCG X Product Lead {index}", "Own it.") for index in range(count)]
+
+
+@pytest.mark.parametrize(("matches", "seconds_per_request"), [(76, 8.5), (330, 0.5)])
+def test_phenom_html_describes_every_match_on_slow_and_broad_boards(monkeypatch, matches, seconds_per_request):
+    _, requests = _slow_site(monkeypatch, [*_leads(matches), *map(_other, range(890))], seconds_per_request)
+
+    coverage = _scan_and_describe("product lead")
+
+    assert coverage.status == "complete"
+    assert coverage.limitations == []
+    assert len(coverage.candidates) == matches
+    assert all(candidate.description == f"Duties for {candidate.url}" for candidate in coverage.candidates)
+    assert sum("/job/" in url for url in requests) == matches
+
+
+def test_phenom_html_reports_matches_left_undescribed_by_the_scan_limit(monkeypatch):
+    now, _ = _slow_site(monkeypatch, _leads(150), 8.5)
+
+    coverage = _scan_and_describe("product lead")
+
+    described = [candidate for candidate in coverage.candidates if candidate.description.startswith("Duties for")]
+    others = [candidate for candidate in coverage.candidates if candidate not in described]
+    assert len(coverage.candidates) == 150
+    assert len(described) == coverage.direct_job_pages_opened == 105
+    assert {candidate.description for candidate in others} == {
+        "Not available: the scan reached its time limit before opening this posting."
+    }
+    assert coverage.status == "partial"
+    assert coverage.limitations == [
+        f"Phenom scan limit of {PHENOM_SCAN_SECONDS} seconds left 45 of 150 matched roles without a description"
+    ]
+    # The shared step adds no requests of its own.
+    assert now[0] <= PHENOM_SCAN_SECONDS + 8.5
+
+
+def test_phenom_html_shared_step_still_retries_a_failed_detail_page(monkeypatch):
+    _, requests = _slow_site(monkeypatch, _leads(3), 1, failing=["/job/1/"])
+
+    coverage = _scan_and_describe("product lead")
+
+    assert coverage.status == "partial"
+    assert [bool(candidate.description) for candidate in coverage.candidates] == [True, False, True]
+    assert sum("/job/1/" in url for url in requests) == 2
+
+
+def test_phenom_html_scan_limit_covers_slow_listings(monkeypatch):
+    now = [0.0]
+
+    def endless(offset: int, attempt: int) -> str:
+        now[0] += 60
+        return _search_page([_other(offset + index) for index in range(10)], total=0)
+
+    board = FakeBoard(monkeypatch, endless, {"BCG X product lead": endless})
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+    coverage = board.scan("product lead", "founder")
+
+    assert len(board.requests) == PHENOM_SCAN_SECONDS / 60
+    assert coverage.status == "partial"
+    assert coverage.limitations == [
+        f"Phenom scan limit of {PHENOM_SCAN_SECONDS} seconds reached for 2 of 2 searches"
+    ]
+
+
+@pytest.mark.parametrize("answer", [OSError("timed out"), "<html>Access denied</html>"], ids=["error", "blocked"])
+def test_phenom_html_stops_term_searches_after_repeated_failures(monkeypatch, answer):
+    def fail(offset: int, attempt: int) -> str:
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    terms = [f"term {index}" for index in range(30)]
+    board = FakeBoard(monkeypatch, fail, {f"BCG X {term}": fail for term in terms})
+
+    coverage = board.scan(*terms)
+
+    assert len(board.requests) == 3
+    assert coverage.status == "partial"
+    assert "Phenom search skipped after repeated failures for 28 of 30 searches" in coverage.limitations
+
+
+def test_phenom_html_separate_failures_do_not_stop_the_term_searches(monkeypatch):
+    def fail(offset: int, attempt: int) -> str:
+        raise OSError("reset")
+
+    searches = {"BCG X a": fail, "BCG X b": [_other(1)], "BCG X c": fail, "BCG X d": [_other(1)], "BCG X product lead": [LEAD]}
+    board = FakeBoard(monkeypatch, fail, searches)
+
+    coverage = board.scan("a", "b", "c", "d", "product lead")
+
+    assert board.keyword_searches() == set(searches)
+    assert coverage.status == "partial"
+    assert _titles(coverage) == ["Product Lead"]
+
+
+def test_phenom_html_known_match_may_come_from_any_term_search(monkeypatch):
+    board = FakeBoard(
+        monkeypatch,
+        lambda offset, attempt: _search_page([LEAD, _other(1), _other(1)], total=3),
+        {"BCG X founder": [_other(2)], "BCG X product lead": [LEAD]},
+    )
+
+    assert board.scan("founder", "product lead").status == "complete"
 
 
 def test_phenom_html_bounds_long_detail_descriptions(monkeypatch):
