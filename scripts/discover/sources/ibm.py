@@ -105,6 +105,7 @@ def should_keep_ibm_candidate(source: SourceConfig, title: str, matched_terms: l
 def discover_ibm_api(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     candidates_by_url: dict[str, Candidate] = {}
     raw_seen_ids: set[str] = set()
+    eligible_urls_by_id: dict[str, str] = {}
     pages_scanned = 0
     total_hits = 0
     offset = 0
@@ -148,8 +149,6 @@ def discover_ibm_api(source: SourceConfig, terms: list[str], timeout_seconds: in
         for hit in page_hits:
             source_payload = hit["_source"]
             job_id = hit.get("_id") or source_payload.get("url")
-            if job_id in raw_seen_ids:
-                continue
             if job_id:
                 raw_seen_ids.add(job_id)
             title = source_payload.get("title") or "unknown"
@@ -165,6 +164,8 @@ def discover_ibm_api(source: SourceConfig, terms: list[str], timeout_seconds: in
                 continue
             if not should_keep_ibm_candidate(source, title, matched_terms):
                 continue
+            if job_id:
+                url = eligible_urls_by_id.setdefault(job_id, url)
             note_parts = ["Enumerated through IBM careers search API with title-scoped server-side filtering"]
             if description:
                 note_parts.append(f"Summary: {helpers.truncate_text(description, 220)}")

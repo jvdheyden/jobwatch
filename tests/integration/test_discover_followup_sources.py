@@ -1051,6 +1051,43 @@ def test_ibm_title_search_uses_supported_query_and_keeps_later_jobs(monkeypatch)
     assert failed.enumerated_jobs == 0
 
 
+
+def test_ibm_research_keeps_evidence_from_a_later_duplicate(monkeypatch):
+    source = discover_jobs.SourceConfig(
+        "IBM Research", "https://www.ibm.com/careers/search", "ibm_api", None, "every_run",
+    )
+    monkeypatch.setattr(ibm_provider, "IBM_RESULTS_PAGE_SIZE", 2)
+    offsets = []
+
+    def hit(job_id, summary):
+        return {
+            "_id": str(job_id),
+            "_source": {
+                "title": f"Research Scientist {job_id}",
+                "url": f"https://careers.ibm.com/careers/JobDetail?jobId={job_id}",
+                "description": summary,
+            },
+        }
+
+    def post(url, payload, timeout, headers=None):
+        offset = payload["from"]
+        offsets.append(offset)
+        page = [hit(1, "Develop statistical models."), hit(2, "Investigate robotics.")] if offset == 0 else [
+            hit(1, "Study applied cryptography."), hit(3, "Research computer vision."),
+        ]
+        return {"hits": {"total": {"value": 3}, "hits": page}}
+
+    monkeypatch.setattr(discover_http, "post_json", post)
+    coverage = discover_jobs.discover_ibm_api(source, ["research scientist", "cryptography"], 5)
+
+    assert offsets == [0, 2]
+    assert coverage.status == "complete"
+    assert coverage.enumerated_jobs == 3
+    assert [job.url for job in coverage.candidates] == ["https://careers.ibm.com/careers/JobDetail?jobId=1"]
+    assert coverage.candidates[0].matched_terms == ["cryptography", "research scientist"]
+    assert "Study applied cryptography." in coverage.candidates[0].notes
+
+
 def test_ibm_explicit_empty_search_is_complete(monkeypatch):
     source = discover_jobs.SourceConfig(
         "IBM Research", "https://www.ibm.com/careers/search", "ibm_api", None, "every_run",
