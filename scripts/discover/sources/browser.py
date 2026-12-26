@@ -33,6 +33,9 @@ GOOGLE_LOCATION_FILTERS = (
     "New York, NY, USA",
 )
 
+META_CARD_SELECTOR = 'a[href^="/profile/job_details/"]'
+META_EMPTY_MESSAGE = "There are currently no open roles matching your search."
+
 META_TASK_HEADINGS = (
     "Responsibilities",
     "What You'll Do",
@@ -494,7 +497,11 @@ def enrich_meta_candidates(
 
     try:
         for candidate in sorted(candidates_by_url.values(), key=lambda item: item.url):
-            detail_page.goto(candidate.url, wait_until="domcontentloaded", timeout=timeout_ms)
+            try:
+                detail_page.goto(candidate.url, wait_until="domcontentloaded", timeout=timeout_ms)
+            except Exception:
+                missing_detail_urls.append(candidate.url)
+                continue
             opened_pages += 1
             try:
                 detail_page.wait_for_function(
@@ -511,7 +518,11 @@ def enrich_meta_candidates(
                 )
             except Exception:
                 detail_page.wait_for_timeout(1000)
-            detail_text = detail_page.locator("body").inner_text(timeout=5000)
+            try:
+                detail_text = detail_page.locator("body").inner_text(timeout=5000)
+            except Exception:
+                missing_detail_urls.append(candidate.url)
+                continue
             if not apply_meta_detail_text(candidate, detail_text, terms):
                 missing_detail_urls.append(candidate.url)
     finally:
@@ -746,8 +757,22 @@ def extract_google_jobs(page: Any, source: SourceConfig, term: str, terms: list[
 
 
 def extract_meta_jobs(page: Any, source: SourceConfig, term: str, terms: list[str], page_num: int) -> BrowserPageResult:
-    links = page.locator('a[href^="/profile/job_details/"]')
+    links = page.locator(META_CARD_SELECTOR)
+    if not links.count():
+        try:
+            page.wait_for_function(
+                """([selector, empty]) => Boolean(document.querySelector(selector))
+                    || (document.body?.innerText || '').includes(empty)""",
+                arg=[META_CARD_SELECTOR, META_EMPTY_MESSAGE],
+                timeout=5000,
+            )
+        except Exception:
+            pass
+        links = page.locator(META_CARD_SELECTOR)
     visible_count = links.count()
+    text = page.locator("body").inner_text(timeout=5000)
+    count_match = re.search(r"^([0-9][0-9,]*) Items?$", text, flags=re.MULTILINE)
+    declared_total = int(count_match[1].replace(",", "")) if count_match else None
     raw_ids: list[str] = []
     candidates: list[Candidate] = []
     seen_urls: set[str] = set()
@@ -783,13 +808,13 @@ def extract_meta_jobs(page: Any, source: SourceConfig, term: str, terms: list[st
 
     page_signature = f"{term}:{page_num}:{len(raw_ids)}:{','.join(raw_ids[:10])}" if raw_ids else f"{term}:{page_num}:empty"
     limitations: list[str] = []
-    if not raw_ids:
-        limitations.append(f"Meta browser search for '{term}' showed no visible job cards")
+    if not raw_ids and not (declared_total == 0 and META_EMPTY_MESSAGE in text):
+        limitations.append(f"Meta browser search for '{term}' showed no job cards or confirmed empty state")
     return BrowserPageResult(
         candidates=candidates,
         raw_ids=raw_ids,
         visible_results=len(raw_ids),
-        declared_total=None,
+        declared_total=declared_total,
         page_signature=page_signature,
         limitations=limitations,
     )
@@ -1022,12 +1047,12 @@ def advance_meta_results(page: Any, source: SourceConfig, term: str, page_num: i
     button = page.get_by_role("button", name="Show more").first
     if not button.count():
         return False
-    before_count = page.locator('a[href^="/profile/job_details/"]').count()
+    before_count = page.locator(META_CARD_SELECTOR).count()
     button.scroll_into_view_if_needed(timeout=5000)
     button.click(timeout=5000)
     for _ in range(16):
         page.wait_for_timeout(500)
-        after_count = page.locator('a[href^="/profile/job_details/"]').count()
+        after_count = page.locator(META_CARD_SELECTOR).count()
         if after_count > before_count:
             return True
     return False
@@ -1754,6 +1779,7 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                 enrichment = strategy.enrich_candidates(page, candidates_by_url, terms, timeout_ms)
                 direct_job_pages_opened += enrichment.direct_job_pages_opened
                 if enrichment.limitations:
+                    status = "partial"
                     limitations.extend(enrichment.limitations)
             browser.close()
     except Exception as exc:  # pragma: no cover - defensive output for live runs

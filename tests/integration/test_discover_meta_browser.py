@@ -45,7 +45,9 @@ class FakePage:
     def __init__(self, links: list[FakeLink]) -> None:
         self._links = links
 
-    def locator(self, selector: str) -> FakeLocator:
+    def locator(self, selector: str) -> FakeLocator | FakeBodyLocator:
+        if selector == "body":
+            return FakeBodyLocator(f"{len(self._links)} Items")
         assert selector == 'a[href^="/profile/job_details/"]'
         return FakeLocator(self._links)
 
@@ -525,3 +527,56 @@ def test_meta_qualification_only_description_survives_truncation():
     assert serialized["description_truncated"]
     assert qualification in serialized["description"]
     assert qualification not in serialized["notes"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_status", "expected_total"),
+    [
+        ("0 Items\nThere are currently no open roles matching your search.", "complete", "0of0"),
+        ("10 Items\nJobs layout changed", "partial", "0of10"),
+        ("Access denied. Verify that you are human.", "partial", "0"),
+    ],
+)
+def test_meta_distinguishes_confirmed_empty_search_from_missing_cards(monkeypatch, text, expected_status, expected_total):
+    from browser_fixtures import install_browser
+
+    install_browser(monkeypatch, [{'a[href^="/profile/job_details/"]': [], 'body': [{'text': text}]}])
+    source = discover_jobs.SourceConfig("Meta", "https://www.metacareers.com/jobs", "browser", None, "every_run")
+    coverage = browser_source.discover_browser(source, ["privacy"], 1)
+    assert coverage.status == expected_status
+    assert coverage.result_pages_scanned == f"privacy=1p/{expected_total}"
+    assert not coverage.candidates
+
+
+def test_meta_waits_for_delayed_cards_and_preserves_partial_details(monkeypatch):
+    from browser_fixtures import install_browser
+
+    detail_url = "https://www.metacareers.com/profile/job_details/1"
+    fake = install_browser(monkeypatch, [
+        {'a[href^="/profile/job_details/"]': [], 'body': [{'text': 'Jobs'}]},
+        {
+            'a[href^="/profile/job_details/"]': [{'href': '/profile/job_details/1', 'text': 'Privacy Engineer'}],
+            'body': [{'text': '1 Items'}],
+        },
+        {'a[href^="/profile/job_details/"]': [], 'body': [{'text': 'Verify that you are human.'}]},
+        {'body': [{'text': 'Responsibilities\nBuild privacy libraries.'}]},
+    ])
+
+    def goto(url, **kwargs):
+        fake.page.visited.append(url)
+        fake.page.index = 3 if url == detail_url else int('cryptography' in url) * 2
+
+    def wait_for_results(*args, **kwargs):
+        if fake.page.index == 0:
+            fake.page.index = 1
+
+    monkeypatch.setattr(fake.page, "goto", goto)
+    monkeypatch.setattr(fake.page, "wait_for_function", wait_for_results)
+    source = discover_jobs.SourceConfig("Meta", "https://www.metacareers.com/jobs", "browser", None, "every_run")
+    coverage = browser_source.discover_browser(source, ["privacy", "cryptography"], 1)
+    assert coverage.status == "partial"
+    assert coverage.search_terms_tried == ["privacy", "cryptography"]
+    assert coverage.direct_job_pages_opened == 1
+    assert [(c.url, c.description) for c in coverage.candidates] == [
+        (detail_url, "Responsibilities: Build privacy libraries."),
+    ]
