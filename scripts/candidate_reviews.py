@@ -13,7 +13,7 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from digest_json import ROOT, digest_artifact_path, normalize_digest_payload
+from digest_json import DigestValidationError, ROOT, digest_artifact_path, normalize_digest_payload
 from source_config import file_lock, read_json_payload, write_json_atomic
 from source_evidence import identity_url
 
@@ -238,12 +238,84 @@ def valid_existing_digest(content: bytes | None, track: str, date: str) -> dict 
     return digest
 
 
-def commit(root: Path, track: str, date: str, run_id: str, expected_fingerprint: str) -> None:
-    review_path, receipt_path = review_paths(root, track, run_id)
+def load_prepared_review(root: Path, track: str, date: str, run_id: str, expected_fingerprint: str) -> dict:
+    review_path, _ = review_paths(root, track, run_id)
     review_bytes = review_path.read_bytes()
     if sha256(review_bytes).hexdigest() != expected_fingerprint:
         raise ValueError("Review artifact changed after preparation")
     review = json.loads(review_bytes)
+    if (review.get("schema_version") != SCHEMA_VERSION or review.get("mode") != "candidate_review"
+            or review.get("track") != track or review.get("today") != date or review.get("run_id") != run_id):
+        raise ValueError("Review artifact does not match the scheduled attempt")
+    return review
+
+
+def write_empty_review(
+    root: Path, track: str, date: str, run_id: str, expected_fingerprint: str, discovery_path: Path,
+) -> bool:
+    review = load_prepared_review(root, track, date, run_id, expected_fingerprint)
+    counts = {"queued": 0, "skipped": 0, "deferred": 0}
+    source_notes = []
+    coverage_fields = ("source", "discovery_mode", "status", "listing_pages_scanned",
+                       "search_terms_tried", "direct_job_pages_opened", "limitations")
+    for source in review["sources"]:
+        source_counts = source.get("review_counts", {})
+        if (source.get("due_today") is not True or source.get("candidates") != []
+                or any(type(source_counts.get(key)) is not int or source_counts[key] < 0 for key in counts)
+                or source_counts["queued"] != 0
+                or type(source.get("matched_jobs")) is not int
+                or source["matched_jobs"] != source_counts["skipped"] + source_counts["deferred"]
+                or not all(field in source for field in (*coverage_fields, "result_pages_scanned"))):
+            return False
+        for key in counts:
+            counts[key] += source_counts[key]
+        source_notes.append({
+            **{field: source[field] for field in coverage_fields},
+            "result_pages_summary": source["result_pages_scanned"],
+            "note": (f"{source['matched_jobs']} matches. {source_counts['skipped']} previously reviewed. "
+                     f"{source_counts['deferred']} previously deferred."),
+        })
+    totals = review.get("review_counts", {})
+    if any(type(totals.get(key)) is not int or totals[key] != value for key, value in counts.items()):
+        return False
+
+    summary = "No sources were due, so no candidates were queued for review."
+    if source_notes:
+        summary = (f"No candidates were queued for review. {counts['skipped']} were previously reviewed "
+                   f"and {counts['deferred']} were previously deferred.")
+    draft = {
+        "schema_version": 1, "track": track, "date": date,
+        "runs": [{
+            "kind": "initial", "generated_at": review.get("generated_at"), "executive_summary": summary,
+            "top_matches": [], "other_new_roles": [], "filtered_roles": [], "source_notes": source_notes,
+            "discovery_artifacts": [str(discovery_path.relative_to(root))],
+        }],
+    }
+    try:
+        normalize_digest_payload(draft, expected_track=track, expected_date=date)
+    except DigestValidationError:
+        return False
+
+    digest_path = digest_artifact_path(track, date, root)
+    try:
+        current_bytes = digest_path.read_bytes()
+    except FileNotFoundError:
+        current_bytes = None
+    current = sha256(current_bytes).hexdigest() if current_bytes is not None else None
+    if current != review["previous_digest_fingerprint"]:
+        raise ValueError("Daily digest changed during the scheduled attempt")
+    unchanged = valid_existing_digest(current_bytes, track, date) is not None
+    review_path, receipt_path = review_paths(root, track, run_id)
+    if not unchanged:
+        write_json_atomic(review_path.with_suffix(".digest.json"), draft)
+    write_json_atomic(receipt_path, {"run_id": run_id, "digest_unchanged": unchanged, "batches": []})
+    print(f"Candidate review queue is empty ({counts['skipped']} skipped, {counts['deferred']} deferred).")
+    return True
+
+
+def commit(root: Path, track: str, date: str, run_id: str, expected_fingerprint: str) -> None:
+    review_path, receipt_path = review_paths(root, track, run_id)
+    review = load_prepared_review(root, track, date, run_id, expected_fingerprint)
     receipt = read_json_payload(receipt_path)
     updates = acknowledged_candidates(review, receipt)
     if updates and review["criteria_fingerprint"] != criteria_fingerprint(root, track):
@@ -289,10 +361,17 @@ def main() -> int:
     commit_parser = commands.add_parser("commit")
     commit_parser.add_argument("--run-id", required=True)
     commit_parser.add_argument("--fingerprint", required=True)
+    empty_parser = commands.add_parser("write-empty")
+    empty_parser.add_argument("--run-id", required=True)
+    empty_parser.add_argument("--fingerprint", required=True)
+    empty_parser.add_argument("--discovery", type=Path, required=True)
     args = parser.parse_args()
     try:
         if args.command == "prepare":
             print(*prepare(args.root, args.track, args.date, args.discovery, after=args.after))
+        elif args.command == "write-empty":
+            if not write_empty_review(args.root, args.track, args.date, args.run_id, args.fingerprint, args.discovery):
+                return 3
         else:
             commit(args.root, args.track, args.date, args.run_id, args.fingerprint)
     except (OSError, ValueError, AttributeError, TypeError, KeyError) as exc:

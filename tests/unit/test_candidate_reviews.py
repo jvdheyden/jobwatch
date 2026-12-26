@@ -224,3 +224,61 @@ def test_repair_cannot_overwrite_a_digest_changed_after_preparation(tmp_path):
     assert daily_digest.read_text() == "{later failed write"
     retry, _ = prepare_review(tmp_path, [posting()])
     assert retry["review_counts"] == {"queued": 1, "skipped": 0, "deferred": 0}
+
+
+def test_empty_review_preserves_reported_coverage_and_recovers_invalid_digest(tmp_path):
+    from candidate_reviews import write_empty_review
+
+    discovery = tmp_path / "discovery.json"
+    write_json_atomic(discovery, {
+        "schema_version": 1, "track": "demo", "today": DATE, "mode": "discover",
+        "generated_at": f"{DATE}T12:31:00+00:00",
+        "sources": [
+            {"source_id": key, "source": name, "discovery_mode": "html", "due_today": True,
+             "status": status, "listing_pages_scanned": pages, "search_terms_tried": ["security"],
+             "result_pages_scanned": result, "direct_job_pages_opened": 0, "limitations": [reason],
+             "matched_jobs": 0, "candidates": []}
+            for key, name, status, pages, result, reason in [
+                ("first", "First", "partial", 1, "1 of 2 pages", "Second page unavailable."),
+                ("second", "Second", "failed", "unknown", "unknown", "Connection failed."),
+            ]
+        ],
+    })
+    path = digest_artifact_path("demo", DATE, tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text("{invalid previous file")
+    run_id, fingerprint = prepare(tmp_path, "demo", DATE, discovery)
+
+    assert write_empty_review(tmp_path, "demo", DATE, run_id, fingerprint, discovery)
+    assert path.read_text() == "{invalid previous file"
+    commit(tmp_path, "demo", DATE, run_id, fingerprint)
+    [initial] = json.loads(path.read_text())["runs"]
+    assert initial["generated_at"] == f"{DATE}T12:31:00+00:00"
+    assert [(n["status"], n["result_pages_summary"], n["limitations"]) for n in initial["source_notes"]] == [
+        ("partial", "1 of 2 pages", ["Second page unavailable."]),
+        ("failed", "unknown", ["Connection failed."]),
+    ]
+    assert not (tmp_path / "tracks/demo/candidate_review_history.json").exists()
+
+
+def test_empty_review_does_not_overwrite_a_concurrently_created_digest(tmp_path):
+    from candidate_reviews import write_empty_review
+
+    discovery = tmp_path / "discovery.json"
+    write_json_atomic(discovery, {
+        "schema_version": 1, "track": "demo", "today": DATE, "mode": "discover",
+        "generated_at": f"{DATE}T12:31:00+00:00", "sources": [],
+    })
+    run_id, fingerprint = prepare(tmp_path, "demo", DATE, discovery)
+    assert write_empty_review(tmp_path, "demo", DATE, run_id, fingerprint, discovery)
+    path = digest_artifact_path("demo", DATE, tmp_path)
+    new_digest = {
+        "schema_version": 1, "track": "demo", "date": DATE,
+        "runs": [{"kind": "initial", "generated_at": f"{DATE}T13:00:00+00:00"}],
+    }
+    write_json_atomic(path, new_digest)
+
+    with pytest.raises(ValueError, match="Daily digest changed"):
+        commit(tmp_path, "demo", DATE, run_id, fingerprint)
+    assert json.loads(path.read_text()) == new_digest
+    assert not (tmp_path / "tracks/demo/candidate_review_history.json").exists()
