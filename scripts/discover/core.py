@@ -86,7 +86,6 @@ class BrowserStrategy:
     prepare_page: Callable[[Any], None] | None = None
     advance_page: Callable[[Any, SourceConfig, str, int], bool] | None = None
     enrich_candidates: Callable[[Any, dict[str, Candidate], list[str], int], BrowserEnrichmentResult] | None = None
-    override_terms: tuple[str, ...] | None = None
     supports_pagination: bool = False
     cumulative_results: bool = False
     page_size: int | None = None

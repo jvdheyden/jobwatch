@@ -22,6 +22,7 @@ from discover.registry import SourceAdapter
 
 
 GOOGLE_RESULTS_PAGE_SIZE = 20
+GOOGLE_MAX_RESULT_PAGES = 15
 GIZ_JOBS_CATALOG_URL = "https://jobs.giz.de/index.php?ac=search_result"
 GIZ_JOBS_SEARCH_API_URL = "https://giz-beesite-production-gjb.app.beesite.de/search/"
 GIZ_RESULTS_PAGE_SIZE = 10
@@ -651,14 +652,29 @@ def extract_google_jobs(page: Any, source: SourceConfig, term: str, terms: list[
             limitations=["Google ds:1 payload could not be parsed"],
         )
 
-    payload = json.loads(match.group(1))
-    jobs = payload[0] if payload and isinstance(payload[0], list) else []
+    try:
+        payload = json.loads(match.group(1))
+    except ValueError:
+        payload = []
+    total = payload[2] if len(payload) > 2 and type(payload[2]) is int and payload[2] >= 0 else None
+    if not payload or (not isinstance(payload[0], list) and not (payload[0] is None and total == 0)):
+        return BrowserPageResult(
+            candidates=[],
+            raw_ids=[],
+            visible_results=0,
+            declared_total=total,
+            page_signature=f"{term}:{page_num}:invalid-ds1",
+            limitations=[f"Google search for '{term}' returned an invalid listing payload on page {page_num}"],
+        )
+    jobs = payload[0] or []
     candidates: list[Candidate] = []
     raw_ids: list[str] = []
     for job in jobs:
         if not isinstance(job, list) or len(job) < 10:
             continue
-        job_id = join_text(job[0]) or join_text(job[2]) or "unknown"
+        job_id = join_text(job[0]) or join_text(job[2])
+        if not job_id:
+            continue
         title = join_text(job[1]) or "unknown"
         apply_url = join_text(job[2]) or ""
         url = google_public_job_url(source, job_id, title) or apply_url or source.url
@@ -717,13 +733,15 @@ def extract_google_jobs(page: Any, source: SourceConfig, term: str, terms: list[
             )
             helpers.set_candidate_description(candidate, description)
         candidates.append(candidate)
-    page_signature = ",".join(raw_ids[:10]) if raw_ids else f"{term}:{page_num}:empty"
+    page_signature = ",".join(sorted(set(raw_ids))) if raw_ids else f"{term}:{page_num}:empty"
     return BrowserPageResult(
         candidates=candidates,
         raw_ids=raw_ids,
         visible_results=len(raw_ids),
-        declared_total=None,
+        declared_total=total,
         page_signature=page_signature,
+        limitations=[f"Google search for '{term}' returned malformed job rows on page {page_num}"]
+        if len(raw_ids) < len(jobs) else [],
     )
 
 
@@ -1461,6 +1479,7 @@ def discover_thales_browser(source: SourceConfig, terms: list[str], timeout_seco
 
                 term_pages_scanned = 0
                 term_visible_total = 0
+                term_seen_ids: set[str] = set()
                 term_declared_total: int | None = None
                 term_page_signatures: set[str] = set()
 
@@ -1593,10 +1612,9 @@ BROWSER_STRATEGIES = {
     "Google": BrowserStrategy(
         search_url_builder=google_search_url,
         extract_page=extract_google_jobs,
-        override_terms=("cryptography",),
         supports_pagination=True,
         page_size=GOOGLE_RESULTS_PAGE_SIZE,
-        max_pages=MAX_BROWSER_PAGES,
+        max_pages=GOOGLE_MAX_RESULT_PAGES,
     ),
     "Meta": BrowserStrategy(
         search_url_builder=meta_search_url,
@@ -1644,7 +1662,7 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
     result_summaries: list[str] = []
     pages_scanned = 0
     status = "complete"
-    effective_terms = list(strategy.override_terms) if strategy.override_terms else terms
+    attempted_terms: list[str] = []
     direct_job_pages_opened = 0
 
     try:
@@ -1652,27 +1670,45 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
             browser = playwright.chromium.launch(headless=True)
             page = browser.new_page(viewport={"width": 1440, "height": 2200})
             timeout_ms = max(timeout_seconds * 1000, DEFAULT_BROWSER_TIMEOUT_MS)
-            for term in effective_terms:
-                search_url = strategy.search_url_builder(source, term, 1)
-                page.goto(search_url, wait_until="domcontentloaded", timeout=timeout_ms)
-                if strategy.prepare_page:
-                    strategy.prepare_page(page)
-                page.wait_for_timeout(1000)
+            for term in terms:
+                attempted_terms.append(term)
                 term_page_signatures: set[str] = set()
                 term_pages_scanned = 0
                 term_visible_total = 0
+                term_seen_ids: set[str] = set()
                 term_declared_total: int | None = None
                 term_hit_page_cap = False
                 page_num = 1
                 while page_num <= strategy.max_pages:
-                    result = strategy.extract_page(page, source, term, terms, page_num)
-                    if not result.page_signature or result.page_signature in term_page_signatures:
+                    try:
+                        if page_num == 1 or strategy.advance_page is None:
+                            search_url = strategy.search_url_builder(source, term, page_num)
+                            page.goto(search_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                            if strategy.prepare_page:
+                                strategy.prepare_page(page)
+                            if source.source != "Google":
+                                page.wait_for_timeout(1000)
+                        elif not strategy.advance_page(page, source, term, page_num):
+                            break
+                        result = strategy.extract_page(page, source, term, terms, page_num)
+                    except Exception as exc:
+                        status = "partial"
+                        limitations.append(
+                            f"{source.source} browser search for '{term}' failed on page {page_num}: {type(exc).__name__}: {exc}"
+                        )
+                        break
+                    if not result.page_signature or result.page_signature in term_page_signatures or (
+                        result.raw_ids and term_seen_ids.issuperset(result.raw_ids)
+                    ):
                         status = "partial"
                         limitations.append(f"{source.source} browser search repeated a page before enumeration finished")
                         break
                     term_pages_scanned += 1
                     pages_scanned += 1
-                    if strategy.cumulative_results:
+                    term_seen_ids.update(result.raw_ids)
+                    if source.source == "Google":
+                        term_visible_total = len(term_seen_ids)
+                    elif strategy.cumulative_results:
                         term_visible_total = max(term_visible_total, result.visible_results)
                     else:
                         term_visible_total += result.visible_results
@@ -1692,21 +1728,12 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                         break
                     if not strategy.supports_pagination:
                         break
-                    if strategy.page_size is not None and not strategy.cumulative_results and result.visible_results < strategy.page_size:
+                    if term_declared_total is None and strategy.page_size is not None and result.visible_results < strategy.page_size:
                         break
                     next_page_num = page_num + 1
                     if next_page_num > strategy.max_pages:
                         term_hit_page_cap = True
                         break
-                    if strategy.advance_page:
-                        if not strategy.advance_page(page, source, term, next_page_num):
-                            break
-                    else:
-                        next_url = strategy.search_url_builder(source, term, next_page_num)
-                        page.goto(next_url, wait_until="domcontentloaded", timeout=timeout_ms)
-                        if strategy.prepare_page:
-                            strategy.prepare_page(page)
-                        page.wait_for_timeout(1000)
                     page_num = next_page_num
                 if term_declared_total is not None:
                     result_summaries.append(f"{term}={term_pages_scanned}p/{term_visible_total}of{term_declared_total}")
@@ -1727,7 +1754,7 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                     limitations.extend(enrichment.limitations)
             browser.close()
     except Exception as exc:  # pragma: no cover - defensive output for live runs
-        setup_issue = playwright_browsers_missing_coverage(source, effective_terms, exc)
+        setup_issue = playwright_browsers_missing_coverage(source, terms, exc)
         if setup_issue is not None:
             return setup_issue
         return Coverage(
@@ -1739,7 +1766,7 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
             due_today=False,
             status="partial",
             listing_pages_scanned="unknown",
-            search_terms_tried=effective_terms,
+            search_terms_tried=attempted_terms,
             result_pages_scanned="unknown",
             direct_job_pages_opened=0,
             enumerated_jobs=0,
@@ -1758,7 +1785,7 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
         due_today=False,
         status=status,
         listing_pages_scanned=pages_scanned,
-        search_terms_tried=effective_terms,
+        search_terms_tried=attempted_terms,
         result_pages_scanned=", ".join(result_summaries) if result_summaries else "none",
         direct_job_pages_opened=direct_job_pages_opened,
         enumerated_jobs=len(raw_seen_ids),
