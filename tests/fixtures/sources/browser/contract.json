@@ -39,8 +39,5 @@
       ],
       "note": "Raw DOM boundary fixture exercises navigation and extraction; installed browser failure is shared."
     }
-  },
-  "search_terms_tried": [
-    "cryptography"
-  ]
+  }
 }
