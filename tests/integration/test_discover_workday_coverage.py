@@ -43,11 +43,13 @@ class FakeBoard:
         size: int,
         refuse: Callable[[str, int, int], bool] = lambda query, offset, attempt: False,
         bad_page: dict | None = None,
+        error: Exception | Callable[[int], Exception] | None = None,
     ):
         self.jobs = [{"title": f"Store Assistant {n}", "externalPath": f"/job/{n}"} for n in range(size)]
         self.jobs[-1] = {"title": "Security Engineer, Platform", "externalPath": "/job/match"}
         self.refuse = refuse
         self.bad_page = bad_page
+        self.error = error
         self.requests: list[tuple[str, int]] = []
 
     def post(self, url, payload, timeout_seconds, headers=None, **kwargs):
@@ -56,6 +58,8 @@ class FakeBoard:
         if self.refuse(*key, self.requests.count(key)):
             if self.bad_page is not None:
                 return self.bad_page
+            if self.error is not None:
+                raise self.error(payload["offset"]) if callable(self.error) else self.error
             raise _refusal()
         offset = payload["offset"]
         jobs = self.jobs
@@ -249,6 +253,93 @@ def test_term_searches_take_turns_so_a_stop_leaves_no_term_behind(monkeypatch):
         "Workday search enumerated only part of the results: 'term 0' 200 of 1020 jobs, 'term 1' 200 of 1020 jobs, "
         "'term 2' 200 of 1020 jobs, 'term 3' 200 of 1020 jobs, 'term 4' 200 of 1020 jobs and 5 more",
     ]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [HTTPError(SOURCE.url, 500, "Error", Message(), None), HTTPError(SOURCE.url, 403, "Forbidden", Message(), None),
+     json.JSONDecodeError("Expecting value", "<html>", 0)],
+    ids=["server_error", "forbidden", "html_page"],
+)
+def test_burst_of_other_errors_pauses_before_the_scan_goes_on(monkeypatch, waits, error):
+    board = FakeBoard(180, refuse=lambda query, offset, attempt: 40 <= offset < 140 and attempt == 1, error=error)
+
+    coverage = _discover(monkeypatch, board)
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.status == "complete"
+    assert waits == [30]
+
+
+def test_pause_lasts_as_long_as_the_host_asks(monkeypatch, waits):
+    headers = Message()
+    headers["Retry-After"] = "45"
+    # Four pages fail with another error; the fifth asks for 45 seconds.
+    board = FakeBoard(
+        180,
+        refuse=lambda query, offset, attempt: 40 <= offset < 140 and attempt == 1,
+        error=lambda offset: HTTPError(SOURCE.url, 429 if offset == 120 else 500, "Error", headers, None),
+    )
+
+    coverage = _discover(monkeypatch, board)
+
+    assert waits == [45]
+    assert coverage.status == "complete"
+
+
+def test_terms_get_all_attempts_after_a_board_listing_was_stopped(monkeypatch):
+    board = FakeBoard(600, refuse=lambda query, offset, attempt: offset >= 200 or (query != "" and attempt == 1))
+
+    coverage = _discover(monkeypatch, board, [f"term {n}" for n in range(11)] + ["security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+
+
+@pytest.mark.parametrize(
+    "bad_page",
+    [{"total": 0, "jobPostings": []}, {"error": "unavailable"}, {"total": 0, "jobPostings": [None]}],
+    ids=["empty", "error_object", "unreadable_row"],
+)
+def test_unusable_deep_pages_do_not_cost_a_request_each(monkeypatch, bad_page):
+    # 2000 jobs are 100 pages; every term answers its first 10 pages only.
+    board = FakeBoard(2000, refuse=lambda query, offset, attempt: offset >= 200, bad_page=bad_page)
+
+    coverage = _discover(monkeypatch, board, [f"term {n}" for n in range(19)] + ["security engineer"])
+
+    # Per term: 10 good pages, 5 unusable ones, and 5 more when failed pages are tried again.
+    assert len(board.requests) == 1 + 20 * 20
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.status == "partial"
+
+
+def test_listing_goes_on_after_a_burst_of_unusable_pages(monkeypatch):
+    board = FakeBoard(
+        400,
+        refuse=lambda query, offset, attempt: 100 <= offset < 200 and attempt == 1,
+        bad_page={"error": "unavailable"},
+    )
+
+    coverage = _discover(monkeypatch, board, [f"term {n}" for n in range(9)] + ["security engineer"])
+
+    assert coverage.status == "complete"
+    assert coverage.enumerated_jobs == 400
+
+
+def test_scattered_unusable_pages_do_not_hide_later_pages(monkeypatch):
+    # Every other page stays unusable: 24 of the 50 pages.
+    board = FakeBoard(1000, refuse=lambda query, offset, attempt: offset and offset % 40 == 0, bad_page={"error": "x"})
+
+    coverage = _discover(monkeypatch, board, [f"term {n}" for n in range(19)] + ["security engineer"])
+
+    assert coverage.enumerated_jobs == 1000 - 24 * 20
+    assert coverage.status == "partial"
+
+
+def test_no_terms_is_a_complete_scan(monkeypatch):
+    coverage = _discover(monkeypatch, FakeBoard(5), [])
+
+    assert coverage.status == "complete"
+    assert coverage.candidates == []
 
 
 def test_no_requests_follow_a_cooldown_longer_than_the_budget(monkeypatch, waits):

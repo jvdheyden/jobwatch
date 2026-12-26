@@ -15,8 +15,9 @@ Workday's bot protection may refuse requests with HTTP 429. The scan waits as
 long as the answer asks and tries the page again, then goes on with other pages.
 Failed pages are retried once after the rest of the scan and reported when still
 missing. A run of failures pauses the scan; it ends when a pause did not help or
-the wait budget is used up. Term searches take turns page by page, so an early end
-still leaves every term's best-ranked results.
+the wait budget is used up. A listing whose answers stay unusable rests until that
+final retry, while the others go on. Term searches take turns page by page, so an
+early end still leaves every term's best-ranked results.
 """
 
 from __future__ import annotations
@@ -38,7 +39,8 @@ WORKDAY_RESULTS_PAGE_SIZE = 20
 # List the whole board instead of searching per term up to this many pages.
 WORKDAY_BOARD_PAGES_PER_TERM = 3
 WORKDAY_MAX_BOARD_PAGES = 50
-# After this many failed pages in a row, pause; end the scan if that did not help.
+# After this many failed requests in a row, pause; end the scan if that did not help.
+# After this many unusable answers in a row, leave the rest of that listing for the final retry.
 WORKDAY_MAX_CONSECUTIVE_FAILURES = 5
 WORKDAY_PAUSE_SECONDS = 30
 WORKDAY_LISTING_ATTEMPTS = 3
@@ -203,9 +205,8 @@ def _retry_after_seconds(exc: HTTPError) -> float:
 
 
 def is_temporary_workday_error(exc: Exception) -> bool:
-    if isinstance(exc, HTTPError):
-        return exc.code == 429 or exc.code >= 500
-    return isinstance(exc, OSError)
+    # Bot protection can also answer with HTTP 403 or an HTML page, so only a missing board is final.
+    return not (isinstance(exc, HTTPError) and exc.code in {404, 410})
 
 
 def is_readable_workday_posting(posting: object) -> bool:
@@ -227,6 +228,7 @@ class WorkdayListing:
     pages: int = 0
     pending: list[int] = field(default_factory=lambda: [0])
     failed: list[int] = field(default_factory=list)
+    unusable_in_a_row: int = 0
     ids: set[str] = field(default_factory=set)
     page_signatures: set[str] = field(default_factory=set)
     requested: bool = False
@@ -242,6 +244,15 @@ class WorkdayListing:
     def incomplete(self) -> bool:
         return bool(self.failed or self.pending) or len(self.ids) < self.total
 
+    @property
+    def has_next_page(self) -> bool:
+        """Whether to go on now; after a run of unusable pages the rest waits for the final retry."""
+        return bool(self.pending) and self.unusable_in_a_row < WORKDAY_MAX_CONSECUTIVE_FAILURES
+
+    def mark_unusable(self, offset: int, error: str) -> None:
+        self.unusable_in_a_row += 1
+        self.mark_failed(offset, error)
+
     def mark_failed(self, offset: int, error: str) -> None:
         self.failed.append(offset)
         self.error = error
@@ -249,6 +260,7 @@ class WorkdayListing:
     def requeue_failed(self) -> None:
         self.pending.extend(self.failed)
         self.failed.clear()
+        self.unusable_in_a_row = 0
 
 
 class WorkdayBoardScan:
@@ -273,7 +285,7 @@ class WorkdayBoardScan:
     def scan(self, listing: WorkdayListing, max_requests: int | None = None) -> None:
         """Request the listing's pending pages; a failed page never hides the ones after it."""
         requests = 0
-        while listing.pending and not self.stopped and (max_requests is None or requests < max_requests):
+        while listing.has_next_page and not self.stopped and (max_requests is None or requests < max_requests):
             requests += 1
             offset = listing.pending.pop(0)
             listing.requested = True
@@ -284,7 +296,7 @@ class WorkdayBoardScan:
                 listing.mark_failed(offset, describe_workday_error(exc))
                 self._count_failure(exc)
             else:
-                # The host answered, so an unusable page does not count towards stopping the scan.
+                # The host answered, so an unusable page counts against its listing and not the scan.
                 self.consecutive_failures = 0
                 self.paused_since_success = False
                 self._read_page(listing, offset, response)
@@ -338,24 +350,25 @@ class WorkdayBoardScan:
         answer = response if isinstance(response, dict) else {}
         postings, reported_total = answer.get("jobPostings"), answer.get("total")
         if not isinstance(postings, list):
-            listing.mark_failed(offset, "malformed listing response")
+            listing.mark_unusable(offset, "malformed listing response")
             return
         readable = [posting for posting in postings if is_readable_workday_posting(posting)]
         for posting in readable:
             self._keep_posting(posting, listing.query)
         # Reject an unusable page before it changes the listing, so that a retry starts clean.
         if len(readable) < len(postings):
-            listing.mark_failed(offset, "page with unreadable job postings")
+            listing.mark_unusable(offset, "page with unreadable job postings")
             return
         if reported_total is not None and (type(reported_total) is not int or reported_total < 0):
-            listing.mark_failed(offset, "malformed listing response")
+            listing.mark_unusable(offset, "malformed listing response")
             return
         # Workday only reports the total on the first page.
         total = listing.total or reported_total or 0
         if not postings and offset < total:
-            listing.mark_failed(offset, "empty page before the reported total")
+            listing.mark_unusable(offset, "empty page before the reported total")
             return
         listing.valid_responses += 1
+        listing.unusable_in_a_row = 0
         listing.total_missing = listing.total_missing or (reported_total is None and not total)
         if not postings:
             return
@@ -397,7 +410,7 @@ def scan_workday_board(scan: WorkdayBoardScan, terms: list[str]) -> list[Workday
     max_board_pages = min(WORKDAY_MAX_BOARD_PAGES, WORKDAY_BOARD_PAGES_PER_TERM * len(terms))
     list_board = bool(board.ids) and 0 < board.total <= max_board_pages * WORKDAY_RESULTS_PAGE_SIZE
     listings = [board] if list_board else [WorkdayListing(query=term) for term in terms]
-    while any(listing.pending for listing in listings) and not scan.stopped:
+    while any(listing.has_next_page for listing in listings) and not scan.stopped:
         for listing in listings:
             scan.scan(listing, max_requests=1)
     for listing in listings:
@@ -518,7 +531,7 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
 
     covered = bool(candidates_by_url) or any(listing.valid_responses for listing in listings)
     # A whole-board listing covers every term, since terms are matched locally.
-    tried_terms = [term for term, listing in zip(terms, listings) if listing.requested] if listings[0].query else terms
+    tried_terms = [term for term, listing in zip(terms, listings) if listing.requested] if listings and listings[0].query else terms
 
     return Coverage(
         source=source.source,
