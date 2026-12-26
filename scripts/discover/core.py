@@ -248,6 +248,9 @@ def enrich_candidate_descriptions(
         ):
             failures += 1
             continue
+        if coverage.discovery_mode == "thales_browser" and not text:
+            failures += 1
+            continue
         helpers.set_candidate_description(candidate, text, char_budget=char_budget)
     if failures:
         coverage.limitations.append(f"JD fetch failed for {failures} candidate(s)")
@@ -257,6 +260,8 @@ def enrich_candidate_descriptions(
             f"JD fetch budget exhausted after {budget_exhausted_at} fetch attempt(s); "
             f"{unfilled} candidate(s) left without description"
         )
+    if failures and coverage.discovery_mode == "thales_browser" and coverage.status == "complete":
+        coverage.status = "partial"
 
 
 def discover_source(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:

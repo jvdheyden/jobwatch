@@ -148,6 +148,27 @@ def test_thales_detail_uses_unstructured_jobposting_and_discards_confirmed_close
     assert any("no substantive role detail" in note for note in limitations)
     assert any("detail page fetch errored" in note for note in limitations)
 
+def test_thales_browser_keeps_uncertain_vacancy_and_marks_coverage_partial(monkeypatch):
+    from dataclasses import asdict
+    from update_source_state import complete_source_ids
+
+    board_url = "https://careers.thalesgroup.com/global/en/search-results"
+    candidate = Candidate("Thales", "Security Engineer", board_url + "/vacancy/123", board_url)
+    coverage = _coverage([candidate])
+    coverage.discovery_mode = "thales_browser"
+    coverage.source_id = "thales"
+    monkeypatch.setattr(
+        http, "fetch_text", lambda *_: "<p>The job you are trying to apply for is no longer available.</p>",
+    )
+
+    enrich_candidate_descriptions(coverage, 5)
+    assert coverage.candidates == [candidate]
+    assert not candidate.description
+    assert coverage.status == "partial"
+    assert coverage.limitations
+    assert complete_source_ids({"sources": [asdict(coverage)]}, {"thales"}) == set()
+
+
 def test_enrich_removes_script_and_style_bodies_before_truncating(monkeypatch):
     script = 'const config = "<div>not a job</div>"; ' * 200
     stylesheet = '.hidden::before { content: "not a requirement"; } ' * 200
