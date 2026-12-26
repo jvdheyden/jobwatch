@@ -371,3 +371,24 @@ def test_enrich_rejects_bundeswehr_loading_shell(monkeypatch):
     assert coverage.candidates == [candidate]
     assert candidate.description == ""
     assert coverage.limitations == ["JD fetch failed for 1 candidate(s)"]
+
+
+def test_workday_fallback_reads_job_posting_and_rejects_loading_shell(monkeypatch):
+    board = "https://example.wd1.myworkdayjobs.com/External"
+    active = Candidate("Example", "Security Engineer", f"{board}/job/active", board)
+    unavailable = Candidate("Example", "Security Architect", f"{board}/job/unavailable", board)
+    pages = {
+        active.url: '''<script type="application/ld+json">
+        {"@type":"JobPosting","description":"<p>Build and maintain security services.</p>"}
+        </script>''',
+        unavailable.url: "<main>Loading Workday. Please enable JavaScript.</main>",
+    }
+    monkeypatch.setattr(http, "fetch_text", lambda url, timeout: pages[url])
+    coverage = _coverage([active, unavailable])
+    coverage.discovery_mode = "workday_api"
+
+    enrich_candidate_descriptions(coverage, 5)
+
+    assert active.description == "Build and maintain security services."
+    assert unavailable.description == ""
+    assert coverage.limitations == ["JD fetch failed for 1 candidate(s)"]

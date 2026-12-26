@@ -1965,3 +1965,74 @@ def test_discover_personio_page_falls_back_to_xml_feed(monkeypatch):
     assert candidate.title == "Senior Security Engineer"
     assert candidate.url == "https://example.jobs.personio.de/job/4242"
     assert candidate.location == "Berlin"
+
+
+def test_workday_counts_valid_empty_responses_and_reports_listing_failures(monkeypatch):
+    from urllib.error import HTTPError
+
+    source = discover_jobs.SourceConfig(
+        "Workday", "https://example.wd1.myworkdayjobs.com/Example", "workday_api", None, "every_run",
+    )
+    terms = ["empty", "malformed", "timeout", "limited", "skipped"]
+    attempted = []
+
+    def post(url, payload, timeout, headers=None):
+        term = payload["searchText"]
+        attempted.append(term)
+        if term == "limited":
+            raise HTTPError(url, 429, "Too Many Requests", {}, None)
+        if term == "timeout":
+            raise TimeoutError("internal detail must not reach coverage")
+        if term == "malformed":
+            return {"total": "bad", "jobPostings": []}
+        return {"total": 0, "jobPostings": []}
+
+    monkeypatch.setattr(discover_http, "post_json", post)
+    coverage = discover_jobs.discover_workday_api(source, terms, 5)
+    assert coverage.search_terms_tried == attempted == terms[:-1]
+    assert coverage.status == "partial"
+    assert coverage.listing_pages_scanned == 0
+    assert "empty=0p/0" in coverage.result_pages_scanned
+    assert any("HTTP 429" in note for note in coverage.limitations)
+    assert any("TimeoutError" in note for note in coverage.limitations)
+    assert any("skipped" in note for note in coverage.limitations)
+    assert not any("internal detail" in note for note in coverage.limitations)
+
+    failed = discover_jobs.discover_workday_api(source, ["malformed", "timeout"], 5)
+    assert failed.status == "failed"
+    recovered = discover_jobs.discover_workday_api(source, ["empty"], 5)
+    assert recovered.status == "complete"
+
+
+def test_workday_preserves_first_page_when_later_offset_fails(monkeypatch):
+    from discover.sources import workday
+
+    monkeypatch.setattr(workday, "WORKDAY_RESULTS_PAGE_SIZE", 2)
+    source = discover_jobs.SourceConfig(
+        "Workday", "https://example.wd1.myworkdayjobs.com/Example", "workday_api", None, "every_run",
+    )
+    offsets = []
+    detail_calls = []
+
+    def post(url, payload, timeout, headers=None):
+        offset = payload["offset"]
+        offsets.append(offset)
+        if offset:
+            raise TimeoutError()
+        job = {"externalPath": "/job/Security-Engineer_R-123", "title": "Security Engineer"}
+        return {"total": 3, "jobPostings": [job, job]}
+
+    def detail(url, timeout):
+        detail_calls.append(url)
+        return {"jobPostingInfo": {"jobReqId": "R-123", "jobDescription": "<p>Perform security reviews.</p>"}}
+
+    monkeypatch.setattr(discover_http, "post_json", post)
+    monkeypatch.setattr(discover_http, "fetch_json", detail)
+    coverage = discover_jobs.discover_workday_api(source, ["security"], 5)
+    assert coverage.status == "partial"
+    assert coverage.listing_pages_scanned == coverage.enumerated_jobs == 1
+    assert offsets == [0, 2]
+    assert len(detail_calls) == 1
+    assert [(job.posting_id, job.description) for job in coverage.candidates] == [
+        ("R-123", "Perform security reviews."),
+    ]
