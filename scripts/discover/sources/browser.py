@@ -1697,6 +1697,8 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                             f"{source.source} browser search for '{term}' failed on page {page_num}: {type(exc).__name__}: {exc}"
                         )
                         break
+                    for candidate in result.candidates:
+                        merge_candidate(candidates_by_url, candidate)
                     if not result.page_signature or result.page_signature in term_page_signatures or (
                         result.raw_ids and term_seen_ids.issuperset(result.raw_ids)
                     ):
@@ -1722,8 +1724,6 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                         status = "partial"
                     for raw_id in result.raw_ids:
                         raw_seen_ids.add(raw_id)
-                    for candidate in result.candidates:
-                        merge_candidate(candidates_by_url, candidate)
                     term_page_signatures.add(result.page_signature)
                     if result.visible_results == 0:
                         break
