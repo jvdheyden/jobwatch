@@ -306,8 +306,9 @@ def test_unusable_deep_pages_do_not_cost_a_request_each(monkeypatch, bad_page):
 
     coverage = _discover(monkeypatch, board, [f"term {n}" for n in range(19)] + ["security engineer"])
 
-    # Per term: 10 good pages, 5 unusable ones, and 5 more when failed pages are tried again.
-    assert len(board.requests) == 1 + 20 * 20
+    # Per term: 10 good pages, then twice 5 unusable ones, each tried again once.
+    assert len(board.requests) == 1 + 20 * (10 + 2 * (5 + 5))
+    assert max(board.requests.count(request) for request in board.requests) == 2
     assert _titles(coverage) == ["Security Engineer, Platform"]
     assert coverage.status == "partial"
 
@@ -330,8 +331,8 @@ def test_one_bad_row_on_every_deep_page_hides_no_other_job(monkeypatch):
 
     assert _titles(coverage) == ["Engineer"]
     assert coverage.status == "partial"
-    # One term reads all 100 pages. The others end once five pages bring nothing new, and so does each final retry.
-    assert len(board.requests) <= 1 + 100 + 19 * 10 + 20 * 5
+    # One term reads all 100 pages. The others rest once five pages bring nothing new, at most twice after page 5.
+    assert len(board.requests) <= 1 + 2 * (100 + 19 * 15)
 
 
 def test_rows_that_change_with_every_request_do_not_lift_the_request_limit(monkeypatch):
@@ -349,7 +350,7 @@ def test_rows_that_change_with_every_request_do_not_lift_the_request_limit(monke
 
     coverage = discover_source(SOURCE, [f"term {n}" for n in range(20)], 5)
 
-    assert len(board.requests) <= 1 + 100 + 19 * 10 + 20 * 5
+    assert len(board.requests) <= 1 + 2 * (100 + 19 * 15)
     assert coverage.status == "partial"
 
 
@@ -366,13 +367,67 @@ def test_listing_goes_on_after_a_burst_of_unusable_pages(monkeypatch):
     assert coverage.enumerated_jobs == 400
 
 
-def test_final_retry_reads_unread_pages_before_failed_ones(monkeypatch):
-    # Five pages in a row stay unusable; trying them first again would end the listing before the good pages.
+def test_lasting_bad_pages_do_not_hide_unread_pages(monkeypatch):
+    # Five pages in a row stay unusable, also when they are tried again; the pages behind them are good.
     board = FakeBoard(400, refuse=lambda query, offset, attempt: 100 <= offset < 200, bad_page={"error": "unavailable"})
 
     coverage = _discover(monkeypatch, board, [f"term {n}" for n in range(9)] + ["security engineer"])
 
     assert coverage.enumerated_jobs == 300
+    assert coverage.status == "partial"
+
+
+def test_failed_pages_are_retried_before_the_scan_moves_deeper(monkeypatch):
+    # Every later page is empty on its first try only.
+    jobs = _jobs(*range(220))
+    jobs[20] = MATCH
+
+    def answer(term, offset, attempt):
+        return {"total": 0 if offset else 220, "jobPostings": [] if offset and attempt == 1 else jobs[offset : offset + 20]}
+
+    coverage, requests, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    offsets = [offset for _, offset in requests]
+    assert offsets == [0, 20, 40, 60, 80, 100, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 120, 140, 160, 180, 200]
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.enumerated_jobs == 220
+    assert coverage.status == "complete"
+
+
+def test_lasting_bad_pages_do_not_use_up_the_retry_of_others(monkeypatch):
+    # Pages 2 to 6 stay empty; pages 7 to 11 are empty once, and the match is on the first of those.
+    jobs = _jobs(*range(400))
+    jobs[120] = MATCH
+
+    def answer(term, offset, attempt):
+        empty = 20 <= offset < 120 or (120 <= offset < 220 and attempt == 1)
+        return {"total": 0 if offset else 400, "jobPostings": [] if empty else jobs[offset : offset + 20]}
+
+    coverage, requests, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.enumerated_jobs == 300
+    assert coverage.status == "partial"
+    assert max(requests.count(request) for request in requests) == 2
+
+
+def test_refused_page_is_retried_behind_many_pages_with_a_bad_row(monkeypatch):
+    # Pages 3 to 12 always hold one bad row; page 21 is refused once and holds the match.
+    jobs = _jobs(*range(1000))
+    jobs[405] = MATCH
+
+    def answer(term, offset, attempt):
+        if offset == 400 and attempt <= 3:
+            raise _refusal()
+        page = jobs[offset : offset + 20]
+        if 40 <= offset < 240:
+            page[0] = None
+        return {"total": 0 if offset else 1000, "jobPostings": page}
+
+    coverage, _, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.enumerated_jobs == 990
     assert coverage.status == "partial"
 
 
