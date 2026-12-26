@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 
 import pytest
 
 import eval_source_quality
+import probe_career_source
+import source_quality
 from discover import http
 from discover.core import SourceConfig, enrich_candidate_descriptions
 from discover.sources.generic_html import discover_html
@@ -263,7 +266,7 @@ sleep 30
         "auto",
         "--reviewer-bin",
         str(reviewer_script),
-        "--timeout-seconds",
+        "--reviewer-timeout-seconds",
         "1",
         "--output",
         str(output_path),
@@ -493,3 +496,74 @@ def test_eval_uses_confirmed_description_in_final_verification(
     else:
         assert payload["final_status"] == "pass"
         assert payload["integration_ticket"] is None
+
+
+@pytest.mark.parametrize(("flags", "network_seconds", "reviewer_seconds"), [
+    ([], 20, 120),
+    (["--timeout-seconds", "7"], 7, 120),
+    (["--reviewer-timeout-seconds", "45"], 20, 45),
+])
+def test_eval_uses_independent_timeout_budgets(
+    tmp_path, monkeypatch, flags, network_seconds, reviewer_seconds,
+):
+    job_url = "https://jobs.example.com/jobs/123"
+    canary_url = "https://jobs.example.com/jobs/old"
+    track_dir = tmp_path / "tracks" / "test"
+    track_dir.mkdir(parents=True)
+    (track_dir / "source_state.json").write_text(json.dumps({
+        "schema_version": 1, "track": "test", "sources": {"example": {"integration": {
+            "canaries": [{
+                "id": "stale_posting", "source_id": "example", "url": canary_url,
+                "provenance": "legacy", "availability": "live", "scope": "in_scope",
+                "checked_on": "2026-04-01", "expires_on": "2026-04-01",
+                "evidence_url": canary_url, "evidence_note": "Official vacancy showed role details.",
+            }],
+        }}},
+    }))
+    artifact = tmp_path / "discovery.json"
+    artifact.write_text(json.dumps({"sources": [{
+        "source": "Example", "source_id": "example", "source_url": "https://jobs.example.com/search",
+        "status": "complete", "discovery_mode": "html", "enumerated_jobs": 1,
+        "candidates": [{
+            "employer": "Example", "title": "Security Engineer", "url": job_url,
+            "location": "Berlin", "description": "",
+        }],
+    }]}))
+    output = tmp_path / "eval.json"
+    canary_fetch = Mock(return_value=("", canary_url, 404, []))
+    monkeypatch.setattr(probe_career_source, "fetch_http", canary_fetch)
+
+    fetch_timeouts = []
+    response = MagicMock()
+    response.__enter__.return_value.headers.get_content_charset.return_value = "utf-8"
+    response.__enter__.return_value.read.return_value = b"<h1>Security Engineer</h1>"
+
+    def fake_urlopen(request, *, timeout, context):
+        fetch_timeouts.append((request.full_url, timeout))
+        return response
+
+    def fake_reviewer(command, *, timeout, input, **kwargs):
+        assert timeout == reviewer_seconds
+        assert '"raw_text": "Security Engineer"' in input
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    reviewer = Mock(side_effect=fake_reviewer)
+    monkeypatch.setattr(source_quality, "urlopen", fake_urlopen)
+    monkeypatch.setattr(source_quality.subprocess, "run", reviewer)
+    monkeypatch.setattr(eval_source_quality, "apply_runtime_env", lambda **_: None)
+    monkeypatch.setattr(eval_source_quality, "resolve_reviewer_bin", lambda _: Path("/bin/bash"))
+    monkeypatch.setattr(eval_source_quality, "ROOT", tmp_path)
+    monkeypatch.setenv("JOB_AGENT_ROOT", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", [
+        "eval_source_quality.py", "--track", "test", "--source", "Example", "--today", "2026-04-02",
+        "--artifact-path", str(artifact), "--output", str(output), "--reviewer", "force", *flags,
+    ])
+
+    eval_source_quality.main()
+
+    canary_fetch.assert_called_once_with(canary_url, network_seconds)
+    assert fetch_timeouts == [(job_url, network_seconds), (job_url, network_seconds)]
+    reviewer.assert_called_once()
+    result = json.loads(output.read_text())["reviewer"]
+    assert result["status"] == "blocked"
+    assert f"timed out after {reviewer_seconds}" in result["error"]

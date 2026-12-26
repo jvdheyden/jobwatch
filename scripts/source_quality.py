@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from source_evidence import identity_url, matches_posting, INDEPENDENT_PROVENANCES
+from discover.constants import DEFAULT_TIMEOUT_SECONDS
 from discover.helpers import match_terms
 from discover.http import ssl_context
 from urllib.parse import urljoin, urlparse
@@ -25,7 +26,6 @@ from discover.helpers import LinkCollector, is_bundeswehr_loading_shell
 
 
 USER_AGENT = "job-agent-source-quality/0.1"
-DEFAULT_TIMEOUT_SECONDS = 20
 DEFAULT_REVIEW_TIMEOUT_SECONDS = 120
 REVIEWER_MAX_CANDIDATES = 10
 LISTING_SAMPLE_CHAR_BUDGET = 8000
@@ -929,7 +929,8 @@ def review_source_with_llm(
     canary_title: str,
     canary_url: str,
     reviewer_bin: Path | None,
-    timeout_seconds: int,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    reviewer_timeout_seconds: int = DEFAULT_REVIEW_TIMEOUT_SECONDS,
     provider: str | None = None,
     ambiguous_description_urls: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -991,7 +992,7 @@ def review_source_with_llm(
             capture_output=True,
             check=False,
             cwd=root,
-            timeout=timeout_seconds,
+            timeout=reviewer_timeout_seconds,
         )
     except Exception as exc:
         return {"status": "blocked", "defects": [], "error": str(exc)}
