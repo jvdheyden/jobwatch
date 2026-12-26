@@ -118,7 +118,7 @@ def test_discover_workday_api_posts_search_terms_and_builds_detail_urls(monkeypa
         cadence_group="every_3_runs",
     )
 
-    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None):
+    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         assert url == "https://example.wd1.myworkdayjobs.com/wday/cxs/example/Example/jobs"
         assert payload == {"limit": 20, "offset": 0, "searchText": "security"}
         assert headers == {"Referer": source.url}
@@ -180,7 +180,7 @@ def test_discover_workday_api_keeps_candidate_when_detail_fetch_fails(monkeypatc
         cadence_group="every_3_runs",
     )
 
-    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None):
+    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         return {
             "total": 1,
             "jobPostings": [
@@ -2171,19 +2171,15 @@ def test_discover_personio_page_falls_back_to_xml_feed(monkeypatch):
 
 
 def test_workday_counts_valid_empty_responses_and_reports_listing_failures(monkeypatch):
-    from urllib.error import HTTPError
-
     source = discover_jobs.SourceConfig(
         "Workday", "https://example.wd1.myworkdayjobs.com/Example", "workday_api", None, "every_run",
     )
-    terms = ["empty", "malformed", "timeout", "limited", "skipped"]
+    terms = ["empty", "malformed", "timeout"]
     attempted = []
 
-    def post(url, payload, timeout, headers=None):
+    def post(url, payload, timeout, headers=None, **kwargs):
         term = payload["searchText"]
         attempted.append(term)
-        if term == "limited":
-            raise HTTPError(url, 429, "Too Many Requests", {}, None)
         if term == "timeout":
             raise TimeoutError("internal detail must not reach coverage")
         if term == "malformed":
@@ -2192,19 +2188,78 @@ def test_workday_counts_valid_empty_responses_and_reports_listing_failures(monke
 
     monkeypatch.setattr(discover_http, "post_json", post)
     coverage = discover_jobs.discover_workday_api(source, terms, 5)
-    assert coverage.search_terms_tried == attempted == terms[:-1]
+    assert coverage.search_terms_tried == attempted == terms
     assert coverage.status == "partial"
     assert coverage.listing_pages_scanned == 0
     assert "empty=0p/0" in coverage.result_pages_scanned
-    assert any("HTTP 429" in note for note in coverage.limitations)
     assert any("TimeoutError" in note for note in coverage.limitations)
-    assert any("skipped" in note for note in coverage.limitations)
     assert not any("internal detail" in note for note in coverage.limitations)
 
     failed = discover_jobs.discover_workday_api(source, ["malformed", "timeout"], 5)
     assert failed.status == "failed"
     recovered = discover_jobs.discover_workday_api(source, ["empty"], 5)
     assert recovered.status == "complete"
+
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "sustained", "expected_requests", "expected_waits"),
+    [
+        ("2", False, ["privacy", "privacy", "privacy", "security", "architect"], [2, 2, 2]),
+        ("2", True, ["privacy", "privacy", "privacy", "security"], [2, 2, 2]),
+        ("31", True, ["privacy"], []),
+        ("12", True, ["privacy", "privacy", "privacy"], [12, 12]),
+        ("Sat, 26 Dec 2026 12:00:02 GMT", False,
+         ["privacy", "privacy", "privacy", "security", "architect"], [2, 2, 2]),
+        ("invalid", False, ["privacy", "privacy", "privacy", "security", "architect"], [1, 1, 1]),
+    ],
+)
+def test_workday_listing_throttle_retains_later_terms_or_stops_after_probe(
+    monkeypatch, retry_after, sustained, expected_requests, expected_waits,
+):
+    from datetime import UTC, datetime
+    from io import BytesIO
+    from types import SimpleNamespace
+    from urllib.error import HTTPError
+
+    source = discover_jobs.SourceConfig(
+        "Workday", "https://example.wd1.myworkdayjobs.com/Example", "workday_api", None, "every_run",
+    )
+    attempted = []
+    waits = []
+
+    class Response(BytesIO):
+        headers = SimpleNamespace(get_content_charset=lambda: "utf-8")
+
+    def urlopen(request, **kwargs):
+        term = json.loads(request.data)["searchText"]
+        attempted.append(term)
+        if term == "privacy" or sustained:
+            raise HTTPError(request.full_url, 429, "Too Many Requests", {"Retry-After": retry_after}, None)
+        jobs = [{"title": "Security Architect", "externalPath": "/job/123"}] if term == "security" else []
+        return Response(json.dumps({"total": len(jobs), "jobPostings": jobs}).encode())
+
+    monkeypatch.setattr(discover_http, "urlopen", urlopen)
+    monkeypatch.setattr(discover_http.time, "sleep", waits.append)
+    monkeypatch.setattr(discover_http.time, "time", lambda: datetime(2026, 12, 26, 12, tzinfo=UTC).timestamp())
+    monkeypatch.setattr(discover_http, "fetch_json", lambda *_: {
+        "jobPostingInfo": {"jobDescription": "<p>Review secure system designs.</p>"},
+    })
+
+    coverage = discover_jobs.discover_workday_api(source, ["privacy", "security", "architect"], 5)
+
+    assert attempted == expected_requests
+    assert waits == expected_waits
+    assert coverage.search_terms_tried == list(dict.fromkeys(expected_requests))
+    assert coverage.status == ("failed" if sustained else "partial")
+    assert any("HTTP 429" in note for note in coverage.limitations)
+    assert any("terms skipped" in note for note in coverage.limitations) is sustained
+    if sustained:
+        assert coverage.candidates == []
+    else:
+        assert [(job.url, job.description) for job in coverage.candidates] == [
+            (f"{source.url}/job/123", "Review secure system designs."),
+        ]
 
 
 def test_workday_preserves_first_page_when_later_offset_fails(monkeypatch):
@@ -2217,7 +2272,7 @@ def test_workday_preserves_first_page_when_later_offset_fails(monkeypatch):
     offsets = []
     detail_calls = []
 
-    def post(url, payload, timeout, headers=None):
+    def post(url, payload, timeout, headers=None, **kwargs):
         offset = payload["offset"]
         offsets.append(offset)
         if offset:

@@ -9,6 +9,8 @@ Expected source URL shape:
 
 from __future__ import annotations
 
+import time
+from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 
@@ -19,6 +21,9 @@ from discover.sources.eightfold import extract_eightfold_json_ld_description
 
 
 WORKDAY_RESULTS_PAGE_SIZE = 20
+WORKDAY_LISTING_ATTEMPTS = 3
+WORKDAY_THROTTLE_WAIT_BUDGET = 30
+WORKDAY_DEFAULT_THROTTLE_DELAY = 1
 WORKDAY_TASK_HEADINGS = (
     "Responsibilities",
     "Key Responsibilities",
@@ -159,6 +164,19 @@ def _request_error(exc: Exception) -> str:
     return f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
 
 
+def _retry_after_seconds(exc: HTTPError) -> float:
+    value = (exc.headers.get("Retry-After", "") if exc.headers else "").strip()
+    if value.isascii() and value.isdecimal():
+        return float(value)
+    try:
+        retry_at = parsedate_to_datetime(value)
+        if retry_at.tzinfo is not None:
+            return max(0.0, retry_at.timestamp() - time.time())
+    except (ValueError, OverflowError, OSError):
+        pass
+    return WORKDAY_DEFAULT_THROTTLE_DELAY
+
+
 def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     parsed_source = urlparse(source.url)
     if "myworkdayjobs.com" not in parsed_source.netloc:
@@ -178,7 +196,10 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
     total_pages_scanned = 0
     valid_listing_responses = 0
     tried_terms: list[str] = []
-    rate_limited = False
+    throttle_delay = 0.0
+    throttle_wait_remaining = WORKDAY_THROTTLE_WAIT_BUDGET
+    probing_recovery = False
+    throttle_stop_reason = ""
 
     for term in terms:
         tried_terms.append(term)
@@ -187,19 +208,40 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
         offset = 0
         page_signatures: set[str] = set()
         term_ids: set[str] = set()
+        throttle_attempts = 0
         while True:
+            if throttle_delay:
+                time.sleep(throttle_delay)
+                throttle_wait_remaining -= throttle_delay
+                throttle_delay = 0.0
             payload = {"limit": WORKDAY_RESULTS_PAGE_SIZE, "offset": offset, "searchText": term}
             try:
-                response = http.post_json(endpoint, payload, timeout_seconds, headers={"Referer": source.url})
+                response = http.post_json(
+                    endpoint, payload, timeout_seconds, headers={"Referer": source.url}, raise_on_rate_limit=True,
+                )
             except Exception as exc:
-                if not errored_terms:
+                rate_limited = isinstance(exc, HTTPError) and exc.code == 429
+                if rate_limited:
+                    throttle_attempts += 1
+                    throttle_delay = _retry_after_seconds(exc)
+                    if probing_recovery:
+                        throttle_stop_reason = "the recovery query also returned HTTP 429"
+                    elif throttle_delay > throttle_wait_remaining:
+                        throttle_stop_reason = "the cooldown exceeds the remaining Workday wait budget"
+                    elif throttle_attempts < WORKDAY_LISTING_ATTEMPTS:
+                        continue
+                    else:
+                        probing_recovery = True
+                else:
+                    probing_recovery = False
+
+                if not errored_terms or rate_limited:
                     limitations.append(f"Workday listing failed for {term!r} at offset {offset}: {_request_error(exc)}")
                 errored_terms.append(term)
-                rate_limited = isinstance(exc, HTTPError) and exc.code == 429
-                if rate_limited and len(errored_terms) > 1:
-                    limitations.append(f"Workday listing rate limited for {term!r} at offset {offset}: HTTP 429")
                 break
 
+            probing_recovery = False
+            throttle_attempts = 0
             postings = response.get("jobPostings") if isinstance(response, dict) else None
             reported_total = response.get("total") if isinstance(response, dict) else None
             if (
@@ -271,10 +313,10 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
         if len(term_ids) < term_total:
             limitations.append(f"Workday search for '{term}' enumerated {len(term_ids)} of {term_total} jobs")
         term_summaries.append(f"{term}={term_pages_scanned}p/{term_total}")
-        if rate_limited:
+        if throttle_stop_reason:
             skipped = terms[len(tried_terms):]
             if skipped:
-                limitations.append("Workday terms skipped after HTTP 429: " + ", ".join(skipped))
+                limitations.append(f"Workday terms skipped because {throttle_stop_reason}: " + ", ".join(skipped))
             break
 
     direct_job_pages_opened = 0

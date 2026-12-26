@@ -10,6 +10,7 @@ import ssl
 import time
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 from urllib.request import HTTPSHandler, Request, build_opener, urlopen
 
 
@@ -136,7 +137,14 @@ def fetch_json(url: str, timeout_seconds: int, headers: dict[str, str] | None = 
     return json.loads(fetch_text(url, timeout_seconds, headers=headers))
 
 
-def post_json(url: str, payload: Any, timeout_seconds: int, headers: dict[str, str] | None = None) -> Any:
+def post_json(
+    url: str,
+    payload: Any,
+    timeout_seconds: int,
+    headers: dict[str, str] | None = None,
+    *,
+    raise_on_rate_limit: bool = False,
+) -> Any:
     last_error: Exception | None = None
     for attempt in range(3):
         try:
@@ -149,6 +157,8 @@ def post_json(url: str, payload: Any, timeout_seconds: int, headers: dict[str, s
                 content_type = response.headers.get_content_charset() or "utf-8"
                 return json.loads(response.read().decode(content_type, errors="replace"))
         except Exception as exc:
+            if raise_on_rate_limit and isinstance(exc, HTTPError) and exc.code == 429:
+                raise
             last_error = exc
             if attempt == 2:
                 break
