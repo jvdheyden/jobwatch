@@ -66,7 +66,7 @@ New source support should usually add or extend one of these provider modules ra
 - Supported filters/options: none
 - Contract fixtures: `tests/fixtures/sources/auswaertiges_amt_json/`
 - Requirements: none
-- Known limitations: Depends on the page retaining its embedded JSON-filter endpoint.
+- Known limitations: Reads the primary JSON-filter list. Requires Playwright and Chromium when the site presents its verification page.
 
 ### `automattic_browser`
 

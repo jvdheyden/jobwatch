@@ -45,7 +45,7 @@ MODE_DETAILS = {
     "auswaertiges_amt_json": {
         "url_shape": "Auswaertiges Amt careers page exposing an `/ajax/json-filterlist/...` endpoint.",
         "filters": "none",
-        "limitations": "Depends on the page retaining its embedded JSON-filter endpoint.",
+        "limitations": "Reads the primary JSON-filter list. Requires Playwright and Chromium when the site presents its verification page.",
     },
     "automattic_browser": {
         "url_shape": "`https://automattic.com/work-with-us/`",
