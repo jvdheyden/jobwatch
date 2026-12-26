@@ -318,38 +318,72 @@ def test_aa_browser_fallback_uses_public_feed_and_opens_actual_vacancy(monkeypat
     listing = f"{host}/de/karriere/stellenanzeigen"
     action = "/ajax/json-filterlist/de/karriere/stellenanzeigen/123-123"
     detail = "/de/karriere/it/456-456"
+    missing = "/de/karriere/it/789-789"
     source = discover_jobs.SourceConfig("Auswärtiges Amt", listing, "auswaertiges_amt_json", None, "every_run")
     feed = {
-        "itemsTotal": "1",
+        "itemsTotal": "2",
         "items": [{
             "headline": "Referentin für IT-Sicherheit",
             "department": ["Berlin"],
             "link": detail,
             "text": "Short teaser.",
+        }, {
+            "headline": "Sachbearbeiter für IT-Sicherheit",
+            "department": ["Berlin"],
+            "link": missing,
         }],
     }
     visits = []
 
     class Page:
+        main_frame = object()
+
+        def __init__(self):
+            self.listeners = []
+
         def on(self, name, listener):
-            self.listener = listener
+            self.listeners.append(listener)
+
+        def remove_listener(self, name, listener):
+            self.listeners.remove(listener)
+
+        def emit(self, url, status, data=None, *, navigation=False):
+            response = SimpleNamespace(
+                url=url, ok=200 <= status < 300, status=status, json=lambda: data,
+                request=SimpleNamespace(is_navigation_request=lambda: navigation), frame=self.main_frame,
+            )
+            for listener in self.listeners:
+                listener(response)
+            return response
 
         def goto(self, url, **kwargs):
             visits.append(url)
             self.url = url
             if url == listing:
-                self.listener(SimpleNamespace(url=f"{host}{action}?limit=10", ok=True, status=200, json=lambda: feed))
+                self.emit(f"{host}{action}?limit=10", 200, feed)
+                return self.emit(url, 200, navigation=True)
+            if url == f"{host}{detail}":
+                self.pending_url = url
+                self.url = f"{host}/.enodia/challenge"
+                return self.emit(self.url, 400, navigation=True)
+            return self.emit(url, 404, navigation=True)
 
         def content(self):
             return f'<form action="{action}"></form>'
 
         def wait_for_url(self, predicate, **kwargs):
+            if self.url.endswith("/.enodia/challenge"):
+                self.url = self.pending_url
+                self.emit(self.url, 200, navigation=True)
             assert predicate(self.url)
 
         def locator(self, selector):
             if selector == "main":
+                body = "Seite nicht gefunden" if self.url.endswith(missing) else (
+                    "Referentin für IT-Sicherheit\nSie untersuchen sicherheitsrelevante Vorfälle."
+                )
                 return SimpleNamespace(
-                    inner_text=lambda **kwargs: "Referentin für IT-Sicherheit\nSie untersuchen sicherheitsrelevante Vorfälle.",
+                    inner_text=lambda **kwargs: body,
                     locator=lambda _: SimpleNamespace(count=lambda: 1),
                 )
             return SimpleNamespace(first=SimpleNamespace(wait_for=lambda **kwargs: None))
@@ -364,14 +398,16 @@ def test_aa_browser_fallback_uses_public_feed_and_opens_actual_vacancy(monkeypat
     monkeypatch.setattr(browser_provider, "load_sync_playwright", lambda: lambda: nullcontext(playwright))
 
     coverage = discover_jobs.discover_auswaertiges_amt_json(source, ["IT-Sicherheit"], 5)
-    assert visits == [listing, f"{host}{detail}"]
-    assert coverage.status == "complete"
+    assert visits == [listing, f"{host}{detail}", f"{host}{missing}"]
+    assert coverage.status == "partial"
     assert coverage.direct_job_pages_opened == 1
     assert [(job.employer, job.location, job.url) for job in coverage.candidates] == [
         ("Auswärtiges Amt", "Berlin", f"{host}{detail}"),
+        ("Auswärtiges Amt", "Berlin", f"{host}{missing}"),
     ]
     assert "sicherheitsrelevante Vorfälle" in coverage.candidates[0].description
     assert "Short teaser" not in coverage.candidates[0].description
+    assert coverage.candidates[1].description == ""
 
 
 def test_discover_auswaertiges_amt_json_extracts_structured_listings(monkeypatch):
