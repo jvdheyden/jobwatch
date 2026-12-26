@@ -422,7 +422,8 @@ def test_phenom_html_bounds_detail_pages_without_losing_matches(monkeypatch, sec
     assert coverage.matched_jobs == len(listing)
     assert coverage.direct_job_pages_opened == len(board.details) == opened
     assert coverage.limitations == [
-        f"Phenom detail fetch limit reached; {len(listing) - opened} of {len(listing)} matched roles not opened"
+        f"Phenom detail fetch limit reached; {len(listing) - opened} of {len(listing)} matched roles "
+        "left to the shared description step"
     ]
 
 
@@ -439,6 +440,148 @@ def test_phenom_html_total_disproved_once_stays_untrusted(monkeypatch):
 
     assert _titles(coverage) == ["Product Lead"]
     assert coverage.result_pages_scanned.startswith("whole board (untotalled)=")
+
+
+@pytest.mark.parametrize("claimed_total", [0, 2])
+def test_phenom_html_searches_with_default_page_size_when_board_answers_the_large_one_empty(monkeypatch, claimed_total):
+    def refuse_large_pages(url: str, timeout_seconds: int) -> str:
+        if "/job/" in url:
+            return _detail_page("<p>Detail.</p>")
+        if "size" in _query(url):
+            return _search_page([], total=claimed_total)
+        return _search_page([LEAD, _other(1)])
+
+    monkeypatch.setattr(http, "fetch_text", refuse_large_pages)
+
+    coverage = discover_source(_source(), ["product lead"], 5)
+
+    assert coverage.status == "complete"
+    assert _titles(coverage) == ["Product Lead"]
+
+
+def test_phenom_html_keeps_large_pages_for_terms_when_only_a_later_board_page_failed(monkeypatch):
+    def board_page(offset: int, attempt: int) -> str:
+        if offset:
+            raise OSError("reset")
+        return _search_page([_other(index) for index in range(500)], total=700)
+
+    results = [*(_other(index) for index in range(300)), LEAD]
+    board = FakeBoard(monkeypatch, board_page, {"BCG X product lead": results})
+
+    coverage = board.scan("product lead")
+
+    assert coverage.status == "complete"
+    assert _titles(coverage) == ["Product Lead"]
+
+
+@pytest.mark.parametrize(("search_omits_known_match", "status"), [(True, "partial"), (False, "complete")])
+def test_phenom_html_term_search_that_omits_a_known_match_is_partial(monkeypatch, search_omits_known_match, status):
+    """The short board shows one lead; a search without it may omit others as well."""
+    results = [_other(3)] if search_omits_known_match else [LEAD, _other(3)]
+    board = FakeBoard(
+        monkeypatch,
+        lambda offset, attempt: _search_page([LEAD, _other(1), _other(1)], total=3),
+        {"BCG X product lead": results},
+    )
+
+    coverage = board.scan("product lead")
+
+    assert coverage.status == status
+    assert _titles(coverage) == ["Product Lead"]
+    assert coverage.limitations == (
+        ["Phenom term searches left out 1 matched roles the board listing showed"] if search_omits_known_match else []
+    )
+
+
+def test_phenom_html_notes_name_the_evidence_for_track_match_rules(monkeypatch):
+    FakeBoard(monkeypatch, [_job("7", "Venture Builder", "Act as head of product at BCG X.")])
+
+    coverage = discover_source(_source(), ["head of product", "founder"], 5)
+
+    assert "'BCG X head of product'" in coverage.candidates[0].notes
+    assert "founder" not in coverage.candidates[0].notes
+
+
+def test_phenom_html_row_without_sequence_number_is_not_an_extra_job(monkeypatch):
+    repeated = {key: value for key, value in _other(1).items() if key != "jobSeqNo"}
+    board = FakeBoard(
+        monkeypatch,
+        lambda offset, attempt: _search_page([_other(1), repeated, _other(2)], total=3),
+        {"BCG X product lead": [LEAD]},
+    )
+
+    coverage = board.scan("product lead")
+
+    assert _titles(coverage) == ["Product Lead"]
+    assert coverage.result_pages_scanned.startswith("whole board (incomplete)=2p/2of3")
+
+
+def test_phenom_html_combines_two_readings_that_are_each_short(monkeypatch):
+    readings = {1: [_other(1), _other(1), LEAD], 2: [_other(1), _other(2), _other(2)]}
+    board = FakeBoard(monkeypatch, lambda offset, attempt: _search_page(readings[attempt], total=3))
+
+    coverage = board.scan("product lead")
+
+    assert coverage.status == "complete"
+    assert _titles(coverage) == ["Product Lead"]
+    assert board.requests == [("", 0), ("", 0)]
+
+
+def test_phenom_html_lower_later_total_does_not_end_the_listing(monkeypatch):
+    pages = {0: ([_other(1), _other(2)], 5), 2: ([_other(3)], 3), 3: ([_other(4), LEAD], 5)}
+    board = FakeBoard(monkeypatch, lambda offset, attempt: _search_page(pages[offset][0], total=pages[offset][1]))
+
+    coverage = board.scan("product lead")
+
+    assert coverage.status == "complete"
+    assert _titles(coverage) == ["Product Lead"]
+
+
+def test_phenom_html_stops_early_when_the_board_ignores_paging(monkeypatch):
+    same_page = lambda offset, attempt: _search_page([_other(index) for index in range(10)], total=150)
+    board = FakeBoard(monkeypatch, same_page, {"BCG X product lead": same_page})
+
+    coverage = board.scan("product lead")
+
+    assert coverage.status == "partial"
+    assert len(board.requests) == 6
+
+
+@pytest.mark.parametrize("bad_detail", ["phApp.ddo = {bad};", 'phApp.ddo = {"jobDetail": "gone"};'])
+def test_phenom_html_bad_detail_page_does_not_lose_the_other_jobs(monkeypatch, bad_detail):
+    jobs = [LEAD, _job("8", "Product Lead II", "Own it at BCG X.")]
+
+    def fetch(url: str, timeout_seconds: int) -> str:
+        if "/job/7/" in url:
+            return bad_detail
+        return _detail_page("<p>Detail.</p>") if "/job/" in url else _search_page(jobs)
+
+    monkeypatch.setattr(http, "fetch_text", fetch)
+
+    coverage = discover_source(_source(), ["product lead"], 5)
+
+    assert coverage.status == "partial"
+    assert _titles(coverage) == ["Product Lead", "Product Lead II"]
+    assert coverage.candidates[1].description == "Detail."
+    assert coverage.limitations == ["Phenom detail page errored for 1 of 2 matched roles"]
+
+
+def test_phenom_html_failed_detail_pages_count_toward_the_limit(monkeypatch):
+    listing = [_job(str(index), f"BCG X Product Lead {index}", "Own it.") for index in range(JD_FETCH_HARD_CEILING + 5)]
+    attempts: list[str] = []
+
+    def fetch(url: str, timeout_seconds: int) -> str:
+        if "/job/" in url:
+            attempts.append(url)
+            raise OSError("detail fetch failed")
+        return _search_page(listing)
+
+    monkeypatch.setattr(http, "fetch_text", fetch)
+
+    coverage = discover_phenom_html(_source(), ["product lead"], 5)
+
+    assert len(attempts) == JD_FETCH_HARD_CEILING
+    assert coverage.matched_jobs == len(listing)
 
 
 def test_phenom_html_bounds_long_detail_descriptions(monkeypatch):
@@ -477,7 +620,7 @@ def test_phenom_html_missing_payload_and_detail_failures_are_limitations(monkeyp
     assert coverage.candidates[0].description == ""
     assert coverage.limitations == [
         "Phenom search payload for 'BCG X founder' was not found or not readable in the page HTML",
-        "Phenom detail page fetch errored for 1 of 1 matched roles",
+        "Phenom detail page errored for 1 of 1 matched roles",
     ]
 
 
