@@ -269,16 +269,41 @@ def _discover_aa_in_browser(source: SourceConfig, terms: list[str], timeout_seco
         return _aa_request_failure(source, terms, stage, exc)
 
 
+def _aa_successful_detail_navigation(page, url: str, timeout_ms: int) -> bool:
+    target = urlparse(url)
+
+    def is_target(value: str) -> bool:
+        parsed = urlparse(value)
+        return (parsed.netloc, parsed.path) == (target.netloc, target.path)
+
+    document_response = None
+
+    def observe_response(response):
+        nonlocal document_response
+        if response.request.is_navigation_request() and response.frame == page.main_frame:
+            document_response = response
+
+    page.on("response", observe_response)
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        page.wait_for_url(is_target, timeout=timeout_ms)
+        return (
+            document_response is not None
+            and document_response.ok
+            and helpers.normalize_url_without_fragment(document_response.url)
+            == helpers.normalize_url_without_fragment(page.url)
+        )
+    finally:
+        page.remove_listener("response", observe_response)
+
+
 def _aa_enrich_browser_details(page, coverage: Coverage, timeout_ms: int) -> None:
     failures = 0
     for candidate in coverage.candidates:
         try:
-            target = urlparse(candidate.url)
-            page.goto(candidate.url, wait_until="domcontentloaded", timeout=timeout_ms)
-            page.wait_for_url(
-                lambda value: (urlparse(value).netloc, urlparse(value).path) == (target.netloc, target.path),
-                timeout=timeout_ms,
-            )
+            if not _aa_successful_detail_navigation(page, candidate.url, timeout_ms):
+                failures += 1
+                continue
             main = page.locator("main")
             body = main.inner_text(timeout=timeout_ms)
             if not body or not main.locator("h1").count():
