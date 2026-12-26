@@ -23,7 +23,7 @@ Behaviour:
   ``PHENOM_MAX_BOARD_PAGES`` pages (some tenants ignore ``size`` and serve 10 jobs
   per page), one keyword search per term runs as well, up to
   ``PHENOM_MAX_PAGES_PER_TERM`` pages each. Coverage is then complete only when
-  every term search is.
+  every term search is, and none left out a match the board listing showed.
 - Pages with ``from=<offset>`` and without ``s=1``, which makes Phenom drop the
   keyword query.
 - Parses the ``phApp.ddo`` / ``eagerLoadRefineSearch`` payload embedded in the
@@ -66,6 +66,7 @@ PHENOM_DDO_MARKER = "phApp.ddo = "
 PHENOM_SEARCH_MARKER = '"eagerLoadRefineSearch":'
 PHENOM_SEARCH_PATH = "/search-results"
 PHENOM_SEARCH_QUERY_KEYS = {"keywords", "from", "s"}
+UNTITLED = "unknown"
 
 
 def extract_phenom_search_payload(html: str) -> dict[str, Any] | None:
@@ -205,44 +206,58 @@ def enrich_phenom_candidate_details(
         if direct_job_pages_opened + failed >= JD_FETCH_HARD_CEILING or time.monotonic() >= deadline:
             break
         try:
-            detail_html = http.fetch_text(candidate.url, timeout_seconds)
+            description = phenom_detail_description(http.fetch_text(candidate.url, timeout_seconds))
         except Exception:
             failed += 1
             continue
         direct_job_pages_opened += 1
-        helpers.set_candidate_description(candidate, phenom_detail_description(detail_html))
+        helpers.set_candidate_description(candidate, description)
     if failed:
-        limitations.append(f"Phenom detail page fetch errored for {failed} of {len(candidates_by_url)} matched roles")
+        limitations.append(f"Phenom detail page errored for {failed} of {len(candidates_by_url)} matched roles")
     return direct_job_pages_opened, len(candidates_by_url) - direct_job_pages_opened - failed
 
 
 @dataclass
 class PhenomListing:
-    """Everything one search yielded, and why it stopped before being complete."""
+    """What one search yielded, and why it stopped before being complete."""
 
     keywords: str
-    rows: list[dict[str, Any]] = field(default_factory=list)
-    distinct_ids: set[str] = field(default_factory=set)
+    candidates_by_url: dict[str, Candidate] = field(default_factory=dict)
+    job_ids: set[str] = field(default_factory=set)
+    distinct_jobs: int = 0
     total: int | None = None
     pages: int = 0
     problem: str = ""
 
     def summary(self, label: str) -> str:
         total = "unknown" if self.total is None else self.total
-        return f"{label}={self.pages}p/{len(self.distinct_ids)}of{total}"
+        return f"{label}={self.pages}p/{self.distinct_jobs}of{total}"
 
 
-def phenom_row_id(row: object, *keys: str) -> str:
-    if not isinstance(row, dict):
-        return ""
+def phenom_row_text(row: dict[str, Any], *keys: str) -> str:
+    """Return the first nonempty value among ``keys``."""
     values = (helpers.normalize_whitespace(helpers.join_text(row.get(key))) for key in keys)
     return next((value for value in values if value), "")
 
 
-def phenom_row_identity(row: object) -> str:
-    """Identify a posting; empty unless the row can be identified and matched."""
-    # `jobId` can repeat across postings that `totalHits` counts separately.
-    return phenom_row_id(row, "jobSeqNo", "jobId", "reqId") if phenom_row_id(row, "title") else ""
+def phenom_row_identity(row: object) -> tuple[str, str] | None:
+    """Return a posting's sequence number and job id, or None for a row too incomplete to match."""
+    if not isinstance(row, dict) or not phenom_row_text(row, "title"):
+        return None
+    identity = phenom_row_text(row, "jobSeqNo"), phenom_row_text(row, "jobId", "reqId")
+    return identity if any(identity) else None
+
+
+def count_phenom_jobs(identities: set[tuple[str, str]]) -> int:
+    """Count postings the way ``totalHits`` does, never counting one twice.
+
+    One job id can cover several sequence numbers, each counted on its own. A row
+    without a sequence number is an extra posting only if its job id is new.
+    """
+    sequenced_job_ids = {job_id for sequence, job_id in identities if sequence}
+    return len({sequence for sequence, _ in identities if sequence}) + len(
+        {job_id for sequence, job_id in identities if not sequence} - sequenced_job_ids
+    )
 
 
 def read_phenom_results_page(html: str) -> tuple[list[object], int | None] | None:
@@ -260,12 +275,59 @@ def read_phenom_results_page(html: str) -> tuple[list[object], int | None] | Non
     if not isinstance(rows, list):
         return None
     total_text = str(payload.get("totalHits"))
-    total = int(total_text) if total_text.isdecimal() else None
-    return rows, None if total == 0 and rows else total
+    return rows, int(total_text) if total_text.isdecimal() else None
+
+
+def match_phenom_rows(source: SourceConfig, terms: list[str], rows: list[object], listing: PhenomListing) -> None:
+    """Match every row, so any occurrence of a job can supply the evidence."""
+    scope_keywords = phenom_url_keywords(source.url)
+    for row in rows:
+        job_id = phenom_row_text(row, "jobId", "reqId", "jobSeqNo") if isinstance(row, dict) else ""
+        if not job_id:
+            continue
+        listing.job_ids.add(job_id)
+        title = phenom_row_text(row, "title") or UNTITLED
+        location = phenom_job_location(row)
+        searchable_text = phenom_job_searchable_text(row, title, location)
+        if scope_keywords and not helpers.match_terms(searchable_text, [scope_keywords]):
+            continue
+        matched_terms = sorted(set(helpers.match_terms(searchable_text, terms)))
+        if not matched_terms:
+            continue
+        # Track match rules read the notes, so name the evidence rather than the listing.
+        evidence = ", ".join(f"'{helpers.normalize_whitespace(f'{scope_keywords} {term}')}'" for term in matched_terms)
+        helpers.merge_candidate(
+            listing.candidates_by_url,
+            Candidate(
+                employer=source.source,
+                title=title,
+                url=build_phenom_job_url(source.url, job_id, title),
+                posting_id=job_id,
+                source_url=source.url,
+                location=location,
+                matched_terms=matched_terms,
+                notes=f"Enumerated through Phenom search-results HTML for {evidence}",
+            ),
+        )
+
+
+def merge_phenom_candidates(listings: list[PhenomListing]) -> dict[str, Candidate]:
+    merged: dict[str, Candidate] = {}
+    for listing in listings:
+        for candidate in listing.candidates_by_url.values():
+            helpers.merge_candidate(merged, candidate)
+    # An untitled row gets its own URL, so drop it when the same job also matched with a title.
+    titled_ids = {candidate.posting_id for candidate in merged.values() if candidate.title != UNTITLED}
+    return {
+        url: candidate
+        for url, candidate in merged.items()
+        if candidate.title != UNTITLED or candidate.posting_id not in titled_ids
+    }
 
 
 def read_phenom_listing(
-    source_url: str,
+    source: SourceConfig,
+    terms: list[str],
     keywords: str,
     timeout_seconds: int,
     *,
@@ -276,20 +338,23 @@ def read_phenom_listing(
     """Read one search until it yields its reported total of distinct jobs.
 
     Each pass requests at most ``max_pages`` pages. A pass that ends short is
-    repeated while ``passes`` allow, keeping what earlier passes found.
+    repeated while ``passes`` allow, keeping what earlier passes found. A job
+    replaced by another between requests can go unnoticed, as with any paging by
+    offset.
     """
     listing = PhenomListing(keywords)
+    identities: set[tuple[str, str]] = set()
     had_unusable_rows = False
     total_disproved = False
     for _ in range(passes):
         offset = 0
-        pass_ids: set[str] = set()
+        pass_identities: set[tuple[str, str]] = set()
         unusable_rows = False
         listing.problem = "capped"
         for _ in range(max_pages):
             try:
                 html = http.fetch_text(
-                    build_phenom_search_url(source_url, keywords, offset, page_size), timeout_seconds
+                    build_phenom_search_url(source.url, keywords, offset, page_size), timeout_seconds
                 )
             except Exception:
                 listing.problem = "errored"
@@ -300,26 +365,29 @@ def read_phenom_listing(
                 return listing
             rows, total = page
             listing.pages += 1
-            listing.rows.extend(row for row in rows if isinstance(row, dict))
+            match_phenom_rows(source, terms, rows, listing)
             offset += len(rows)
-            page_ids = {phenom_row_identity(row) for row in rows}
-            if "" in page_ids:
+            page_identities = {phenom_row_identity(row) for row in rows}
+            if None in page_identities:
                 unusable_rows = True
-                page_ids.remove("")
-            repeated = page_ids <= pass_ids
-            pass_ids |= page_ids
-            listing.distinct_ids |= page_ids
+                page_identities.remove(None)
+            repeated = page_identities <= pass_identities
+            pass_identities |= page_identities
+            identities |= page_identities
+            listing.distinct_jobs = count_phenom_jobs(identities)
             if total is not None:
                 # The board can change while it is read, so keep the largest total.
                 listing.total = max(listing.total or 0, total)
 
             # A total below the jobs read in one pass is wrong and proves nothing.
-            total_disproved = total_disproved or (listing.total is not None and len(pass_ids) > listing.total)
+            total_disproved = total_disproved or (
+                listing.total is not None and count_phenom_jobs(pass_identities) > listing.total
+            )
             total_usable = listing.total is not None and not total_disproved
             read_to_end = total_usable and offset >= listing.total
             if (
                 total_usable
-                and len(listing.distinct_ids) >= listing.total
+                and listing.distinct_jobs >= listing.total
                 and not unusable_rows
                 and (read_to_end or not had_unusable_rows)
             ):
@@ -364,49 +432,10 @@ def phenom_search_limitations(searches: list[PhenomListing]) -> list[str]:
     return limitations
 
 
-def match_phenom_rows(
-    source: SourceConfig, terms: list[str], listings: list[tuple[str, PhenomListing]]
-) -> tuple[dict[str, Candidate], set[str]]:
-    """Match every listed row, so any occurrence of a job can supply the evidence."""
-    scope_keywords = phenom_url_keywords(source.url)
-    candidates_by_url: dict[str, Candidate] = {}
-    rows = [
-        (phenom_row_id(row, "jobId", "reqId", "jobSeqNo"), phenom_row_id(row, "title"), row, label)
-        for label, listing in listings
-        for row in listing.rows
-    ]
-    titled_ids = {job_id for job_id, title, _, _ in rows if title}
-    for job_id, title, row, label in rows:
-        # An untitled row would get its own URL, so prefer a titled row of the same job.
-        if not job_id or (not title and job_id in titled_ids):
-            continue
-        title = title or "unknown"
-        location = phenom_job_location(row)
-        searchable_text = phenom_job_searchable_text(row, title, location)
-        if scope_keywords and not helpers.match_terms(searchable_text, [scope_keywords]):
-            continue
-        matched_terms = sorted(set(helpers.match_terms(searchable_text, terms)))
-        if not matched_terms:
-            continue
-        helpers.merge_candidate(
-            candidates_by_url,
-            Candidate(
-                employer=source.source,
-                title=title,
-                url=build_phenom_job_url(source.url, job_id, title),
-                posting_id=job_id,
-                source_url=source.url,
-                location=location,
-                matched_terms=matched_terms,
-                notes=f"Enumerated through Phenom search-results HTML for {label}",
-            ),
-        )
-    return candidates_by_url, {job_id for job_id, _, _, _ in rows if job_id}
-
-
 def discover_phenom_html(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     board = read_phenom_listing(
-        source.url,
+        source,
+        terms,
         "",
         timeout_seconds,
         page_size=PHENOM_BOARD_PAGE_SIZE,
@@ -414,13 +443,14 @@ def discover_phenom_html(source: SourceConfig, terms: list[str], timeout_seconds
         passes=2,
     )
     searches: list[PhenomListing] = []
-    if board.problem or not board.distinct_ids:
+    if board.problem or not board.distinct_jobs:
         scope_keywords = phenom_url_keywords(source.url)
-        # A board that fails may be rejecting the page size, so search with its default.
-        page_size = None if board.problem in {"errored", "unreadable"} else PHENOM_BOARD_PAGE_SIZE
+        # A board that yields nothing may be refusing the page size, so search with its default.
+        page_size = PHENOM_BOARD_PAGE_SIZE if board.distinct_jobs else None
         searches = [
             read_phenom_listing(
-                source.url,
+                source,
+                terms,
                 helpers.normalize_whitespace(f"{scope_keywords} {term}"),
                 timeout_seconds,
                 page_size=page_size,
@@ -429,15 +459,22 @@ def discover_phenom_html(source: SourceConfig, terms: list[str], timeout_seconds
             for term in terms
         ]
 
-    listings = [("the whole board", board), *((f"'{search.keywords}'", search) for search in searches)]
-    candidates_by_url, seen_ids = match_phenom_rows(source, terms, listings)
+    listings = [board, *searches]
     limitations = phenom_search_limitations(searches)
+    if searches:
+        found_ids = set().union(*(search.job_ids for search in searches))
+        omitted = {candidate.posting_id for candidate in board.candidates_by_url.values()} - found_ids
+        if omitted:
+            # Searches that miss a known match may miss others the board listing did not reach.
+            limitations.append(f"Phenom term searches left out {len(omitted)} matched roles the board listing showed")
+    candidates_by_url = merge_phenom_candidates(listings)
     direct_job_pages_opened, details_left = enrich_phenom_candidate_details(candidates_by_url, timeout_seconds, limitations)
     status = "partial" if limitations else "complete"
     if details_left:
         # The jobs themselves were listed, so this does not make the coverage partial.
         limitations.append(
-            f"Phenom detail fetch limit reached; {details_left} of {len(candidates_by_url)} matched roles not opened"
+            f"Phenom detail fetch limit reached; {details_left} of {len(candidates_by_url)} matched roles "
+            "left to the shared description step"
         )
 
     board_label = f"whole board ({board.problem})" if board.problem else "whole board"
@@ -449,13 +486,13 @@ def discover_phenom_html(source: SourceConfig, terms: list[str], timeout_seconds
         last_checked=source.last_checked,
         due_today=False,
         status=status,
-        listing_pages_scanned=sum(listing.pages for _, listing in listings),
+        listing_pages_scanned=sum(listing.pages for listing in listings),
         search_terms_tried=terms,
         result_pages_scanned=", ".join(
             [board.summary(board_label), *(search.summary(search.keywords) for search in searches)]
         ),
         direct_job_pages_opened=direct_job_pages_opened,
-        enumerated_jobs=len(seen_ids),
+        enumerated_jobs=len(set().union(*(listing.job_ids for listing in listings))),
         matched_jobs=len(candidates_by_url),
         limitations=limitations,
         candidates=list(candidates_by_url.values()),
