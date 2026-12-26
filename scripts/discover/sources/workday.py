@@ -209,14 +209,26 @@ def is_temporary_workday_error(exc: Exception) -> bool:
     return not (isinstance(exc, HTTPError) and exc.code in {404, 410})
 
 
+def workday_text(posting: dict, key: str) -> str:
+    return (posting.get(key) or "").strip()
+
+
 def is_readable_workday_posting(posting: object) -> bool:
-    return isinstance(posting, dict) and all(
-        isinstance(posting.get(key) or "", str) for key in ("title", "externalPath", "locationsText", "postedOn")
+    """Whether the row holds enough of a job to look for a match in it."""
+    return (
+        isinstance(posting, dict)
+        and all(isinstance(posting.get(key) or "", str) for key in ("title", "externalPath", "locationsText", "postedOn"))
+        and bool(workday_posting_id(posting))
     )
 
 
+def is_complete_workday_posting(posting: object) -> bool:
+    """Whether the row can count as a listed job; without a title or path a match could go unseen."""
+    return is_readable_workday_posting(posting) and all(workday_text(posting, key) for key in ("title", "externalPath"))
+
+
 def workday_posting_id(posting: dict) -> str:
-    return posting.get("externalPath") or posting.get("title") or "unknown"
+    return workday_text(posting, "externalPath") or workday_text(posting, "title")
 
 
 @dataclass
@@ -257,6 +269,17 @@ class WorkdayListing:
     def mark_failed(self, offset: int, error: str) -> None:
         self.failed.append(offset)
         self.error = error
+
+    def queue_pages_after(self, offset: int, total: int, full_page: bool) -> None:
+        """Queue every later page once the total is known, or just the next one after a full page without a total."""
+        if self.total:
+            return
+        self.total = total
+        next_offset = offset + WORKDAY_RESULTS_PAGE_SIZE
+        if total:
+            self.pending.extend(range(next_offset, total, WORKDAY_RESULTS_PAGE_SIZE))
+        elif full_page:
+            self.pending.append(next_offset)
 
 
 class WorkdayBoardScan:
@@ -379,13 +402,18 @@ class WorkdayBoardScan:
         for posting in readable:
             self._keep_posting(posting, listing.query)
         # Reject an unusable page before it changes the listing, so that a retry starts clean.
-        if len(readable) < len(postings):
+        total_is_valid = reported_total is None or (type(reported_total) is int and reported_total >= 0)
+        full_page = len(postings) == WORKDAY_RESULTS_PAGE_SIZE
+        if not all(is_complete_workday_posting(posting) for posting in postings):
             listing.mark_unusable(offset, "page with unreadable job postings")
             if has_new_jobs:
                 # The listing still brings jobs, so go on with its next pages.
                 listing.unusable_in_a_row = 0
+            if offset in listing.retried and total_is_valid:
+                # The page will not get better; it stays failed, but must not hide the pages after it.
+                listing.queue_pages_after(offset, reported_total or 0, full_page)
             return
-        if reported_total is not None and (type(reported_total) is not int or reported_total < 0):
+        if not total_is_valid:
             listing.mark_unusable(offset, "malformed listing response")
             return
         # Workday only reports the total on the first page.
@@ -398,14 +426,11 @@ class WorkdayBoardScan:
         listing.total_missing = listing.total_missing or (reported_total is None and not total)
         if not postings:
             return
-        if not listing.total:
-            listing.total = total
-            listing.pending.extend(range(offset + WORKDAY_RESULTS_PAGE_SIZE, total, WORKDAY_RESULTS_PAGE_SIZE))
-        signature = ",".join(posting.get("externalPath") or posting.get("title") or "" for posting in postings)
+        listing.queue_pages_after(offset, total, full_page)
+        signature = ",".join(workday_posting_id(posting) for posting in postings)
         page_ids = {workday_posting_id(posting) for posting in postings}
-        full_page = len(postings) == WORKDAY_RESULTS_PAGE_SIZE
         nothing_new = not total and full_page and page_ids <= listing.ids
-        if not signature or signature in listing.page_signatures or nothing_new:
+        if signature in listing.page_signatures or nothing_new:
             # The host ignores the offset, so further pages would repeat too.
             listing.pending.clear()
             if not total:
@@ -416,8 +441,6 @@ class WorkdayBoardScan:
         listing.pages += 1
         self.pages += 1
         listing.ids |= page_ids
-        if not total and full_page:
-            listing.pending.append(offset + len(postings))
 
     def _keep_posting(self, posting: dict, query: str) -> None:
         """Keep each differing row of a job, since any of them can hold the matching text."""
@@ -480,6 +503,25 @@ def workday_listing_limitations(listings: list[WorkdayListing], stop_reason: str
     return limitations
 
 
+def merge_corrected_workday_rows(
+    postings: dict[str, list[tuple[dict, str]]],
+) -> dict[str, list[tuple[dict, str]]]:
+    """Use the complete row of a job for one that first came without its title or path, so it is reported once."""
+    complete = [row for row, _ in chain.from_iterable(postings.values()) if is_complete_workday_posting(row)]
+    titles = {workday_text(row, "externalPath"): row["title"] for row in complete}
+    with_path = {(workday_text(row, "title"), workday_text(row, "locationsText")) for row in complete}
+    merged: dict[str, list[tuple[dict, str]]] = {}
+    for posting_id, rows in postings.items():
+        for row, query in rows:
+            if not workday_text(row, "externalPath"):
+                if (posting_id, workday_text(row, "locationsText")) in with_path:
+                    continue
+            elif not workday_text(row, "title"):
+                row = row | {"title": titles.get(posting_id)}
+            merged.setdefault(posting_id, []).append((row, query))
+    return merged
+
+
 def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     parsed_source = urlparse(source.url)
     if "myworkdayjobs.com" not in parsed_source.netloc:
@@ -494,11 +536,12 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
     listings = scan_workday_board(scan, terms)
     limitations = workday_listing_limitations(listings, scan.stop_reason)
 
+    postings = merge_corrected_workday_rows(scan.postings)
     candidates_by_url: dict[str, Candidate] = {}
     external_paths_by_url: dict[str, str] = {}
-    for posting, query in chain.from_iterable(scan.postings.values()):
-        external_path = posting.get("externalPath") or ""
-        title = posting.get("title") or "unknown"
+    for posting, query in chain.from_iterable(postings.values()):
+        external_path = workday_text(posting, "externalPath")
+        title = workday_text(posting, "title") or "unknown"
         absolute_url = build_workday_job_url(source.url, external_path)
         location = posting.get("locationsText") or "unknown"
         searchable_text = " ".join(
@@ -569,7 +612,7 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
         search_terms_tried=tried_terms,
         result_pages_scanned=", ".join(f"{listing.label}={listing.pages}p/{listing.total}" for listing in listings) or "none",
         direct_job_pages_opened=direct_job_pages_opened,
-        enumerated_jobs=len(scan.postings),
+        enumerated_jobs=len(postings),
         matched_jobs=len(candidates_by_url),
         limitations=limitations,
         candidates=list(candidates_by_url.values()),
