@@ -345,7 +345,7 @@ MODE_DETAILS = {
     "workday_api": {
         "url_shape": "`https://<tenant>.wd<region>.myworkdayjobs.com/<site>`",
         "filters": "none",
-        "limitations": "Supports standard Workday candidate API search; source URL must expose a compatible Workday host.",
+        "limitations": "Supports standard Workday candidate API search; source URL must expose a compatible Workday host. Lists the whole board once when that takes at most 3 pages per configured term (up to 50 pages), otherwise searches per term. Workday's bot protection can refuse requests with HTTP 429; the scan honors `Retry-After` and waits at most 120 seconds in total. Failed pages, including those with a job row that lacks a title or link, are retried once at the end, 5 failures in a row pause the scan, which ends if the pause did not help, and missing pages are reported as `partial`.",
     },
     "yc_jobs_board": {
         "url_shape": "`https://www.ycombinator.com/jobs/role/<role>`",

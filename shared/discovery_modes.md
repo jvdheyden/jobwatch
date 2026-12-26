@@ -666,7 +666,7 @@ New source support should usually add or extend one of these provider modules ra
 - Supported filters/options: none
 - Contract fixtures: `tests/fixtures/sources/workday_api/`
 - Requirements: none
-- Known limitations: Supports standard Workday candidate API search; source URL must expose a compatible Workday host.
+- Known limitations: Supports standard Workday candidate API search; source URL must expose a compatible Workday host. Lists the whole board once when that takes at most 3 pages per configured term (up to 50 pages), otherwise searches per term. Workday's bot protection can refuse requests with HTTP 429; the scan honors `Retry-After` and waits at most 120 seconds in total. Failed pages, including those with a job row that lacks a title or link, are retried once at the end, 5 failures in a row pause the scan, which ends if the pause did not help, and missing pages are reported as `partial`.
 
 ### `yc_jobs_board`
 
