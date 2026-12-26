@@ -14,6 +14,9 @@ from pathlib import Path
 ROOT = Path(os.environ.get("JOB_AGENT_ROOT", Path(__file__).resolve().parents[1]))
 
 sys.path.insert(0, str(ROOT / "scripts"))
+from discover.constants import DEFAULT_TIMEOUT_SECONDS
+from source_quality import DEFAULT_REVIEW_TIMEOUT_SECONDS
+
 try:
     from integrate_next_source import select_next_source, _integration_state, _priority
     from source_config import load_source_state, load_sources_config
@@ -28,7 +31,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=int, help="Start at most N eligible queued sources")
     parser.add_argument("--all-eligible", action="store_true", help="Start all currently eligible queued sources")
     parser.add_argument("--today", help="Pass through date to integrate_next_source.py")
-    parser.add_argument("--timeout-seconds", type=int, help="Pass through timeout to integrate_next_source.py")
+    parser.add_argument(
+        "--timeout-seconds",
+        type=int,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help="Network timeout in seconds for discovery and evaluation requests (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--reviewer-timeout-seconds",
+        type=int,
+        default=DEFAULT_REVIEW_TIMEOUT_SECONDS,
+        help="Timeout in seconds for the LLM reviewer subprocess (default: %(default)s)",
+    )
     parser.add_argument("--max-attempts", type=int, help="Pass through max attempts to integrate_next_source.py")
     parser.add_argument("--reviewer", default="auto", help="LLM reviewer mode")
     return parser
@@ -132,11 +146,11 @@ def main() -> int:
             "--track", args.track,
             "--source", source_id,
             "--reviewer", args.reviewer,
+            "--timeout-seconds", str(args.timeout_seconds),
+            "--reviewer-timeout-seconds", str(args.reviewer_timeout_seconds),
         ]
         if args.today:
             command.extend(["--today", args.today])
-        if args.timeout_seconds:
-            command.extend(["--timeout-seconds", str(args.timeout_seconds)])
         if args.max_attempts:
             command.extend(["--max-attempts", str(args.max_attempts)])
         

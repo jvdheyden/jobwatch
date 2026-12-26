@@ -109,6 +109,11 @@ live canary check through the existing quality workflow:
 ./.venv/bin/python scripts/eval_source_quality.py --track <track> --source "<Source Name>" --today YYYY-MM-DD --canary-title "<Expected Title>" --canary-url "<Official vacancy URL>"
 ```
 
+In the evaluator, `--timeout-seconds` sets the per-request network timeout for
+canary checks and page fetches, including reviewer context samples. It now
+defaults to 20 seconds. Use `--reviewer-timeout-seconds` to set the LLM reviewer
+subprocess timeout, which defaults to 120 seconds.
+
 If the evaluator reports `integration_needed`, use the generated source integration ticket to
 make the narrowest provider fix and add a focused regression test.
 

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_provider import resolve_agent_bin, resolve_agent_provider
+from discover.constants import DEFAULT_TIMEOUT_SECONDS
 from runtime_env import RuntimeEnvError, apply_runtime_env
 from source_quality import (
     DEFAULT_REVIEW_TIMEOUT_SECONDS,
@@ -68,8 +69,14 @@ def main() -> int:
     parser.add_argument(
         "--timeout-seconds",
         type=int,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help="Network timeout in seconds for canary checks and evaluation page fetches (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--reviewer-timeout-seconds",
+        type=int,
         default=DEFAULT_REVIEW_TIMEOUT_SECONDS,
-        help="Timeout for reviewer/raw page fetches",
+        help="Timeout in seconds for the LLM reviewer subprocess (default: %(default)s)",
     )
     parser.add_argument("--canary-expires-on", help="Canary review deadline; past deadlines trigger independent rechecking, not assumed closure")
     parser.add_argument("--min-candidates", type=int, help="Independently reviewed candidate floor for this configured search")
@@ -163,6 +170,7 @@ def main() -> int:
                 canary_url=args.canary_url,
                 reviewer_bin=reviewer_bin,
                 timeout_seconds=args.timeout_seconds,
+                reviewer_timeout_seconds=args.reviewer_timeout_seconds,
                 provider=reviewer_provider,
                 ambiguous_description_urls=deterministic["description_coverage"]["ambiguous_urls"],
             )

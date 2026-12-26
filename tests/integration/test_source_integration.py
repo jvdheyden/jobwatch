@@ -4,8 +4,12 @@ import json
 import os
 import source_integration
 import subprocess
+import sys
 import time
+from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -1095,3 +1099,75 @@ PROVIDER
     )
     if not keep_flagged:
         assert summary["attempts"][-1]["error"].endswith(flagged["url"])
+
+
+@pytest.mark.parametrize(("coding_flags", "elapsed", "coding_error", "idle_seconds", "use_defaults"), [
+    ([], 0, "", 90, True),
+    ([], 0, "", 90, False),
+    ([], 90, "went idle after 90s", 90, False),
+    ([], 600, "timed out after 600s", 90, False),
+    (["--integration-timeout-seconds", "900", "--idle-timeout-seconds", "180"],
+     900, "timed out after 900s", 180, False),
+])
+def test_direct_integration_keeps_coding_timeouts_independent(
+    tmp_path, monkeypatch, coding_flags, elapsed, coding_error, idle_seconds, use_defaults,
+):
+    monkeypatch.setattr(source_integration, "WORK_ROOT", tmp_path)
+    monkeypatch.setenv("JOB_AGENT_ROOT", str(tmp_path))
+    monkeypatch.setattr(source_integration, "apply_runtime_env", lambda **_: None)
+    monkeypatch.setattr(source_integration, "time", SimpleNamespace(
+        monotonic=Mock(side_effect=[0, elapsed, elapsed]), sleep=Mock(),
+    ))
+    summary = tmp_path / "summary.json"
+    eval_output = tmp_path / "eval.json"
+    timeout_flags = [] if use_defaults else ["--timeout-seconds", "7", "--reviewer-timeout-seconds", "45"]
+    network_seconds, reviewer_seconds = ("7", "45") if timeout_flags else ("20", "120")
+    eval_payloads = iter([
+        {
+            "final_status": "integration_needed",
+            "integration_ticket": {"suggested_strategy": "dedicated_provider_logic"},
+            "deterministic": {"description_coverage": {"affected_postings": []}},
+        },
+        {"final_status": "pass"},
+    ])
+    commands = []
+
+    def fake_run(command, **kwargs):
+        script = Path(command[1]).name
+        commands.append(script)
+        assert "timeout" not in kwargs
+        assert command[command.index("--timeout-seconds") + 1] == network_seconds
+        if script == "eval_source_quality.py":
+            assert command[command.index("--reviewer-timeout-seconds") + 1] == reviewer_seconds
+            eval_output.write_text(json.dumps(next(eval_payloads)))
+        else:
+            assert script == "discover_jobs.py"
+            assert "--reviewer-timeout-seconds" not in command
+            output = Path(command[command.index("--output") + 1])
+            write_example_artifact(output)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    process = Mock(pid=1234, stdin=StringIO(), returncode=-15 if coding_error else 0)
+    process.poll.return_value = None if coding_error else 0
+    monkeypatch.setattr(source_integration.subprocess, "Popen", Mock(return_value=process))
+    monkeypatch.setattr(source_integration.subprocess, "run", fake_run)
+    artifact = tmp_path / "discovery.json"
+    write_example_artifact(artifact)
+    monkeypatch.setattr(sys, "argv", [
+        "source_integration.py", "--track", "test", "--source", "Example Source", "--today", "2026-04-02",
+        "--artifact-path", str(artifact), "--eval-output", str(eval_output), "--summary-output", str(summary),
+        "--coder-bin", "/bin/bash", "--max-attempts", "1", *timeout_flags, *coding_flags,
+    ])
+
+    result = source_integration.main()
+    attempt = json.loads(summary.read_text())["attempts"][0]
+    assert attempt["coding_idle_timeout_seconds"] == idle_seconds
+    if coding_error:
+        assert result == 1
+        assert coding_error in attempt["coding_error"]
+        assert commands == ["eval_source_quality.py"]
+        process.terminate.assert_called_once()
+    else:
+        assert result == 0
+        assert commands == ["eval_source_quality.py", "discover_jobs.py", "eval_source_quality.py"]
+        process.terminate.assert_not_called()
