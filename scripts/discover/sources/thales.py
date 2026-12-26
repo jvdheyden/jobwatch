@@ -234,7 +234,18 @@ def thales_detail_text(content: str) -> str:
     return "\n".join(helpers.extract_visible_text_lines_from_html(content))
 
 
+THALES_CLOSED_MESSAGE = "the job you are trying to apply for is no longer available"
+
+
 def thales_description(content: str) -> str:
+    job_posting = _thales_json_ld_jobposting(content)
+    description = job_posting.get("description")
+    if isinstance(description, str) and description.strip():
+        return helpers.normalize_whitespace(thales_detail_text(content))
+    # Active vacancy pages can also include the closed-page template, so only
+    # use it when the real job body is absent.
+    if THALES_CLOSED_MESSAGE in content.lower():
+        return ""
     # The careers site puts a rotating CSRF token in a hidden div after the page.
     return helpers.visible_text_from_html(THALES_PAGE_TOKEN_RE.sub("", content))
 
@@ -314,7 +325,7 @@ def extract_thales_detail_sections(content: str) -> dict[str, str]:
 
 def apply_thales_detail_text(candidate: Candidate, content: str, terms: list[str]) -> bool:
     sections = extract_thales_detail_sections(content)
-    detail_text = " ".join(part for part in sections.values() if part)
+    detail_text = " ".join(part for part in sections.values() if part) or thales_description(content)
     original_notes = candidate.notes
     original_terms = list(candidate.matched_terms)
     if detail_text:
@@ -343,16 +354,22 @@ def enrich_thales_candidate_details(
     direct_job_pages_opened = 0
     failed_urls: list[str] = []
     missing_detail_urls: list[str] = []
-    for candidate in candidates_by_url.values():
+    for candidate in list(candidates_by_url.values()):
         try:
             detail_html = http.fetch_text(candidate.url, timeout_seconds)
         except Exception:
             failed_urls.append(candidate.url)
             continue
         direct_job_pages_opened += 1
-        if not apply_thales_detail_text(candidate, detail_html, terms):
-            missing_detail_urls.append(candidate.url)
-        helpers.set_candidate_description(candidate, thales_description(detail_html))
+        description = thales_description(detail_html)
+        if not description:
+            if THALES_CLOSED_MESSAGE in detail_html.lower():
+                del candidates_by_url[candidate.url]
+            else:
+                missing_detail_urls.append(candidate.url)
+            continue
+        apply_thales_detail_text(candidate, detail_html, terms)
+        helpers.set_candidate_description(candidate, description)
 
     if failed_urls:
         limitations.append(f"Thales detail page fetch errored for {len(failed_urls)} matched roles")
