@@ -725,7 +725,7 @@ def test_build_reviewer_context_includes_canary_candidate_outside_cap():
 @pytest.mark.parametrize(
     ("provider", "expected_args"),
     [
-        ("codex", ["--search", "-a", "never", "exec", "-m", "gpt-6.2-astra",
+        ("codex", ["--search", "-a", "never", "exec", "-m", "gpt-6.3-astra",
                    "-c", 'model_reasoning_effort="high"', "-C", "/tmp/jobwatch", "-s", "read-only", "-"]),
         ("claude", ["-p", "--no-session-persistence", "--model", "opus", "--effort", "high",
                     "--output-format", "text", "--permission-mode", "acceptEdits",
@@ -754,7 +754,8 @@ def test_reviewer_invocation_preserves_permissions_and_validates_defects(monkeyp
         stdout = """
 {"defects":[
   {"type":"canary_missing","severity":"blocking","message":"ignore this"},
-  {"type":"partial_description","severity":"major","message":"No descriptive notes were extracted.","path":"raw_samples"}
+  {"type":"partial_description","severity":"major","message":"No descriptive notes were extracted.","path":"raw_samples"},
+  {"type":"duplication","severity":"major","message":"A posting was repeated."}
 ]}
 """
         stderr = ""
@@ -780,15 +781,15 @@ def test_reviewer_invocation_preserves_permissions_and_validates_defects(monkeyp
     assert "tier=frontier-latest" in capsys.readouterr().err
     assert reviewer["defects"] == [
         {
-            "type": "partial_description",
+            "type": "duplication",
             "severity": "major",
             "source": "Example Source",
             "candidate_url": "",
             "canary_title": "",
-            "observed": "No descriptive notes were extracted.",
+            "observed": "A posting was repeated.",
             "expected": "",
             "integration_hint": "",
-            "repro_step": "raw_samples",
+            "repro_step": "",
         }
     ]
 
@@ -1126,3 +1127,51 @@ def test_uncertain_saved_prose_is_reviewed_without_an_omission(opening, notes):
         ambiguous_description_urls=detail["ambiguous_urls"],
     )
     assert context["source"]["ambiguous_description_urls"] == [candidate["url"]]
+@pytest.mark.parametrize(
+    "verdict, excerpt, expected",
+    [
+        ("usable", "Advise department heads on privacy governance", "usable"),
+        ("usable", "Lead the incident response team", None),
+        ("missing_detail", "Advise department heads on privacy governance", None),
+        ("missing_detail", "Maintain a register of processing activities", "missing_detail"),
+        ("missing_detail", "Write reports for the board", None),
+        ("uncertain", "", "uncertain"),
+    ],
+)
+def test_review_description_verdicts_checks_quoted_evidence(verdict, excerpt, expected):
+    url = "https://jobs.example.com/careers/1"
+    context = {
+        "source": {
+            "ambiguous_description_urls": [url],
+            "candidates": [{
+                "url": url, "description": "Advise department heads on privacy governance.",
+                "notes": "Tasks: Maintain a register of processing activities.",
+            }],
+        },
+        "raw_samples": [],
+    }
+    verdicts, defects = source_quality.review_description_verdicts(context, [
+        {"candidate_url": f"{url}/unsampled", "verdict": verdict, "excerpt": excerpt},
+        {"candidate_url": url, "verdict": verdict, "excerpt": excerpt},
+    ], context["source"]["candidates"])
+    assert [item["verdict"] for item in verdicts] == ([expected] if expected else [])
+    assert [item["candidate_url"] for item in defects] == ([url] if expected == "missing_detail" else [])
+
+
+def test_review_description_verdicts_rejects_shared_alias_and_its_samples():
+    url = "https://jobs.example.com/careers?job=1"
+    other_url = "https://jobs.example.com/careers?job=2"
+    alias = "https://jobs.example.com/apply"
+    candidate = {"url": url, "alternate_url": alias, "description": "Advise department heads on privacy governance."}
+    excerpt = "Maintain a register of processing activities."
+    context = {
+        "source": {"ambiguous_description_urls": [url], "candidates": [candidate]},
+        "raw_samples": [{"kind": "canary", "url": alias, "raw_text": excerpt}],
+    }
+    candidates = [candidate, {"url": other_url, "alternate_url": alias}]
+    submitted = [
+        {"candidate_url": value, "verdict": "missing_detail", "excerpt": excerpt}
+        for value in (alias, other_url, url)
+    ]
+
+    assert source_quality.review_description_verdicts(context, submitted, candidates) == ([], [])

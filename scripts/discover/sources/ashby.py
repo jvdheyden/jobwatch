@@ -10,10 +10,11 @@ Expected source URL shape:
 
 from __future__ import annotations
 
+from urllib.error import HTTPError
 from urllib.parse import unquote, urlparse
 
 from discover import helpers, http
-from discover.core import Candidate, Coverage, SourceConfig
+from discover.core import Candidate, Coverage, SourceConfig, failed_coverage
 from discover.registry import SourceAdapter
 
 
@@ -185,7 +186,17 @@ def build_ashby_detail_note_parts(sections: dict[str, str], compensation_tier_su
     return parts
 
 
-def fetch_ashby_job_detail(board_slug: str, job_posting_id: str, source_url: str, timeout_seconds: int) -> dict:
+def _ashby_data(response: object) -> tuple[dict, bool]:
+    has_errors = isinstance(response, dict) and bool(response.get("errors"))
+    data = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(data, dict):
+        if has_errors:
+            raise ValueError("Ashby returned GraphQL errors without usable data")
+        raise ValueError("Ashby response is missing its data object")
+    return data, has_errors
+
+
+def fetch_ashby_job_detail(board_slug: str, job_posting_id: str, source_url: str, timeout_seconds: int) -> tuple[dict, bool]:
     endpoint = "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobPosting"
     payload = {
         "operationName": "ApiJobPosting",
@@ -196,10 +207,11 @@ def fetch_ashby_job_detail(board_slug: str, job_posting_id: str, source_url: str
         "query": ASHBY_JOB_POSTING_QUERY,
     }
     response = http.post_json(endpoint, payload, timeout_seconds, headers={"Referer": source_url})
-    if not isinstance(response, dict):
-        return {}
-    posting = response.get("data", {}).get("jobPosting")
-    return posting if isinstance(posting, dict) else {}
+    data, has_errors = _ashby_data(response)
+    posting = data.get("jobPosting")
+    if not isinstance(posting, dict):
+        raise ValueError("Ashby detail returned no jobPosting record")
+    return posting, has_errors
 
 
 def discover_ashby_api(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
@@ -211,20 +223,45 @@ def discover_ashby_api(source: SourceConfig, terms: list[str], timeout_seconds: 
         "query": ASHBY_JOB_BOARD_QUERY,
     }
     response = http.post_json(endpoint, payload, timeout_seconds, headers={"Referer": source.url})
-    job_board = response.get("data", {}).get("jobBoard", {}) if isinstance(response, dict) else {}
-    postings = job_board.get("jobPostings", [])
+    try:
+        data, has_errors = _ashby_data(response)
+        job_board = data.get("jobBoard")
+    except ValueError as exc:
+        return failed_coverage(source, terms, str(exc))
+    if not isinstance(job_board, dict):
+        return failed_coverage(source, terms, "Ashby returned no jobBoard record for the configured board")
+    postings = job_board.get("jobPostings")
+    if not isinstance(postings, list):
+        return failed_coverage(source, terms, "Ashby board response is missing its jobPostings list")
+
+    limitations: list[str] = []
+    if has_errors:
+        limitations.append("Ashby board response contained GraphQL field errors")
+    raw_teams = job_board.get("teams")
+    if not isinstance(raw_teams, list):
+        raw_teams = []
     teams = {
         team.get("id"): team.get("externalName") or team.get("name") or ""
-        for team in job_board.get("teams", [])
-        if team.get("id")
+        for team in raw_teams
+        if isinstance(team, dict) and team.get("id")
     }
     candidates_by_url: dict[str, Candidate] = {}
     posting_ids_by_url: dict[str, str] = {}
     compensation_summary_by_url: dict[str, str] = {}
+    base_url = urlparse(source.url)._replace(query="", fragment="").geturl().rstrip("/")
+    malformed_postings = 0
     for posting in postings:
+        posting_id = posting.get("id") if isinstance(posting, dict) else None
+        if not isinstance(posting_id, str) or not posting_id:
+            malformed_postings += 1
+            continue
         title = posting.get("title") or "unknown"
         primary_location = posting.get("locationName") or "unknown"
-        secondary_locations = [item.get("locationName") or "" for item in posting.get("secondaryLocations") or []]
+        secondary_locations = [
+            item.get("locationName") or ""
+            for item in posting.get("secondaryLocations") or []
+            if isinstance(item, dict)
+        ]
         location = "; ".join(part for part in [primary_location, *secondary_locations] if part) or "unknown"
         team_name = teams.get(posting.get("teamId"), "")
         compensation_summary = posting.get("compensationTierSummary") or ""
@@ -243,8 +280,7 @@ def discover_ashby_api(source: SourceConfig, terms: list[str], timeout_seconds: 
         matched_terms = sorted(set(helpers.match_terms(searchable_text, terms)))
         if not matched_terms:
             continue
-        posting_id = posting.get("id") or ""
-        candidate_url = f"{source.url.rstrip('/')}/{posting_id}"
+        candidate_url = f"{base_url}/{posting_id}"
         helpers.merge_candidate(
             candidates_by_url,
             Candidate(
@@ -264,17 +300,23 @@ def discover_ashby_api(source: SourceConfig, terms: list[str], timeout_seconds: 
         if compensation_summary:
             compensation_summary_by_url[candidate_url] = compensation_summary
 
-    limitations: list[str] = []
+    if malformed_postings:
+        limitations.append(f"Ashby returned {malformed_postings} malformed posting record(s)")
     direct_job_pages_opened = 0
     for candidate_url, posting_id in posting_ids_by_url.items():
         candidate = candidates_by_url.get(candidate_url)
         if candidate is None:
             continue
         try:
-            posting_detail = fetch_ashby_job_detail(board_slug, posting_id, source.url, timeout_seconds)
-        except Exception:
-            limitations.append(f"Detail fetch failed for {candidate_url}")
+            posting_detail, detail_has_errors = fetch_ashby_job_detail(board_slug, posting_id, source.url, timeout_seconds)
+        except Exception as exc:
+            detail = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+            if type(exc) is ValueError and str(exc).startswith("Ashby "):
+                detail = str(exc)
+            limitations.append(f"Detail fetch failed for {candidate_url}: {detail}")
             continue
+        if detail_has_errors:
+            limitations.append(f"Ashby detail response contained GraphQL field errors for {candidate_url}")
         direct_job_pages_opened += 1
         description_html = posting_detail.get("descriptionHtml") or ""
         sections = extract_ashby_detail_sections(description_html)
@@ -294,12 +336,12 @@ def discover_ashby_api(source: SourceConfig, terms: list[str], timeout_seconds: 
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="partial" if limitations else "complete",
+        status=("failed" if postings and malformed_postings == len(postings) else "partial") if limitations else "complete",
         listing_pages_scanned=1,
         search_terms_tried=terms,
         result_pages_scanned="local_filter=1",
         direct_job_pages_opened=direct_job_pages_opened,
-        enumerated_jobs=len(postings),
+        enumerated_jobs=len(postings) - malformed_postings,
         matched_jobs=len(candidates_by_url),
         limitations=limitations,
         candidates=list(candidates_by_url.values()),

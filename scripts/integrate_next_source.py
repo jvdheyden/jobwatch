@@ -12,6 +12,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from discover.constants import DEFAULT_TIMEOUT_SECONDS
 from runtime_env import RuntimeEnvError, apply_runtime_env
 from source_config import (
     SourceConfigError,
@@ -53,8 +54,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--timeout-seconds",
         type=int,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help="Network timeout in seconds for discovery and evaluation requests (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--reviewer-timeout-seconds",
+        type=int,
         default=DEFAULT_REVIEW_TIMEOUT_SECONDS,
-        help="Timeout for discovery/evaluation fetches",
+        help="Timeout in seconds for the LLM reviewer subprocess (default: %(default)s)",
     )
     parser.add_argument("--max-attempts", type=int, default=2, help="Maximum coding integration attempts if code is needed")
     return parser
@@ -185,6 +192,7 @@ def run_eval(
     reviewer: str,
     reviewer_bin: str | None,
     timeout_seconds: int,
+    reviewer_timeout_seconds: int,
 ) -> subprocess.CompletedProcess[str]:
     command = [
         resolve_repo_python(),
@@ -203,6 +211,8 @@ def run_eval(
         reviewer,
         "--timeout-seconds",
         str(timeout_seconds),
+        "--reviewer-timeout-seconds",
+        str(reviewer_timeout_seconds),
     ]
     if canary_title:
         command.extend(["--canary-title", canary_title])
@@ -227,6 +237,7 @@ def run_source_integration(
     reviewer_bin: str | None,
     coder_bin: str | None,
     timeout_seconds: int,
+    reviewer_timeout_seconds: int,
     max_attempts: int,
 ) -> subprocess.CompletedProcess[str]:
     command = [
@@ -248,6 +259,8 @@ def run_source_integration(
         reviewer,
         "--timeout-seconds",
         str(timeout_seconds),
+        "--reviewer-timeout-seconds",
+        str(reviewer_timeout_seconds),
         "--max-attempts",
         str(max_attempts),
     ]
@@ -531,6 +544,7 @@ def main() -> int:
         reviewer=args.reviewer,
         reviewer_bin=args.reviewer_bin,
         timeout_seconds=args.timeout_seconds,
+        reviewer_timeout_seconds=args.reviewer_timeout_seconds,
     )
     try:
         eval_payload = read_eval_payload(eval_path)
@@ -664,6 +678,7 @@ def main() -> int:
             reviewer=args.reviewer,
             reviewer_bin=args.reviewer_bin,
             timeout_seconds=args.timeout_seconds,
+            reviewer_timeout_seconds=args.reviewer_timeout_seconds,
         )
         eval_path = tuned_eval_path
         discovery_path = tuned_discovery_path
@@ -718,6 +733,7 @@ def main() -> int:
         reviewer_bin=args.reviewer_bin,
         coder_bin=args.coder_bin,
         timeout_seconds=args.timeout_seconds,
+        reviewer_timeout_seconds=args.reviewer_timeout_seconds,
         max_attempts=args.max_attempts,
     )
     loop_status = "blocked"

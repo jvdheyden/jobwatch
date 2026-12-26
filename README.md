@@ -160,6 +160,16 @@ The setup agent auto-runs the source integration loop on the top 2 `integration_
 
 The script orchestrates `eval_source_quality.py` (deterministic validator plus an LLM reviewer) and dispatches a coding agent against the resulting `integration_ticket`, then rediscovers and re-evaluates. It iterates up to `--max-attempts` and exits at `pass`, `blocked`, or `retry_limit`.
 
+`--timeout-seconds` now applies only to individual network requests and defaults to
+20 seconds, down from 120 seconds. It covers discovery, rediscovery, canary
+availability checks, deterministic validation fetches, and raw page samples for
+the reviewer. `--reviewer-timeout-seconds` defaults to 120 seconds for each LLM
+reviewer subprocess. Both options also work with the queued integration commands
+`start_source_integration.py` and `integrate_next_source.py`.
+
+Each coding attempt has a separate 600-second limit (`--integration-timeout-seconds`)
+and a 90-second limit without output (`--idle-timeout-seconds`).
+
 Successful source integrations land as edits in your working tree. To upstream them, push the branch from your fork and open a PR per [`CONTRIBUTING.md`](./CONTRIBUTING.md). See [`docs/architecture.md`](./docs/architecture.md) for the full source-integration-loop diagram and artifact layout.
 
 

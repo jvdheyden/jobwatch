@@ -4,8 +4,12 @@ import json
 import os
 import source_integration
 import subprocess
+import sys
 import time
+from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -837,7 +841,8 @@ def test_description_loop_reevaluates_provider_edit_and_preserves_floor(
     body = candidate["description"]
     candidate.update(description="", notes=body)
     source["candidates"].append({
-        **candidate, "title": "Systems Engineer", "url": "https://jobs.example.com/jobs/456", "notes": "",
+        **candidate, "title": "Systems Engineer", "url": "https://jobs.example.com/jobs/456",
+        "notes": "Tasks: Develop secure data pipelines for public infrastructure.",
     })
     artifact.write_text(json.dumps(payload))
     provider = write_description_discovery_stub(root, repo_root, artifact)
@@ -887,11 +892,15 @@ fi
     attempts = summary["attempts"]
     assert [attempt["eval_final_status"] for attempt in attempts] == ["integration_needed"] * 3 + ["pass"]
     assert "outside an unusable description" in attempts[1]["integration_ticket_summary"]
-    assert "Reviewed minimum fraction is 1.0" in attempts[2]["integration_ticket_summary"]
+    assert "outside an unusable description" in attempts[2]["integration_ticket_summary"]
     assert "set_candidate_description" in (root / "prompt.txt").read_text()
     [fresh_source] = json.loads(Path(summary["active_artifact_path"]).read_text())["sources"]
     assert [item["url"] for item in fresh_source["candidates"]] == [item["url"] for item in source["candidates"]]
     assert all(item["description"] for item in fresh_source["candidates"])
+    detail_check = next(check for check in summary["final_eval"]["deterministic"]["checks"]
+                        if check["name"] == "detail_coverage")
+    assert detail_check["status"] == "pass"
+    assert "Reviewed minimum fraction is 1.0" in detail_check["details"]
 
 
 @pytest.mark.parametrize(
@@ -992,9 +1001,14 @@ PROVIDER
         assert source["candidates"][3]["url"] in summary["attempts"][-1]["error"]
 
 
-@pytest.mark.parametrize("keep_flagged", [False, True], ids=["drops-flagged", "repairs-flagged"])
+@pytest.mark.parametrize(
+    "keep_flagged, verdict",
+    [pytest.param(False, "missing_detail", id="drops-flagged"),
+     pytest.param(True, "missing_detail", id="repairs-flagged"),
+     pytest.param(True, "uncertain", id="unverified-omission")],
+)
 def test_description_repair_verifies_reviewer_flagged_posting(
-    tmp_job_agent_root, run_cmd, repo_root, keep_flagged,
+    tmp_job_agent_root, run_cmd, repo_root, keep_flagged, verdict,
 ):
     root = tmp_job_agent_root
     artifact = root / "discovery.json"
@@ -1002,9 +1016,12 @@ def test_description_repair_verifies_reviewer_flagged_posting(
     payload = json.loads(artifact.read_text())
     [source] = payload["sources"]
     [healthy] = source["candidates"]
+    excerpt = "Maintain network infrastructure across regional offices."
     flagged = {
         **healthy, "title": "Network Engineer", "url": "https://jobs.example.com/jobs/456",
-        "alternate_url": "https://jobs.example.com/apply/456", "description": "",
+        "alternate_url": "https://jobs.example.com/apply/456",
+        "description": "Advise department heads on network governance.",
+        "notes": excerpt,
     }
     source.update(candidates=[flagged, healthy], enumerated_jobs=2, matched_jobs=2)
     artifact.write_text(json.dumps(payload))
@@ -1012,18 +1029,27 @@ def test_description_repair_verifies_reviewer_flagged_posting(
     provider.write_text("def populate_descriptions(candidates):\n    return candidates\n")
 
     reviewer = root / "reviewer.sh"
+    alternate_url = f'{flagged["alternate_url"]}/?utm_source=review#details'
+    review = {
+        "defects": [
+            {"type": "partial_description", "severity": "major", "candidate_url": alternate_url},
+            {"type": "partial_description", "severity": "blocking", "candidate_url": "https://jobs.example.com/jobs/999"},
+        ],
+        "description_verdicts": [{
+            "candidate_url": alternate_url if verdict == "missing_detail" else flagged["url"],
+            "verdict": verdict,
+            "excerpt": excerpt if verdict == "missing_detail" else "",
+        }],
+    }
     reviewer.write_text(
-        """#!/bin/bash
+        f"""#!/bin/bash
 set -eu
 cat >/dev/null
 if [[ -e repaired.marker ]]; then
-    echo '{"defects":[]}'
+    echo '{{"defects":[]}}'
 else
     cat <<'JSON'
-{"defects":[
-  {"type":"partial_description","severity":"major","candidate_url":"https://jobs.example.com/apply/456/?utm_source=review#details","observed":"The saved description is empty.","expected":"The official posting describes maintaining network infrastructure."},
-  {"type":"partial_description","severity":"blocking","candidate_url":"https://jobs.example.com/jobs/999","observed":"Unmatched URL."}
-]}
+{json.dumps(review)}
 JSON
 fi
 """
@@ -1050,13 +1076,21 @@ PROVIDER
 
     result = run_cmd(
         *description_loop_command(root, repo_root, artifact, coder, reviewer="force"),
-        "--reviewer-bin", str(reviewer), "--max-attempts", "1", cwd=root,
+        "--reviewer-bin", str(reviewer), "--max-attempts", "1", "--min-detail-fraction", "1", cwd=root,
         env={**os.environ, "JOB_AGENT_ROOT": str(root)},
     )
+    summary = json.loads((root / "summary.json").read_text())
+    if verdict == "uncertain":
+        assert result.returncode == 1
+        assert summary["final_status"] == "inconclusive"
+        assert not summary["attempts"][0]["coding_invoked"]
+        assert not (root / "repaired.marker").exists()
+        return
     before = json.loads((root / "before.json").read_text())
     assert before["integration_ticket"]["failure_mode"] == "missing_detail"
     assert before["deterministic"]["description_coverage"]["affected_postings"] == []
-    summary = json.loads((root / "summary.json").read_text())
+    [defect] = before["integration_ticket"]["reviewer_defects"]
+    assert defect["candidate_url"] == flagged["url"]
     assert summary["final_status"] == ("pass" if keep_flagged else "inconclusive")
     assert result.returncode == (0 if keep_flagged else 1)
     [fresh_source] = json.loads(Path(summary["active_artifact_path"]).read_text())["sources"]
@@ -1065,3 +1099,75 @@ PROVIDER
     )
     if not keep_flagged:
         assert summary["attempts"][-1]["error"].endswith(flagged["url"])
+
+
+@pytest.mark.parametrize(("coding_flags", "elapsed", "coding_error", "idle_seconds", "use_defaults"), [
+    ([], 0, "", 90, True),
+    ([], 0, "", 90, False),
+    ([], 90, "went idle after 90s", 90, False),
+    ([], 600, "timed out after 600s", 90, False),
+    (["--integration-timeout-seconds", "900", "--idle-timeout-seconds", "180"],
+     900, "timed out after 900s", 180, False),
+])
+def test_direct_integration_keeps_coding_timeouts_independent(
+    tmp_path, monkeypatch, coding_flags, elapsed, coding_error, idle_seconds, use_defaults,
+):
+    monkeypatch.setattr(source_integration, "WORK_ROOT", tmp_path)
+    monkeypatch.setenv("JOB_AGENT_ROOT", str(tmp_path))
+    monkeypatch.setattr(source_integration, "apply_runtime_env", lambda **_: None)
+    monkeypatch.setattr(source_integration, "time", SimpleNamespace(
+        monotonic=Mock(side_effect=[0, elapsed, elapsed]), sleep=Mock(),
+    ))
+    summary = tmp_path / "summary.json"
+    eval_output = tmp_path / "eval.json"
+    timeout_flags = [] if use_defaults else ["--timeout-seconds", "7", "--reviewer-timeout-seconds", "45"]
+    network_seconds, reviewer_seconds = ("7", "45") if timeout_flags else ("20", "120")
+    eval_payloads = iter([
+        {
+            "final_status": "integration_needed",
+            "integration_ticket": {"suggested_strategy": "dedicated_provider_logic"},
+            "deterministic": {"description_coverage": {"affected_postings": []}},
+        },
+        {"final_status": "pass"},
+    ])
+    commands = []
+
+    def fake_run(command, **kwargs):
+        script = Path(command[1]).name
+        commands.append(script)
+        assert "timeout" not in kwargs
+        assert command[command.index("--timeout-seconds") + 1] == network_seconds
+        if script == "eval_source_quality.py":
+            assert command[command.index("--reviewer-timeout-seconds") + 1] == reviewer_seconds
+            eval_output.write_text(json.dumps(next(eval_payloads)))
+        else:
+            assert script == "discover_jobs.py"
+            assert "--reviewer-timeout-seconds" not in command
+            output = Path(command[command.index("--output") + 1])
+            write_example_artifact(output)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    process = Mock(pid=1234, stdin=StringIO(), returncode=-15 if coding_error else 0)
+    process.poll.return_value = None if coding_error else 0
+    monkeypatch.setattr(source_integration.subprocess, "Popen", Mock(return_value=process))
+    monkeypatch.setattr(source_integration.subprocess, "run", fake_run)
+    artifact = tmp_path / "discovery.json"
+    write_example_artifact(artifact)
+    monkeypatch.setattr(sys, "argv", [
+        "source_integration.py", "--track", "test", "--source", "Example Source", "--today", "2026-04-02",
+        "--artifact-path", str(artifact), "--eval-output", str(eval_output), "--summary-output", str(summary),
+        "--coder-bin", "/bin/bash", "--max-attempts", "1", *timeout_flags, *coding_flags,
+    ])
+
+    result = source_integration.main()
+    attempt = json.loads(summary.read_text())["attempts"][0]
+    assert attempt["coding_idle_timeout_seconds"] == idle_seconds
+    if coding_error:
+        assert result == 1
+        assert coding_error in attempt["coding_error"]
+        assert commands == ["eval_source_quality.py"]
+        process.terminate.assert_called_once()
+    else:
+        assert result == 0
+        assert commands == ["eval_source_quality.py", "discover_jobs.py", "eval_source_quality.py"]
+        process.terminate.assert_not_called()

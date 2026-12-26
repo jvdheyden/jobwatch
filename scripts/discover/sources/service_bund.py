@@ -7,6 +7,7 @@ Supported discovery modes:
 
 from __future__ import annotations
 
+import json
 import re
 from html import unescape
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
@@ -32,6 +33,21 @@ SERVICE_BUND_DIRECT_LINK_RE = re.compile(
     r'<a[^>]+href="(?P<href>[^"]*service\.bund\.de/[^"]*IMPORTE/Stellenangebote[^"]*)"[^>]*>(?P<text>.*?)</a>',
     flags=re.DOTALL | re.IGNORECASE,
 )
+SOLR_RESULT_RE = re.compile(
+    r'<h3 class="results-list__title">\s*<a href="(?P<href>[^"]+)">(?P<title>.*?)</a>\s*</h3>'
+    r'\s*<p class="results-list__meta results-list__meta--provider">(?P<provider>.*?)</p>',
+    re.DOTALL,
+)
+SOLR_NEXT_RE = re.compile(r'<a class="[^"]*\bpage-forward\b[^"]*" href="([^"]+)"')
+SOLR_COUNT_RE = re.compile(r'class="result-count">\s*([\d.]+) Angebote?\s*<')
+SOLR_DETAIL_RE = re.compile(r'<script type="application/ld\+json"[^>]*>\s*(.*?)\s*</script>', re.DOTALL)
+SOLR_SEARCH_LINK_RE = re.compile(
+    r'href="(https://service\.bund\.de/stellenangebote\?[^"]+)"'
+)
+SOLR_SEARCH_URL = "https://service.bund.de/stellenangebote"
+SOLR_DETAIL_PATH = "/stellenangebote/stellenangebote-detail/"
+SOLR_EMPTY = "Für Ihre Suchanfrage wurden leider keine Stellenangebote gefunden."
+
 SERVICE_BUND_PUBLIC_INTEREST_HINTS = (
     "krypt",
     "it-sicherheit",
@@ -252,7 +268,147 @@ def build_service_bund_search_url(source_url: str, term: str, gtp: str | None = 
     return parsed._replace(query=query, fragment="").geturl()
 
 
+def _solr_search_url(search_url: str, term: str) -> str:
+    parsed = urlparse(search_url)
+    query = [(key, value) for key, value in parse_qsl(parsed.query) if key not in {"tx_solr[q]", "tx_solr[page]"}]
+    query.append(("tx_solr[q]", term))
+    return parsed._replace(query=urlencode(query), fragment="").geturl()
+
+
+def _solr_detail(candidate: Candidate, html: str, terms: list[str]) -> bool:
+    for match in SOLR_DETAIL_RE.finditer(html):
+        try:
+            job = json.loads(match.group(1))
+        except ValueError:
+            continue
+        if not isinstance(job, dict) or job.get("@type") != "JobPosting":
+            continue
+        body = job.get("description")
+        if not isinstance(body, str) or not clean_service_bund_text(body):
+            continue
+        apply_service_bund_detail_text(candidate, body, terms)
+        helpers.set_candidate_description(candidate, helpers.visible_text_from_html(body))
+        candidate.remote = helpers.infer_remote_status(candidate.location, candidate.description, candidate.title)
+        return bool(candidate.description)
+    return False
+
+
+def _discover_solr(
+    source: SourceConfig,
+    terms: list[str],
+    timeout_seconds: int,
+    searches: list[tuple[str, str]],
+    *,
+    curated: bool = False,
+) -> Coverage:
+    candidates: dict[str, Candidate] = {}
+    seen: set[str] = set()
+    limitations: list[str] = []
+    summaries: list[str] = []
+    pages = 0
+
+    for term, url in searches:
+        page_urls: set[str] = set()
+        term_links: set[str] = set()
+        total = None
+        while url:
+            if url in page_urls or len(page_urls) >= 34:
+                limitations.append(f"service.bund query {term!r} reached repeated pagination or the 34-page cap")
+                break
+            try:
+                html = http.fetch_text(url, timeout_seconds)
+            except Exception as exc:
+                status = f" HTTP {exc.code}" if hasattr(exc, "code") else ""
+                limitations.append(f"service.bund query {term!r} page {len(page_urls) + 1}: {type(exc).__name__}{status}")
+                break
+
+            matches = list(SOLR_RESULT_RE.finditer(html))
+            count_match = SOLR_COUNT_RE.search(html)
+            if not matches and SOLR_EMPTY not in html:
+                limitations.append(f"Unrecognized service.bund results for query {term!r}")
+                break
+            if count_match and total is None:
+                total = int(count_match.group(1).replace(".", ""))
+            page_urls.add(url)
+            pages += 1
+            previous_count = len(term_links)
+            for match in matches:
+                link = urljoin(SOLR_SEARCH_URL, unescape(match.group("href")))
+                if urlparse(link).netloc != "service.bund.de" or not urlparse(link).path.startswith(SOLR_DETAIL_PATH):
+                    limitations.append(f"Unrecognized service.bund posting link for query {term!r}")
+                    continue
+                link = urlparse(link)._replace(query="", fragment="").geturl()
+                term_links.add(link)
+                seen.add(link)
+                title = clean_service_bund_text(match.group("title"))
+                employer, _, location = clean_service_bund_text(match.group("provider")).partition(" | ")
+                searchable = f"{title} {source.source} {link}" if curated else f"{title} {employer} {term}"
+                matched_terms = helpers.match_terms(searchable, terms)
+                if not should_keep_service_bund_candidate(title, matched_terms, searchable, allow_curated_without_term=curated):
+                    continue
+                helpers.merge_candidate(candidates, Candidate(
+                    employer=source.source if curated else employer or source.source,
+                    title=title,
+                    location=location or "unknown",
+                    url=link,
+                    source_url=source.url,
+                    matched_terms=matched_terms,
+                    notes="service.bund native search",
+                ))
+
+            if matches and len(term_links) == previous_count:
+                limitations.append(f"service.bund query {term!r} repeated a page without new vacancy links")
+                break
+
+            next_match = SOLR_NEXT_RE.search(html)
+            url = urljoin(SOLR_SEARCH_URL, unescape(next_match.group(1))) if next_match else ""
+            if url and urlparse(url)._replace(query="", fragment="").geturl() != SOLR_SEARCH_URL:
+                limitations.append(f"Unrecognized service.bund next page for query {term!r}")
+                break
+        if total is not None and len(term_links) < total:
+            limitations.append(f"service.bund query {term!r} exposed {len(term_links)} of {total} distinct results")
+        summaries.append(f"{term}:{len(page_urls)}p/{len(term_links)}")
+
+    detail_pages = 0
+    missing_details = 0
+    for candidate in candidates.values():
+        try:
+            detail_html = http.fetch_text(candidate.url, timeout_seconds)
+        except Exception:
+            missing_details += 1
+            continue
+        detail_pages += 1
+        if not _solr_detail(candidate, detail_html, terms):
+            missing_details += 1
+    if missing_details:
+        limitations.append(f"service.bund vacancy text unavailable for {missing_details} candidate(s)")
+    return Coverage(
+        source=source.source,
+        source_url=source.url,
+        discovery_mode=source.discovery_mode,
+        cadence_group=source.cadence_group,
+        last_checked=source.last_checked,
+        due_today=False,
+        status=("partial" if pages else "failed") if limitations else "complete",
+        listing_pages_scanned=pages,
+        search_terms_tried=terms,
+        result_pages_scanned=", ".join(summaries),
+        direct_job_pages_opened=detail_pages,
+        enumerated_jobs=len(seen),
+        matched_jobs=len(candidates),
+        limitations=limitations,
+        candidates=list(candidates.values()),
+    )
+
+
 def discover_service_bund_search(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
+    parsed = urlparse(source.url)
+    if parsed._replace(query="", fragment="").geturl() == SOLR_SEARCH_URL:
+        return _discover_solr(
+            source, terms, timeout_seconds,
+            [(term, _solr_search_url(source.url, term)) for term in terms],
+        )
+
     candidates_by_url: dict[str, Candidate] = {}
     limitations: list[str] = []
     listing_pages_scanned = 0
@@ -266,7 +422,12 @@ def discover_service_bund_search(source: SourceConfig, terms: list[str], timeout
         term_raw_count = 0
 
         while page_num <= max_pages_per_term:
-            html = http.fetch_text(build_service_bund_search_url(source.url, term, gtp), timeout_seconds)
+            try:
+                html = http.fetch_text(build_service_bund_search_url(source.url, term, gtp), timeout_seconds)
+            except Exception as exc:
+                status = f" HTTP {exc.code}" if hasattr(exc, "code") else ""
+                limitations.append(f"service.bund query {term!r} page {page_num}: {type(exc).__name__}{status}")
+                break
             listing_pages_scanned += 1
 
             page_matches = list(SERVICE_BUND_RESULT_RE.finditer(html))
@@ -327,7 +488,7 @@ def discover_service_bund_search(source: SourceConfig, terms: list[str], timeout
     if detail_failures > 3:
         limitations.append(f"{detail_failures - 3} additional service.bund detail pages could not be read.")
 
-    status = "partial" if limitations else "complete"
+    status = ("partial" if listing_pages_scanned else "failed") if limitations else "complete"
     return Coverage(
         source=source.source,
         source_url=source.url,
@@ -349,6 +510,12 @@ def discover_service_bund_search(source: SourceConfig, terms: list[str], timeout
 
 def discover_service_bund_links(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     html = http.fetch_text(source.url, timeout_seconds)
+    for match in SOLR_SEARCH_LINK_RE.finditer(html):
+        url = unescape(match.group(1))
+        params = dict(parse_qsl(urlparse(url).query))
+        if params.get("tx_solr[q]") and params.get("tx_solr[careerType]") != "training":
+            return _discover_solr(source, terms, timeout_seconds, [("local_filter", url)], curated=True)
+
     candidates_by_url: dict[str, Candidate] = {}
     raw_urls: set[str] = set()
 

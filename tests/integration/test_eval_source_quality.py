@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 
 import pytest
 
 import eval_source_quality
+import probe_career_source
+import source_quality
 from discover import http
 from discover.core import SourceConfig, enrich_candidate_descriptions
 from discover.sources.generic_html import discover_html
@@ -27,6 +30,8 @@ def quality_site():
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b'<h1>Security Engineer</h1>')
+            if self.path == "/jobs/omission":
+                self.wfile.write(b'<p>Maintain secure systems across regional offices.</p>')
         def log_message(self, *args):
             pass
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -114,12 +119,13 @@ def test_eval_source_quality_runs_reviewer_and_writes_integration_ticket(tmp_job
                             {
                                 "employer": "Example Source",
                                 "title": "Security Engineer",
-                                "url": f"{quality_site}/jobs/123",
+                                "url": f"{quality_site}/jobs/omission/",
                                 "source_url": f"{quality_site}/search",
                                 "location": "unknown",
                                 "remote": "unknown",
                                 "matched_terms": ["security"],
                                 "notes": "",
+                                "description": "Advise department heads on privacy governance.",
                             }
                         ],
                     }
@@ -136,7 +142,7 @@ def test_eval_source_quality_runs_reviewer_and_writes_integration_ticket(tmp_job
 set -euo pipefail
 cat >/dev/null
 cat <<'JSON'
-{"defects":[{"type":"partial_description","severity":"major","source":"Example Source","candidate_url":"https://jobs.example.com/jobs/123","canary_title":"Security Engineer","observed":"The description was empty.","expected":"The posting lists duties for maintaining secure systems.","integration_hint":"Open the detail page and capture at least one short section summary.","repro_step":"Run discover_jobs.py for Example Source and inspect candidate.description."}]}
+{"defects":[{"type":"partial_description","severity":"major","candidate_url":"https://jobs.example.com/jobs/omission"}],"description_verdicts":[{"candidate_url":"https://jobs.example.com/jobs/omission","verdict":"missing_detail","excerpt":"Maintain secure systems across regional offices."}]}
 JSON
 """.replace("https://jobs.example.com", quality_site)
     )
@@ -172,17 +178,18 @@ JSON
     payload = json.loads(output_path.read_text())
     assert payload["deterministic"]["confidence"] == "low"
     assert payload["reviewer"]["status"] == "completed"
-    assert payload["reviewer"]["defects"][0]["type"] == "partial_description"
+    [defect] = payload["reviewer"]["defects"]
+    assert defect["type"] == "partial_description"
+    assert defect["candidate_url"] == f"{quality_site}/jobs/omission/"
     assert payload["final_status"] == "integration_needed"
     assert payload["integration_ticket"]["status"] == "open"
-    assert payload["integration_ticket"]["summary"] == "The description was empty."
     assert payload["integration_ticket"]["failure_mode"] == "missing_detail"
     assert payload["integration_ticket"]["suggested_strategy"] == "dedicated_provider_logic"
     assert payload["integration_ticket"]["target_outcome"].startswith("Fresh discovery artifact keeps the relevant candidates")
     [evidence] = payload["integration_ticket"]["primary_evidence"]
-    assert f"{quality_site}/jobs/123" in evidence
-    assert "The description was empty." in evidence
-    assert "maintaining secure systems" in evidence
+    assert f"{quality_site}/jobs/omission/" in evidence
+    assert "Advise department heads" in evidence
+    assert "Maintain secure systems" in evidence
 
 
 def test_eval_source_quality_keeps_pass_when_reviewer_times_out(tmp_job_agent_root: Path, run_cmd, quality_site):
@@ -259,7 +266,7 @@ sleep 30
         "auto",
         "--reviewer-bin",
         str(reviewer_script),
-        "--timeout-seconds",
+        "--reviewer-timeout-seconds",
         "1",
         "--output",
         str(output_path),
@@ -378,3 +385,185 @@ def test_browser_eval_defers_acceptance_without_verifiable_descriptions(
     detail = payload["deterministic"]["description_coverage"]
     assert detail["usable"] == detail["demonstrated_omissions"] == 0
     assert detail["sampled_pages_unavailable"] == 1
+
+
+@pytest.mark.parametrize(
+    "source_status, review_status, verdict, expected_status, expected_mode, reviewed_count",
+    [
+        ("partial", "completed", "usable", "integration_needed", "validator_failure", 2),
+        ("complete", "completed", "usable", "pass", None, 2),
+        ("complete", "blocked", None, "inconclusive", None, 1),
+        ("partial", "blocked", None, "integration_needed", "validator_failure", 1),
+        ("complete", "completed", "uncertain", "inconclusive", None, 1),
+    ],
+)
+def test_eval_routes_ambiguous_description_floor(
+    tmp_path, monkeypatch, source_status, review_status, verdict, expected_status, expected_mode, reviewed_count,
+):
+    source_url = "https://jobs.example.com/careers"
+    candidates = [
+        {
+            "title": "Privacy Specialist", "employer": "Example", "url": f"{source_url}/{index}",
+            "source_url": source_url, "location": "Berlin", "description": body,
+        }
+        for index, body in enumerate([
+            "Responsibilities: Maintain the privacy risk register.",
+            "Advise department heads on privacy governance and prepare impact assessments.",
+        ])
+    ]
+    source = {
+        "source": "Example", "source_url": source_url, "discovery_mode": "infineon_api",
+        "status": source_status, "enumerated_jobs": 2, "candidates": candidates,
+        "limitations": ["Search reached page cap"] if source_status == "partial" else [],
+    }
+    artifact = tmp_path / "discovery.json"
+    artifact.write_text(json.dumps({"sources": [source]}))
+    output = tmp_path / "eval.json"
+    review = {"status": review_status, "defects": [{"type": "duplication", "severity": "minor"}]}
+    if verdict:
+        review["description_verdicts"] = [{"candidate_url": candidates[1]["url"], "verdict": verdict}]
+    monkeypatch.setenv("JOB_AGENT_ROOT", str(tmp_path))
+    monkeypatch.setattr(eval_source_quality, "review_source_with_llm", Mock(return_value=review))
+    monkeypatch.setattr(sys, "argv", [
+        "eval_source_quality.py", "--track", "demo", "--source", "Example", "--today", "2026-11-21",
+        "--artifact-path", str(artifact), "--output", str(output), "--min-detail-fraction", "1",
+    ])
+
+    assert eval_source_quality.main() == (0 if expected_status == "pass" else 1)
+    payload = json.loads(output.read_text())
+    assert payload["deterministic"]["description_coverage"]["usable"] == 1
+    assert payload["reviewed_description_coverage"]["usable"] == reviewed_count
+    assert payload["final_status"] == expected_status
+    assert (payload["integration_ticket"] or {}).get("failure_mode") == expected_mode
+
+
+@pytest.mark.parametrize("min_detail_fraction", [None, "1"])
+@pytest.mark.parametrize(
+    "mode, canary, limitations, expected_verification, expected_quality, failing_check",
+    [
+        ("html", "123", [], "independently_verified", "independently_verified", None),
+        ("browser", None, [], "unverified", "basic_support", None),
+        ("html", "456", [], "failed", "configured", "canary_present"),
+        ("browser", None, ["Browser pagination timeout"], "failed", "configured", "browser_fallback_quality"),
+    ],
+)
+def test_eval_uses_confirmed_description_in_final_verification(
+    tmp_path, monkeypatch, quality_site, min_detail_fraction, mode, canary, limitations,
+    expected_verification, expected_quality, failing_check,
+):
+    source_url = f"{quality_site}/search"
+    url = f"{quality_site}/jobs/123"
+    excerpt = "Advise department heads on privacy governance."
+    source = {
+        "source": "Example", "source_url": source_url, "discovery_mode": mode,
+        "status": "complete", "enumerated_jobs": 1, "limitations": limitations,
+        "candidates": [{
+            "title": "Security Engineer", "employer": "Example", "url": url,
+            "source_url": source_url, "location": "Berlin", "description": excerpt,
+        }],
+    }
+    artifact = tmp_path / "discovery.json"
+    artifact.write_text(json.dumps({"sources": [source]}))
+    output = tmp_path / "eval.json"
+    reviewer = tmp_path / "reviewer.sh"
+    review = {"description_verdicts": [{"candidate_url": url, "verdict": "usable", "excerpt": excerpt}]}
+    reviewer.write_text(f"#!/bin/bash\ncat >/dev/null\ncat <<'JSON'\n{json.dumps(review)}\nJSON\n")
+    reviewer.chmod(0o755)
+    argv = [
+        "eval_source_quality.py", "--track", "demo", "--source", "Example", "--today", "2026-11-21",
+        "--artifact-path", str(artifact), "--output", str(output), "--reviewer-bin", str(reviewer),
+    ]
+    if min_detail_fraction is not None:
+        argv += ["--min-detail-fraction", min_detail_fraction]
+    if canary:
+        argv += ["--canary-url", f"{quality_site}/jobs/{canary}", "--canary-provenance", "official_page"]
+    monkeypatch.setenv("JOB_AGENT_ROOT", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", argv)
+
+    assert eval_source_quality.main() == (1 if failing_check else 0)
+    payload = json.loads(output.read_text())
+    checks = {check["name"]: check["status"] for check in payload["deterministic"]["checks"]}
+    assert payload["deterministic"]["description_coverage"]["usable"] == 0
+    assert checks.get("detail_coverage") == ("fail" if min_detail_fraction is not None else None)
+    if mode == "browser":
+        assert checks["browser_fallback_quality"] == ("fail" if failing_check else "warn")
+    assert payload["reviewed_description_coverage"]["confirmed_urls"] == [url]
+    assert payload["verification"] == expected_verification
+    assert payload["quality_level"] == expected_quality
+    if failing_check:
+        assert payload["final_status"] == "integration_needed"
+        assert payload["integration_ticket"]["failing_checks"] == [failing_check]
+    else:
+        assert payload["final_status"] == "pass"
+        assert payload["integration_ticket"] is None
+
+
+@pytest.mark.parametrize(("flags", "network_seconds", "reviewer_seconds"), [
+    ([], 20, 120),
+    (["--timeout-seconds", "7"], 7, 120),
+    (["--reviewer-timeout-seconds", "45"], 20, 45),
+])
+def test_eval_uses_independent_timeout_budgets(
+    tmp_path, monkeypatch, flags, network_seconds, reviewer_seconds,
+):
+    job_url = "https://jobs.example.com/jobs/123"
+    canary_url = "https://jobs.example.com/jobs/old"
+    track_dir = tmp_path / "tracks" / "test"
+    track_dir.mkdir(parents=True)
+    (track_dir / "source_state.json").write_text(json.dumps({
+        "schema_version": 1, "track": "test", "sources": {"example": {"integration": {
+            "canaries": [{
+                "id": "stale_posting", "source_id": "example", "url": canary_url,
+                "provenance": "legacy", "availability": "live", "scope": "in_scope",
+                "checked_on": "2026-04-01", "expires_on": "2026-04-01",
+                "evidence_url": canary_url, "evidence_note": "Official vacancy showed role details.",
+            }],
+        }}},
+    }))
+    artifact = tmp_path / "discovery.json"
+    artifact.write_text(json.dumps({"sources": [{
+        "source": "Example", "source_id": "example", "source_url": "https://jobs.example.com/search",
+        "status": "complete", "discovery_mode": "html", "enumerated_jobs": 1,
+        "candidates": [{
+            "employer": "Example", "title": "Security Engineer", "url": job_url,
+            "location": "Berlin", "description": "",
+        }],
+    }]}))
+    output = tmp_path / "eval.json"
+    canary_fetch = Mock(return_value=("", canary_url, 404, []))
+    monkeypatch.setattr(probe_career_source, "fetch_http", canary_fetch)
+
+    fetch_timeouts = []
+    response = MagicMock()
+    response.__enter__.return_value.headers.get_content_charset.return_value = "utf-8"
+    response.__enter__.return_value.read.return_value = b"<h1>Security Engineer</h1>"
+
+    def fake_urlopen(request, *, timeout, context):
+        fetch_timeouts.append((request.full_url, timeout))
+        return response
+
+    def fake_reviewer(command, *, timeout, input, **kwargs):
+        assert timeout == reviewer_seconds
+        assert '"raw_text": "Security Engineer"' in input
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    reviewer = Mock(side_effect=fake_reviewer)
+    monkeypatch.setattr(source_quality, "urlopen", fake_urlopen)
+    monkeypatch.setattr(source_quality.subprocess, "run", reviewer)
+    monkeypatch.setattr(eval_source_quality, "apply_runtime_env", lambda **_: None)
+    monkeypatch.setattr(eval_source_quality, "resolve_reviewer_bin", lambda _: Path("/bin/bash"))
+    monkeypatch.setattr(eval_source_quality, "ROOT", tmp_path)
+    monkeypatch.setenv("JOB_AGENT_ROOT", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", [
+        "eval_source_quality.py", "--track", "test", "--source", "Example", "--today", "2026-04-02",
+        "--artifact-path", str(artifact), "--output", str(output), "--reviewer", "force", *flags,
+    ])
+
+    eval_source_quality.main()
+
+    canary_fetch.assert_called_once_with(canary_url, network_seconds)
+    assert fetch_timeouts == [(job_url, network_seconds), (job_url, network_seconds)]
+    reviewer.assert_called_once()
+    result = json.loads(output.read_text())["reviewer"]
+    assert result["status"] == "blocked"
+    assert f"timed out after {reviewer_seconds}" in result["error"]

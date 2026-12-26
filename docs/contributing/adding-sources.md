@@ -84,6 +84,12 @@ When testing migrated providers, patch `discover.http.fetch_text`,
 `discover.http.fetch_json`, or `discover.http.post_json`. Unmigrated legacy
 handlers may still be patched through `discover_jobs.*` until they move.
 
+If a site fails with `CERTIFICATE_VERIFY_FAILED: unable to get local issuer
+certificate` but opens in a browser, it probably omits an intermediate CA from its
+TLS chain. Add that public intermediate (from the leaf's AIA "CA Issuers" URL) to
+`scripts/discover/missing_intermediates.pem` with its name, source URL and
+SHA-256 fingerprint; never disable verification.
+
 ## Source onboarding
 
 Select the official URL and best supported mode using
@@ -102,6 +108,11 @@ live canary check through the existing quality workflow:
 ./.venv/bin/python scripts/discover_jobs.py --track <track> --source "<Source Name>" --today YYYY-MM-DD --pretty
 ./.venv/bin/python scripts/eval_source_quality.py --track <track> --source "<Source Name>" --today YYYY-MM-DD --canary-title "<Expected Title>" --canary-url "<Official vacancy URL>"
 ```
+
+In the evaluator, `--timeout-seconds` sets the per-request network timeout for
+canary checks and page fetches, including reviewer context samples. It now
+defaults to 20 seconds. Use `--reviewer-timeout-seconds` to set the LLM reviewer
+subprocess timeout, which defaults to 120 seconds.
 
 If the evaluator reports `integration_needed`, use the generated source integration ticket to
 make the narrowest provider fix and add a focused regression test.

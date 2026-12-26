@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_provider import build_coder_command, resolve_agent_bin, resolve_agent_provider, resolve_model_policy
+from discover.constants import DEFAULT_TIMEOUT_SECONDS
 from runtime_env import RuntimeEnvError, apply_runtime_env
 from source_config import SourceConfigError, load_sources_config
 from source_evidence import matches_posting
@@ -609,6 +610,7 @@ def run_eval(
     reviewer: str,
     reviewer_bin: str | None,
     timeout_seconds: int,
+    reviewer_timeout_seconds: int,
     min_detail_fraction: float | None = None,
 ) -> tuple[int, dict[str, Any]]:
     command = [
@@ -628,6 +630,8 @@ def run_eval(
         reviewer,
         "--timeout-seconds",
         str(timeout_seconds),
+        "--reviewer-timeout-seconds",
+        str(reviewer_timeout_seconds),
     ]
     if canary_title:
         command.extend(["--canary-title", canary_title])
@@ -977,11 +981,17 @@ def main() -> int:
     parser.add_argument(
         "--timeout-seconds",
         type=int,
-        default=DEFAULT_REVIEW_TIMEOUT_SECONDS,
-        help="Timeout for reviewer/raw page fetches during eval",
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help="Network timeout in seconds for discovery and evaluation requests (default: %(default)s)",
     )
-    parser.add_argument("--integration-timeout-seconds", type=int, default=600, help="Timeout for each coding integration run")
-    parser.add_argument("--idle-timeout-seconds", type=int, default=90, help="Abort a coding integration attempt if it produces no new output for this many seconds")
+    parser.add_argument(
+        "--reviewer-timeout-seconds",
+        type=int,
+        default=DEFAULT_REVIEW_TIMEOUT_SECONDS,
+        help="Timeout in seconds for the LLM reviewer subprocess (default: %(default)s)",
+    )
+    parser.add_argument("--integration-timeout-seconds", type=int, default=600, help="Timeout in seconds for each coding integration run (default: %(default)s)")
+    parser.add_argument("--idle-timeout-seconds", type=int, default=90, help="Abort a coding integration attempt after this many seconds without new output (default: %(default)s)")
     parser.add_argument("--max-attempts", type=int, default=2, help="Maximum coding integration attempts")
     parser.add_argument("--min-detail-fraction", type=float, help="Reviewed minimum fraction of candidates with usable descriptions (0 to 1)")
     args = parser.parse_args()
@@ -1049,6 +1059,7 @@ def main() -> int:
             reviewer=args.reviewer,
             reviewer_bin=args.reviewer_bin,
             timeout_seconds=args.timeout_seconds,
+            reviewer_timeout_seconds=args.reviewer_timeout_seconds,
             min_detail_fraction=args.min_detail_fraction,
         )
         final_eval = eval_payload
@@ -1073,9 +1084,10 @@ def main() -> int:
                 attempt_record["error"] = "Rediscovery produced no candidates to verify the description repair."
             elif description_targets:
                 _, fresh_source = load_source_coverage(active_artifact_path, args.source)
+                reviewed_urls = set(eval_payload.get("reviewed_description_coverage", {}).get("confirmed_urls", []))
                 usable_candidates = [
                     candidate for candidate in fresh_source["candidates"]
-                    if description_status(candidate.get("description")) == "usable"
+                    if candidate.get("url") in reviewed_urls or description_status(candidate.get("description")) == "usable"
                 ]
                 unverified = [
                     target["url"] or target["posting_id"] or "(unknown posting)"

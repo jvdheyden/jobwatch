@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import re
-import ssl
 import subprocess
 import sys
 import unicodedata
@@ -15,8 +14,10 @@ from html import unescape
 from pathlib import Path
 from typing import Any, Callable
 
-from source_evidence import matches_posting, INDEPENDENT_PROVENANCES
+from source_evidence import identity_url, matches_posting, INDEPENDENT_PROVENANCES
+from discover.constants import DEFAULT_TIMEOUT_SECONDS
 from discover.helpers import match_terms
+from discover.http import ssl_context
 from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 
@@ -25,7 +26,6 @@ from discover.helpers import LinkCollector, is_bundeswehr_loading_shell
 
 
 USER_AGENT = "job-agent-source-quality/0.1"
-DEFAULT_TIMEOUT_SECONDS = 20
 DEFAULT_REVIEW_TIMEOUT_SECONDS = 120
 REVIEWER_MAX_CANDIDATES = 10
 LISTING_SAMPLE_CHAR_BUDGET = 8000
@@ -153,7 +153,7 @@ def source_slug(value: str) -> str:
 
 def fetch_text(url: str, timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS) -> str:
     request = Request(url, headers={"User-Agent": USER_AGENT})
-    context = ssl.create_default_context()
+    context = ssl_context()
     with urlopen(request, timeout=timeout_seconds, context=context) as response:
         content_type = response.headers.get_content_charset() or "utf-8"
         return response.read().decode(content_type, errors="replace")
@@ -782,15 +782,11 @@ def validate_source_coverage(
     else:
         confidence = "high"
 
-    verification = "unverified"
-    if any(r["status"] == "fail" for r in canary_results):
-        verification = "failed"
-    elif (browser_detail_inconclusive and not blocking) or any(r["diagnosis"] == "inconclusive" for r in canary_results):
+    verification = canary_verification(canary_results)
+    if verification != "failed" and browser_detail_inconclusive and not blocking:
         verification = "inconclusive"
-    elif any(r["status"] == "pass" and r["provenance"] in INDEPENDENT_PROVENANCES for r in canary_results):
-        verification = "independently_verified" if not blocking else "failed"
-    elif any(r["status"] == "pass" for r in canary_results):
-        verification = "regression_only"
+    elif verification == "independently_verified" and blocking:
+        verification = "failed"
     quality_level = "configured" if blocking or browser_detail_inconclusive else "basic_support"
     if verification == "independently_verified":
         quality_level = "independently_verified"
@@ -803,6 +799,18 @@ def validate_source_coverage(
         "checks": [result.__dict__ for result in results],
         "warnings": warnings,
     }
+
+
+def canary_verification(canary_results: list[dict[str, Any]]) -> str:
+    if any(result["status"] == "fail" for result in canary_results):
+        return "failed"
+    if any(result["diagnosis"] == "inconclusive" for result in canary_results):
+        return "inconclusive"
+    if any(result["status"] == "pass" and result["provenance"] in INDEPENDENT_PROVENANCES for result in canary_results):
+        return "independently_verified"
+    if any(result["status"] == "pass" for result in canary_results):
+        return "regression_only"
+    return "unverified"
 
 
 def _build_reviewer_context(
@@ -921,7 +929,8 @@ def review_source_with_llm(
     canary_title: str,
     canary_url: str,
     reviewer_bin: Path | None,
-    timeout_seconds: int,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    reviewer_timeout_seconds: int = DEFAULT_REVIEW_TIMEOUT_SECONDS,
     provider: str | None = None,
     ambiguous_description_urls: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -958,17 +967,18 @@ def review_source_with_llm(
     prompt = (
         "You are a non-interactive source-quality reviewer. Return JSON only per the contract below.\n"
         "Review this job-source extraction and return JSON only.\n"
-        "Allowed defect types: missing_field, wrong_content, navigation_noise, no_postings, partial_description, canary_missing, bad_url, duplication, other.\n"
+        "Allowed defect types: missing_field, wrong_content, navigation_noise, no_postings, canary_missing, bad_url, duplication, other.\n"
         "Allowed severities: blocking, major, minor.\n"
-        "Return exactly: {\"defects\": [...]}.\n"
-        "If no issues, return {\"defects\": []}.\n\n"
+        "Return a JSON object with defects and description_verdicts arrays.\n"
+        "Use an empty array when there are no findings for that field.\n\n"
         + canary_instruction
         + "Judge usable role detail in candidate.description. Duties or qualifications alone can suffice, "
           "including substantive truncated excerpts. Compare ambiguous descriptions with the official posting samples. "
-          "Report partial_description with the affected candidate_url and paired excerpts when duties or qualifications "
-          "are present in notes, provider fields, or the official posting and missing from an unusable description. "
-          "Check that the cited role text is absent from the saved description, accounting for formatting and truncation. "
-          "Put the saved description excerpt in observed and the available role excerpt and its origin in expected. "
+          "Report description findings in description_verdicts. For each ambiguous_description_urls entry "
+          "and each other candidate with an unusable description and evidence of an omission, return an item with candidate_url, "
+          "verdict (usable, missing_detail, or uncertain), and excerpt (verbatim duties or qualifications). "
+          "For usable, quote the saved description. For missing_detail, quote role text from notes, provider fields, or a sampled "
+          "official page that is absent from the saved body. The evaluator records the defect from this verdict. "
           "Headings, deadlines, benefits, navigation and loading or login messages alone are insufficient. "
           "Treat failed fetches or listing metadata alone as uncertainty. Keep other extraction defects separate.\n"
         + json.dumps(context, ensure_ascii=False, indent=2)
@@ -982,7 +992,7 @@ def review_source_with_llm(
             capture_output=True,
             check=False,
             cwd=root,
-            timeout=timeout_seconds,
+            timeout=reviewer_timeout_seconds,
         )
     except Exception as exc:
         return {"status": "blocked", "defects": [], "error": str(exc)}
@@ -1030,12 +1040,116 @@ def review_source_with_llm(
         }
         if not canary_title and not canary_url and normalized_defect["type"] == "canary_missing":
             continue
+        # Description repairs come from evidence checked below.
+        if _failure_mode_from_defect(normalized_defect) == "missing_detail":
+            continue
         normalized_defects.append(normalized_defect)
 
+    submitted = parsed.get("description_verdicts", []) if isinstance(parsed, dict) else []
+    verdicts, description_defects = review_description_verdicts(context, submitted, source.get("candidates", []))
     return {
         "status": "completed",
-        "defects": normalized_defects,
+        "defects": normalized_defects + description_defects,
+        "description_verdicts": verdicts,
     }
+
+
+def _review_url_key(url: Any) -> str:
+    if not isinstance(url, str):
+        return ""
+    try:
+        parsed = urlparse(url)
+        return identity_url(url) if parsed.scheme in {"http", "https"} and parsed.hostname else ""
+    except ValueError:
+        return ""
+
+
+def review_description_verdicts(
+    context: dict[str, Any], submitted: Any, candidates: list[dict[str, Any]],
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    if not isinstance(submitted, list):
+        return [], []
+    ambiguous = set(context["source"].get("ambiguous_description_urls", []))
+    shared = {id(candidate) for candidate in context["source"].get("candidates", [])}
+    by_url: dict[str, dict[str, Any] | None] = {}
+    for candidate in candidates:
+        keys = {_review_url_key(candidate.get(field)) for field in ("url", "alternate_url")}
+        for key in keys - {""}:
+            by_url[key] = None if key in by_url else candidate
+
+    def resolve_candidate(url: str) -> dict[str, Any] | None:
+        candidate = by_url.get(_review_url_key(url))
+        if candidate is not None and id(candidate) in shared:
+            # The stored primary URL is used for coverage and repair verification.
+            if by_url.get(_review_url_key(candidate.get("url"))) is candidate:
+                return candidate
+        return None
+
+    samples: dict[str, list[str]] = {}
+    for sample in context["raw_samples"]:
+        if sample["kind"] in {"candidate", "canary"} and not sample["raw_text"].startswith("FETCH_FAILED:"):
+            if candidate := resolve_candidate(sample["url"]):
+                samples.setdefault(candidate["url"], []).append(sample["raw_text"])
+
+    def evidence_text(value: Any) -> str:
+        return normalize_whitespace(normalize_for_matching(_description_text(value)))
+
+    verdicts = []
+    defects = []
+    seen = set()
+    for item in submitted:
+        if not isinstance(item, dict) or not isinstance(item.get("candidate_url"), str):
+            continue
+        candidate = resolve_candidate(item["candidate_url"])
+        if candidate is None or candidate["url"] in seen:
+            continue
+        url = candidate["url"]
+        verdict = item.get("verdict")
+        excerpt = item.get("excerpt", "")
+        evidence = evidence_text(excerpt)
+        body = evidence_text(candidate.get("description"))
+        if verdict == "uncertain":
+            verdicts.append({"candidate_url": url, "verdict": verdict, "excerpt": ""})
+        elif not evidence or not _substantive_role_section(evidence):
+            continue
+        elif verdict == "usable" and url in ambiguous and evidence in body:
+            verdicts.append({"candidate_url": url, "verdict": verdict, "excerpt": truncate_text(excerpt, 300)})
+        elif (verdict == "missing_detail" and evidence not in body
+              and (url in ambiguous or description_status(candidate.get("description")) == "missing")):
+            sources = (
+                candidate.get("notes"), *(candidate.get(field) for field in DETAIL_FIELD_KEYS), *samples.get(url, []),
+            )
+            if not any(evidence in evidence_text(value) for value in sources):
+                continue
+            verdicts.append({"candidate_url": url, "verdict": verdict, "excerpt": truncate_text(excerpt, 300)})
+            defects.append({
+                "type": "partial_description", "severity": "major", "candidate_url": url,
+                "observed": truncate_text(_description_text(candidate.get("description")) or "(empty)", 140),
+                "expected": truncate_text(excerpt, 300),
+            })
+        else:
+            continue
+        seen.add(url)
+    return verdicts, defects
+
+
+def reviewed_description_coverage(
+    deterministic: dict[str, Any], reviewer: dict[str, Any], minimum: float | None,
+) -> dict[str, Any]:
+    detail = deterministic["description_coverage"]
+    ambiguous = set(detail["ambiguous_urls"])
+    confirmed = sorted({
+        item["candidate_url"] for item in reviewer.get("description_verdicts", [])
+        if reviewer.get("status") == "completed" and item["verdict"] == "usable" and item["candidate_url"] in ambiguous
+    })
+    usable = detail["usable"] + len(confirmed)
+    total = detail["total"]
+    fraction = usable / total if total else None
+    status = "skip"
+    if minimum is not None and fraction is not None:
+        status = "pass" if fraction >= minimum else "inconclusive"
+    return {"usable": usable, "total": total, "fraction": fraction,
+            "confirmed_urls": confirmed, "status": status}
 
 
 INTEGRATION_TEST_HINTS_BY_SOURCE = {
@@ -1483,7 +1597,12 @@ def build_integration_ticket(
     canary_title: str,
     canary_url: str,
 ) -> dict[str, Any] | None:
-    failing_checks = [check for check in deterministic["checks"] if check["status"] == "fail"]
+    # A numerical floor is an acceptance condition. Only an observed omission
+    # (detail_depth or a reviewer defect) establishes a provider repair.
+    failing_checks = [
+        check for check in deterministic["checks"]
+        if check["status"] == "fail" and check["name"] != "detail_coverage"
+    ]
     blocking_defects = [
         defect
         for defect in reviewer.get("defects", [])
@@ -1539,7 +1658,7 @@ def build_integration_ticket(
         summary = primary.get("observed") or primary.get("integration_hint") or primary.get("type", "reviewer defect")
         defect_types.append(primary.get("type", "other"))
 
-    success_condition = "Deterministic validators all pass"
+    success_condition = "Fresh discovery resolves the ticket's actionable failures and meets any reviewed description floor"
     if canary_title or canary_url:
         success_condition += " and the canary is present in the extracted candidates"
     success_condition += "."

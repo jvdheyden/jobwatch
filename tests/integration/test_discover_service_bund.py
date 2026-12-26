@@ -165,3 +165,140 @@ def test_discover_service_bund_links_filters_to_real_job_links(monkeypatch):
     assert candidate.employer == "BSI"
     assert candidate.title == "Referentin/Referent (w/m/d) im Bereich Attack Surface Management BSI-2026-027"
     assert candidate.url == "https://www.service.bund.de/IMPORTE/Stellenangebote/editor/BVA-BSI/2026/03/6450395.html"
+
+
+def _solr_listing(*slugs, total, next_page=""):
+    cards = "".join(
+        f'<h3 class="results-list__title"><a href="/stellenangebote/stellenangebote-detail/{slug}">'
+        f'{slug.title()} IT-Sicherheit</a></h3>'
+        '<p class="results-list__meta results-list__meta--provider">ZITiS | München</p>'
+        for slug in slugs
+    )
+    return f'<span class="result-count">{total} Angebote</span>{cards}{next_page}'
+
+
+def test_solr_search_preserves_filters_pagination_and_job_text(monkeypatch):
+    from html import escape
+    from urllib.error import HTTPError
+    from urllib.parse import parse_qs, urlencode, urlsplit
+
+    root = "https://service.bund.de/stellenangebote"
+    filters = ["careerLevel:höherer Dienst", "employerOrganisation:ZITiS"]
+    query = urlencode([("tx_solr[filter][]", value) for value in filters])
+    next_page = escape(f"{root}?{query}&tx_solr%5Bq%5D=ZITiS&tx_solr%5Bpage%5D=2")
+    source = discover_jobs.SourceConfig("ZITiS", f"{root}?{query}", "service_bund_search", None, "every_run")
+    detail_urls = []
+    fail_later = False
+
+    def fetch(url, timeout):
+        params = parse_qs(urlsplit(url).query)
+        if url.startswith(f"{root}/stellenangebote-detail/"):
+            detail_urls.append(url)
+            return '''<script type="application/ld+json">
+            {"@type":"JobPosting","description":"<p>Sie prüfen verschlüsselte Verbindungen.</p>"}
+            </script>'''
+        assert params["tx_solr[q]"] == ["ZITiS"]
+        assert params["tx_solr[filter][]"] == filters
+        if params.get("tx_solr[page]") == ["2"]:
+            if fail_later:
+                raise HTTPError(url, 503, "Unavailable", {}, None)
+            return _solr_listing("erste", "zweite", total=2)
+        return _solr_listing(
+            "erste", total=2,
+            next_page=f'<a class="page-link page-forward solr-ajaxified" href="{next_page}">Weiter</a>',
+        )
+
+    monkeypatch.setattr(discover_http, "fetch_text", fetch)
+    found = discover_jobs.discover_service_bund_search(source, ["ZITiS"], 5)
+    assert found.status == "complete"
+    assert found.listing_pages_scanned == 2
+    assert [(job.title, job.employer, job.location, job.url) for job in found.candidates] == [
+        ("Erste IT-Sicherheit", "ZITiS", "München", f"{root}/stellenangebote-detail/erste"),
+        ("Zweite IT-Sicherheit", "ZITiS", "München", f"{root}/stellenangebote-detail/zweite"),
+    ]
+    assert detail_urls == [job.url for job in found.candidates]
+    assert all("prüfen verschlüsselte Verbindungen" in job.description for job in found.candidates)
+    from discover.core import enrich_candidate_descriptions
+    enrich_candidate_descriptions(found, 5)
+    assert detail_urls == [job.url for job in found.candidates]
+
+    fail_later = True
+    partial = discover_jobs.discover_service_bund_search(source, ["ZITiS"], 5)
+    assert partial.status == "partial"
+    assert partial.listing_pages_scanned == 1
+    assert [job.url for job in partial.candidates] == [f"{root}/stellenangebote-detail/erste"]
+    assert "HTTP 503" in partial.limitations[0]
+
+
+
+def test_solr_repeated_final_page_does_not_satisfy_declared_total(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    root = "https://service.bund.de/stellenangebote"
+    source = discover_jobs.SourceConfig("Bund", root, "service_bund_search", None, "every_run")
+    slugs = [f"vacancy-{number}" for number in range(15)]
+    later_page = '<a class="page-link page-forward" href="?tx_solr%5Bpage%5D=2">Weiter</a>'
+
+    def fetch(url, timeout):
+        parsed = urlsplit(url)
+        if "/stellenangebote-detail/" in parsed.path:
+            return '<script type="application/ld+json">{"@type":"JobPosting","description":"Sie prüfen sichere Verbindungen."}</script>'
+        if parse_qs(parsed.query).get("tx_solr[page]") == ["2"]:
+            return _solr_listing(*(f"{slug}?ref=page2" for slug in slugs), total=30)
+        return _solr_listing(*slugs, total=30, next_page=later_page)
+
+    monkeypatch.setattr(discover_http, "fetch_text", fetch)
+    coverage = discover_jobs.discover_service_bund_search(source, ["IT-Sicherheit"], 5)
+
+    assert coverage.status == "partial"
+    assert coverage.listing_pages_scanned == 2
+    assert coverage.result_pages_scanned == "IT-Sicherheit:2p/15"
+    assert coverage.enumerated_jobs == 15
+    assert [job.url for job in coverage.candidates] == [f"{root}/stellenangebote-detail/{slug}" for slug in slugs]
+    assert any("15 of 30" in limitation for limitation in coverage.limitations)
+
+
+def test_solr_distinguishes_empty_results_from_missing_listing(monkeypatch):
+    source = discover_jobs.SourceConfig(
+        "Bund", "https://service.bund.de/stellenangebote", "service_bund_search", None, "every_run",
+    )
+    monkeypatch.setattr(discover_http, "fetch_text", lambda *_: "<h1>Wartung</h1>")
+    failed = discover_jobs.discover_service_bund_search(source, ["Kryptographie"], 5)
+    assert failed.status == "failed"
+    assert failed.listing_pages_scanned == 0
+
+    monkeypatch.setattr(
+        discover_http, "fetch_text",
+        lambda *_: "<p>Für Ihre Suchanfrage wurden leider keine Stellenangebote gefunden.</p>",
+    )
+    empty = discover_jobs.discover_service_bund_search(source, ["Kryptographie"], 5)
+    assert empty.status == "complete"
+    assert empty.listing_pages_scanned == 1
+    assert empty.candidates == []
+
+
+def test_bsi_follows_official_search_link_and_keeps_job_when_detail_is_gone(monkeypatch):
+    from urllib.error import HTTPError
+
+    root = "https://service.bund.de/stellenangebote"
+    source = discover_jobs.SourceConfig(
+        "BSI", "https://www.bsi.bund.de/karriere", "service_bund_links", None, "every_run",
+    )
+    search = f"{root}?tx_solr%5Bq%5D=%22BSI-2026%22"
+
+    def fetch(url, timeout):
+        if url == source.url:
+            return f'<a href="{search}">Stellenangebote des BSI</a>'
+        if url == search:
+            return _solr_listing("aktuell", "abgelaufen", total=2)
+        if url.endswith("/aktuell"):
+            return '<script type="application/ld+json">{"@type":"JobPosting","description":"Sie analysieren Schadsoftware."}</script>'
+        raise HTTPError(url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(discover_http, "fetch_text", fetch)
+    coverage = discover_jobs.discover_service_bund_links(source, ["IT-Sicherheit"], 5)
+    assert coverage.status == "partial"
+    assert [(job.employer, job.url, job.description) for job in coverage.candidates] == [
+        ("BSI", f"{root}/stellenangebote-detail/aktuell", "Sie analysieren Schadsoftware."),
+        ("BSI", f"{root}/stellenangebote-detail/abgelaufen", ""),
+    ]

@@ -22,12 +22,19 @@ from discover.registry import SourceAdapter
 
 INFINEON_RESULTS_PAGE_SIZE = 10
 EIGHTFOLD_MAX_PAGES = 10
+INFINEON_MAX_PAGES = 100
+INFINEON_DETAIL_SEARCH_TERM = "cryptography"
 EIGHTFOLD_DOMAINS_BY_HOST = {
     "apply.careers.microsoft.com": "microsoft.com",
     "jobs.infineon.com": "infineon.com",
 }
 EIGHTFOLD_JSON_LD_RE = re.compile(
     r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(?P<payload>.*?)</script>',
+    flags=re.IGNORECASE | re.DOTALL,
+)
+INFINEON_ROLE_SECTIONS_RE = re.compile(
+    r"\bYour role\s+(?P<tasks>.*?)\s+Your profile\s+Qualifications and skills to help you succeed\s+"
+    r"(?P<qualifications>.*?)(?=\s+(?:#WeAreIn\b|Contact:|We are on a journey\b)|\Z)",
     flags=re.IGNORECASE | re.DOTALL,
 )
 THALES_PAYLOAD_TERM_ALIASES = {
@@ -175,6 +182,10 @@ def eightfold_detail_text(content: str) -> tuple[str, bool]:
 
 def extract_eightfold_detail_sections(content: str) -> dict[str, str]:
     detail_text, from_json_ld = eightfold_detail_text(content)
+    if from_json_ld and (role_sections := INFINEON_ROLE_SECTIONS_RE.search(detail_text)):
+        tasks = re.sub(r"(?i)\bKey responsibilities in your new role\s*", "", role_sections["tasks"], count=1)
+        detail_text = f"Responsibilities\n{tasks}\nQualifications\n{role_sections['qualifications']}"
+
     tasks = helpers.extract_visible_text_section(
         detail_text,
         EIGHTFOLD_TASK_HEADINGS,
@@ -193,6 +204,8 @@ def extract_eightfold_detail_sections(content: str) -> dict[str, str]:
         EIGHTFOLD_DETAIL_STOP_HEADINGS,
         ignored_lines=EIGHTFOLD_DETAIL_IGNORED_LINES,
     )
+    # Keep unstructured JobPosting text when the section parser cannot split it.
+    description = detail_text if not (tasks and qualifications) else ""
     if not tasks:
         tasks = helpers.extract_visible_text_marker_snippet(
             detail_text,
@@ -216,22 +229,29 @@ def extract_eightfold_detail_sections(content: str) -> dict[str, str]:
         )
     if from_json_ld and not any((tasks, qualifications, compensation)):
         tasks = helpers.normalize_whitespace(detail_text)
-    return {
+    sections = {
         "tasks": tasks,
         "qualifications": qualifications,
         "compensation": compensation,
     }
+    if from_json_ld:
+        sections["description"] = description or " ".join(part for part in sections.values() if part)
+    else:
+        # Section headings do not delimit all relevant HTML posting text.
+        sections["description"] = helpers.visible_text_from_html(content)
+    return sections
 
 
 def apply_eightfold_detail_text(candidate: Candidate, content: str, terms: list[str]) -> bool:
     sections = extract_eightfold_detail_sections(content)
-    detail_text = " ".join(part for part in sections.values() if part)
+    description = sections["description"]
     original_notes = candidate.notes
     original_terms = list(candidate.matched_terms)
-    if detail_text:
+    if description:
         candidate.matched_terms = sorted(
-            set(candidate.matched_terms + helpers.match_terms_with_aliases(detail_text, terms, THALES_PAYLOAD_TERM_ALIASES))
+            set(candidate.matched_terms + helpers.match_terms_with_aliases(description, terms, THALES_PAYLOAD_TERM_ALIASES))
         )
+        helpers.set_candidate_description(candidate, description)
 
     note_parts = [candidate.notes] if candidate.notes else []
     if sections["tasks"]:
@@ -251,15 +271,20 @@ def enrich_infineon_candidate_details(
     terms: list[str],
     timeout_seconds: int,
     limitations: list[str],
+    detail_only: dict[str, Candidate],
 ) -> int:
-    if not candidates_by_url:
-        return 0
-
     direct_job_pages_opened = 0
     failed_urls: list[str] = []
     missing_detail_urls: list[str] = []
     source_url = source.url.rstrip("/")
-    for candidate in candidates_by_url.values():
+    matched_keys = {candidate.posting_id or candidate.url for candidate in candidates_by_url.values()}
+    pending = list(candidates_by_url.values())
+    pending += [
+        candidate for key, candidate in detail_only.items()
+        if key not in matched_keys and candidate.url not in candidates_by_url
+    ]
+    for candidate in pending:
+        needs_match = not candidate.matched_terms
         if candidate.url.rstrip("/") == source_url:
             continue
         try:
@@ -268,15 +293,18 @@ def enrich_infineon_candidate_details(
             failed_urls.append(candidate.url)
             continue
         direct_job_pages_opened += 1
-        if not apply_eightfold_detail_text(candidate, detail_html, terms):
+        apply_eightfold_detail_text(candidate, detail_html, terms)
+        if not candidate.description:
             missing_detail_urls.append(candidate.url)
+        elif needs_match and candidate.matched_terms:
+            helpers.merge_candidate(candidates_by_url, candidate)
 
     if failed_urls:
-        limitations.append(f"Infineon detail page fetch errored for {len(failed_urls)} matched roles")
+        limitations.append(f"Infineon detail page fetch errored for {len(failed_urls)} postings")
     if missing_detail_urls:
         limitations.append(
             "Infineon detail page enrichment yielded no substantive role detail for "
-            f"{len(missing_detail_urls)} of {len(candidates_by_url)} matched roles"
+            f"{len(missing_detail_urls)} of {len(pending)} postings checked for detail"
         )
     return direct_job_pages_opened
 
@@ -291,11 +319,16 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
     parsed_source = urlparse(source.url)
     base_url = f"{parsed_source.scheme}://{parsed_source.netloc}"
     domain = eightfold_domain_for_source(source)
+    infineon = source.discovery_mode == "infineon_api"
+    page_limit = INFINEON_MAX_PAGES if infineon else EIGHTFOLD_MAX_PAGES
+    detail_only: dict[str, Candidate] = {}
+    queries_by_key: dict[str, list[str]] = {}
 
     for term in terms:
         term_pages_scanned = 0
         term_total = 0
         start = 0
+        term_ids: set[str] = set()
         while True:
             query = urlencode(
                 {
@@ -315,69 +348,91 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
 
             data = payload.get("data", {}) if isinstance(payload, dict) else {}
             positions = data.get("positions", [])
-            term_total = int(data.get("count", term_total or 0) or 0)
+            reported_total = int(data.get("count", term_total) or 0)
+            term_total = max(term_total, reported_total) if infineon else reported_total
             if not positions:
+                if infineon and len(term_ids) < term_total:
+                    limitations.append(f"Infineon search for '{term}' returned an empty page at offset {start} before its reported total")
                 break
 
             term_pages_scanned += 1
             total_pages_scanned += 1
+            previous_term_count = len(term_ids)
             for position in positions:
                 job_id = str(position.get("id") or position.get("atsJobId") or "")
-                if job_id:
-                    raw_seen_ids.add(job_id)
+                position_url = position.get("positionUrl")
+                url = urljoin(source.url, position_url) if position_url else ""
+                if infineon and url:
+                    url = helpers.normalize_url_without_fragment(url)
+                key = (job_id or url) if infineon else job_id
+                if key:
+                    raw_seen_ids.add(key)
+                    if infineon:
+                        term_ids.add(key)
+                        matched_queries = queries_by_key.setdefault(key, [])
+                        if term not in matched_queries:
+                            matched_queries.append(term)
                 title = position.get("name") or "unknown"
-                url = urljoin(source.url, position.get("positionUrl") or "")
                 location = "; ".join(position.get("locations") or position.get("standardizedLocations") or []) or "unknown"
                 workplace_values = position.get("efcustomTextWorkplaceType") or []
                 remote = workplace_values[0] if workplace_values else (position.get("workLocationOption") or "unknown")
                 department = position.get("department") or ""
+                display_job_id = str(position.get("displayJobId") or "")
                 searchable_text = " ".join(
-                    part
-                    for part in [title, location, remote, department, position.get("displayJobId") or ""]
-                    if part
+                    part for part in [title, location, remote, department, display_job_id] if part
                 )
                 matched_terms = sorted(
                     set(helpers.match_terms_with_aliases(searchable_text, terms, THALES_PAYLOAD_TERM_ALIASES))
                 )
-                if not matched_terms:
+                check_detail = infineon and term.casefold() == INFINEON_DETAIL_SEARCH_TERM and url
+                if not matched_terms and not check_detail:
                     continue
-                helpers.merge_candidate(
-                    candidates_by_url,
-                    Candidate(
-                        employer=source.source,
-                        title=title,
-                        url=url or source.url,
-                        posting_id=job_id,
-                        source_url=source.url,
-                        location=location,
-                        remote=remote,
-                        matched_terms=matched_terms,
-                        notes=f"Enumerated through Eightfold PCSx search for '{term}'",
-                    ),
+                candidate = Candidate(
+                    employer=source.source,
+                    title=title,
+                    url=url or source.url,
+                    posting_id=job_id,
+                    source_url=source.url,
+                    location=location,
+                    remote=remote,
+                    matched_terms=matched_terms,
+                    notes=f"Enumerated through Eightfold PCSx search for '{term}'",
                 )
+                if matched_terms:
+                    helpers.merge_candidate(candidates_by_url, candidate)
+                else:
+                    detail_only.setdefault(key, candidate)
 
+            if infineon and len(term_ids) == previous_term_count:
+                limitations.append(f"Infineon search for '{term}' made no progress at offset {start}")
+                break
             start += len(positions)
-            if len(positions) < INFINEON_RESULTS_PAGE_SIZE:
+            fetched = len(term_ids) if infineon else start
+            if term_total and fetched >= term_total:
                 break
-            if term_total and start >= term_total:
+            if len(positions) < INFINEON_RESULTS_PAGE_SIZE and (not infineon or not term_total):
                 break
-            if term_pages_scanned >= EIGHTFOLD_MAX_PAGES:
-                limitations.append(f"Eightfold PCSx search for '{term}' hit the page cap ({EIGHTFOLD_MAX_PAGES})")
+            if term_pages_scanned >= page_limit:
+                limitations.append(f"Eightfold PCSx search for '{term}' hit the page cap ({page_limit})")
                 break
 
-        term_summaries.append(f"{term}={term_pages_scanned}p/{term_total}")
+        count = f"{len(term_ids)} of {term_total}" if infineon else str(term_total)
+        term_summaries.append(f"{term}={term_pages_scanned}p/{count}")
 
     if errored_terms:
         limitations.append("Errored terms: " + ", ".join(sorted(set(errored_terms))))
 
     direct_job_pages_opened = 0
-    if source.discovery_mode == "infineon_api":
+    if infineon:
+        for key, candidate in detail_only.items():
+            candidate.notes = f"Enumerated through Eightfold PCSx searches: {', '.join(queries_by_key[key])}"
         direct_job_pages_opened = enrich_infineon_candidate_details(
             source,
             candidates_by_url,
             terms,
             timeout_seconds,
             limitations,
+            detail_only,
         )
 
     return Coverage(

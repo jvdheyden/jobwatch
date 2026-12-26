@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
+from urllib.error import HTTPError
 
 from discover import helpers, http
 from discover.core import Candidate, Coverage, SourceConfig
@@ -20,20 +22,17 @@ def build_ibm_title_query(terms: list[str]) -> str:
         normalized = term.strip()
         if not normalized:
             continue
-        escaped = normalized.replace("\\", "\\\\").replace('"', '\\"')
-        if " " in normalized or "-" in normalized:
-            query_terms.append(f'"{escaped}"')
-        else:
-            query_terms.append(escaped)
-    if not query_terms:
-        return ""
-    return "title:(" + " OR ".join(query_terms) + ")"
+        escaped = re.sub(r'([+|\-"*()~\\])', r"\\\1", normalized)
+        if any(character.isspace() for character in normalized) or "-" in normalized:
+            escaped = f'"{escaped}"'
+        query_terms.append(escaped)
+    return " | ".join(query_terms)
 
 
 def build_ibm_search_payload(offset: int, size: int, title_query: str | None = None) -> dict[str, Any]:
     must_clauses: list[dict[str, Any]] = []
     if title_query:
-        must_clauses.append({"query_string": {"query": title_query}})
+        must_clauses.append({"simple_query_string": {"query": title_query, "fields": ["title"]}})
     return {
         "appId": "careers",
         "scopes": ["careers2"],
@@ -106,32 +105,50 @@ def should_keep_ibm_candidate(source: SourceConfig, title: str, matched_terms: l
 def discover_ibm_api(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     candidates_by_url: dict[str, Candidate] = {}
     raw_seen_ids: set[str] = set()
+    eligible_urls_by_id: dict[str, str] = {}
     pages_scanned = 0
     total_hits = 0
     offset = 0
+    valid_response = False
+    limitations: list[str] = []
     title_query = build_ibm_title_query(terms)
 
     while True:
         payload = build_ibm_search_payload(offset, IBM_RESULTS_PAGE_SIZE, title_query=title_query)
-        response = http.post_json(
-            IBM_SEARCH_API_URL,
-            payload,
-            timeout_seconds,
-            headers={"Referer": "https://www.ibm.com/"},
-        )
-        if not isinstance(response, dict) or not isinstance(response.get("hits"), dict) or not isinstance(response["hits"].get("hits"), list):
-            raise ValueError("IBM search response is missing hits.hits list")
-        hits = response["hits"]
-        total = hits.get("total", {})
-        total_hits = int(total.get("value", total_hits or 0) or 0)
-        page_hits = hits.get("hits", [])
+        try:
+            response = http.post_json(
+                IBM_SEARCH_API_URL,
+                payload,
+                timeout_seconds,
+                headers={"Referer": "https://www.ibm.com/"},
+            )
+        except Exception as exc:
+            detail = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+            limitations.append(f"IBM search failed at offset {offset}: {detail}")
+            break
+        hits = response.get("hits") if isinstance(response, dict) else None
+        page_hits = hits.get("hits") if isinstance(hits, dict) else None
+        total = hits.get("total") if isinstance(hits, dict) else None
+        reported_total = total.get("value") if isinstance(total, dict) else total
+        if (
+            not isinstance(page_hits, list)
+            or not all(isinstance(hit, dict) and isinstance(hit.get("_source"), dict) for hit in page_hits)
+            or type(reported_total) is not int
+            or reported_total < 0
+            or (not page_hits and offset == 0 and reported_total > 0)
+        ):
+            limitations.append(f"Malformed IBM search results at offset {offset}")
+            break
+        valid_response = True
+        total_hits = max(total_hits, reported_total)
         if not page_hits:
             break
 
         pages_scanned += 1
+        previous_count = len(raw_seen_ids)
         for hit in page_hits:
-            source_payload = hit.get("_source", {})
-            job_id = hit.get("_id") or source_payload.get("url") or ""
+            source_payload = hit["_source"]
+            job_id = hit.get("_id") or source_payload.get("url")
             if job_id:
                 raw_seen_ids.add(job_id)
             title = source_payload.get("title") or "unknown"
@@ -147,6 +164,8 @@ def discover_ibm_api(source: SourceConfig, terms: list[str], timeout_seconds: in
                 continue
             if not should_keep_ibm_candidate(source, title, matched_terms):
                 continue
+            if job_id:
+                url = eligible_urls_by_id.setdefault(job_id, url)
             note_parts = ["Enumerated through IBM careers search API with title-scoped server-side filtering"]
             if description:
                 note_parts.append(f"Summary: {helpers.truncate_text(description, 220)}")
@@ -164,17 +183,17 @@ def discover_ibm_api(source: SourceConfig, terms: list[str], timeout_seconds: in
                 ),
             )
 
+        if len(raw_seen_ids) == previous_count:
+            limitations.append(f"IBM search made no progress at offset {offset}")
+            break
         offset += len(page_hits)
         if len(page_hits) < IBM_RESULTS_PAGE_SIZE:
             break
         if total_hits and offset >= total_hits:
             break
 
-    limitations: list[str] = []
-    status = "complete"
     unique_hits = len(raw_seen_ids)
-    if total_hits and unique_hits < total_hits:
-        status = "partial"
+    if unique_hits < total_hits:
         limitations.append(
             f"IBM API reported {total_hits} hits but only {unique_hits} unique records were observed across paged results"
         )
@@ -186,12 +205,12 @@ def discover_ibm_api(source: SourceConfig, terms: list[str], timeout_seconds: in
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status=status,
+        status=("partial" if valid_response else "failed") if limitations else "complete",
         listing_pages_scanned=pages_scanned,
         search_terms_tried=terms,
-        result_pages_scanned=f"full_index={pages_scanned}p/{unique_hits or total_hits}of{total_hits or unique_hits}",
+        result_pages_scanned=f"full_index={pages_scanned}p/{unique_hits}of{total_hits}",
         direct_job_pages_opened=0,
-        enumerated_jobs=unique_hits or total_hits,
+        enumerated_jobs=unique_hits,
         matched_jobs=len(candidates_by_url),
         limitations=limitations,
         candidates=list(candidates_by_url.values()),

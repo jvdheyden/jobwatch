@@ -12,13 +12,16 @@ from pathlib import Path
 from typing import Any
 
 from agent_provider import resolve_agent_bin, resolve_agent_provider
+from discover.constants import DEFAULT_TIMEOUT_SECONDS
 from runtime_env import RuntimeEnvError, apply_runtime_env
 from source_quality import (
     DEFAULT_REVIEW_TIMEOUT_SECONDS,
     build_integration_ticket,
+    canary_verification,
     generated_at,
     infer_integration_test_hint,
     load_source_coverage,
+    reviewed_description_coverage,
     review_source_with_llm,
     source_slug,
     validate_source_coverage,
@@ -66,8 +69,14 @@ def main() -> int:
     parser.add_argument(
         "--timeout-seconds",
         type=int,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help="Network timeout in seconds for canary checks and evaluation page fetches (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--reviewer-timeout-seconds",
+        type=int,
         default=DEFAULT_REVIEW_TIMEOUT_SECONDS,
-        help="Timeout for reviewer/raw page fetches",
+        help="Timeout in seconds for the LLM reviewer subprocess (default: %(default)s)",
     )
     parser.add_argument("--canary-expires-on", help="Canary review deadline; past deadlines trigger independent rechecking, not assumed closure")
     parser.add_argument("--min-candidates", type=int, help="Independently reviewed candidate floor for this configured search")
@@ -161,6 +170,7 @@ def main() -> int:
                 canary_url=args.canary_url,
                 reviewer_bin=reviewer_bin,
                 timeout_seconds=args.timeout_seconds,
+                reviewer_timeout_seconds=args.reviewer_timeout_seconds,
                 provider=reviewer_provider,
                 ambiguous_description_urls=deterministic["description_coverage"]["ambiguous_urls"],
             )
@@ -224,6 +234,7 @@ def main() -> int:
         print(json.dumps(payload, indent=2))
         return 1
 
+    reviewed_coverage = reviewed_description_coverage(deterministic, reviewer, args.min_detail_fraction)
     integration_ticket = build_integration_ticket(
         args.track,
         source,
@@ -232,12 +243,25 @@ def main() -> int:
         canary_title=args.canary_title,
         canary_url=args.canary_url,
     )
-    final_status = "inconclusive" if deterministic["verification"] == "inconclusive" else "pass"
+    browser_detail_inconclusive = not reviewed_coverage["usable"] and any(
+        check["name"] == "browser_fallback_quality" and check["status"] == "warn"
+        for check in deterministic["checks"]
+    )
+    detail_inconclusive = browser_detail_inconclusive or reviewed_coverage["status"] == "inconclusive"
     if integration_ticket:
+        verification = "failed"
+        quality_level = "configured"
         final_status = "integration_needed"
-    if (deterministic["confidence"] == "failed" and reviewer.get("status") == "blocked"
-            and not deterministic["description_coverage"]["demonstrated_omissions"]):
-        final_status = "blocked"
+        if (reviewer.get("status") == "blocked"
+                and not deterministic["description_coverage"]["demonstrated_omissions"]
+                and integration_ticket["failing_checks"] != ["execution_complete"]):
+            final_status = "blocked"
+    else:
+        verification = "inconclusive" if detail_inconclusive else canary_verification(deterministic["canary_results"])
+        quality_level = "configured" if detail_inconclusive else "basic_support"
+        if verification == "independently_verified":
+            quality_level = verification
+        final_status = "inconclusive" if verification == "inconclusive" else "pass"
 
     payload = {
         "schema_version": 1,
@@ -249,9 +273,10 @@ def main() -> int:
         "canary": {"title": args.canary_title, "url": args.canary_url},
         "canary_review": canary_review,
         "canaries": resolved,
-        "verification": deterministic["verification"],
-        "quality_level": "configured" if integration_ticket else deterministic["quality_level"],
+        "verification": verification,
+        "quality_level": quality_level,
         "deterministic": deterministic,
+        "reviewed_description_coverage": reviewed_coverage,
         "reviewer": reviewer,
         "final_status": final_status,
         "integration_ticket": integration_ticket,

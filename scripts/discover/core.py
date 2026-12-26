@@ -200,14 +200,28 @@ def enrich_candidate_descriptions(
 
         def fetch_description(url: str, timeout: int) -> str:
             return fetch_notion_description(url, timeout, deadline=deadline)
+    elif coverage.discovery_mode == "bnd_career_search":
+        from discover.sources.public_service import BND_HTTP_HEADERS
+
+        def fetch_description(url: str, timeout: int) -> str:
+            return helpers.visible_text_from_html(http.fetch_text(url, timeout, headers=BND_HTTP_HEADERS))
     else:
         if coverage.discovery_mode in {"thales_html", "thales_browser"}:
             from discover.sources.thales import thales_description as extract_description
+        elif coverage.discovery_mode == "workday_api":
+            from discover.sources.workday import workday_html_description as extract_description
         else:
             extract_description = helpers.visible_text_from_html
 
         def fetch_description(url: str, timeout: int) -> str:
-            return extract_description(http.fetch_text(url, timeout))
+            html = http.fetch_text(url, timeout)
+            if coverage.discovery_mode == "eightfold_api":
+                from discover.sources.eightfold import extract_eightfold_json_ld_description
+
+                structured_description = extract_eightfold_json_ld_description(html)
+                if structured_description:
+                    return helpers.visible_text_from_html(structured_description)
+            return extract_description(html)
 
     for candidate in coverage.candidates:
         if candidate.description:
@@ -229,7 +243,9 @@ def enrich_candidate_descriptions(
         except Exception:
             failures += 1
             continue
-        if coverage.discovery_mode == "bundeswehr_jobsuche" and helpers.is_bundeswehr_loading_shell(text):
+        if (coverage.discovery_mode == "workday_api" and not text) or (
+            coverage.discovery_mode == "bundeswehr_jobsuche" and helpers.is_bundeswehr_loading_shell(text)
+        ):
             failures += 1
             continue
         helpers.set_candidate_description(candidate, text, char_budget=char_budget)

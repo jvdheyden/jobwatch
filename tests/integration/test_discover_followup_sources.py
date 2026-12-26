@@ -118,7 +118,7 @@ def test_discover_workday_api_lists_board_and_builds_detail_urls(monkeypatch):
         cadence_group="every_3_runs",
     )
 
-    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None):
+    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         assert url == "https://example.wd1.myworkdayjobs.com/wday/cxs/example/Example/jobs"
         assert payload == {"limit": 20, "offset": 0, "searchText": ""}
         assert headers == {"Referer": source.url}
@@ -180,7 +180,7 @@ def test_discover_workday_api_keeps_candidate_when_detail_fetch_fails(monkeypatc
         cadence_group="every_3_runs",
     )
 
-    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None):
+    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         return {
             "total": 1,
             "jobPostings": [
@@ -334,6 +334,21 @@ def test_discover_infineon_api_enriches_kept_candidates_from_detail_pages(monkey
         last_checked=None,
         cadence_group="every_3_runs",
     )
+    postings = {
+        101: (
+            "Principal Security Architect",
+            "Design identity security architecture for zero trust authentication. "
+            "Work with application teams to review identity flows across internal services, document trust boundaries, "
+            "and define requirements for authentication and authorization during the transition from legacy systems. "
+            "Build a reference implementation for service identities.",
+            "Experience with cryptography, secure hardware, and protocol design.",
+        ),
+        102: (
+            "Hardware Security Engineer",
+            "Build fault injection test rigs for secure microcontrollers.",
+            "Experience with embedded C and differential power analysis.",
+        ),
+    }
 
     def fake_fetch_json(url: str, timeout_seconds: int):
         query = parse_qs(urlparse(url).query)
@@ -342,34 +357,47 @@ def test_discover_infineon_api_enriches_kept_candidates_from_detail_pages(monkey
             return {"data": {"count": 0, "positions": []}}
         return {
             "data": {
-                "count": 1,
+                "count": len(postings),
                 "positions": [
                     {
-                        "id": 563808969188654,
-                        "displayJobId": "HRC1234567",
-                        "name": "Principal Security Architect",
+                        "id": posting_id,
+                        "displayJobId": 10000 + posting_id,
+                        "name": title,
                         "locations": ["Munich (Germany)"],
                         "department": "Information Technology",
                         "workLocationOption": "Hybrid",
-                        "positionUrl": "/careers/job/563808969188654",
+                        "positionUrl": f"/careers/job/{posting_id}",
                     }
+                    for posting_id, (title, _, _) in postings.items()
                 ],
             }
         }
 
     def fake_fetch_text(url: str, timeout_seconds: int):
-        assert url == "https://jobs.infineon.com/careers/job/563808969188654"
         assert timeout_seconds == 5
-        return """
+        posting_id = int(url.rsplit("/", 1)[-1])
+        assert url == f"https://jobs.infineon.com/careers/job/{posting_id}"
+        _, tasks, qualifications = postings[posting_id]
+        if posting_id == 102:
+            payload = json.dumps({
+                "@type": "JobPosting",
+                "description": (
+                    f"Are you in? Your role Key responsibilities in your new role {tasks} "
+                    f"Your profile Qualifications and skills to help you succeed {qualifications} "
+                    "#WeAreIn for driving decarbonization and digitalization."
+                ),
+            })
+            return f'<script type="application/ld+json">{payload}</script>'
+        return f"""
         <html><body>
           <h2>In your new role you will</h2>
           <ul>
-            <li>Design identity security architecture for zero trust authentication.</li>
+            <li>{tasks}</li>
           </ul>
           <h2>You are best equipped for this task if you have</h2>
-          <p>Experience with cryptography, secure hardware, and protocol design.</p>
+          <p>{qualifications}</p>
           <h2>Contact</h2>
-          <p>This contact copy should not be included.</p>
+          <p>Contact our recruitment team.</p>
         </body></html>
         """
 
@@ -379,13 +407,123 @@ def test_discover_infineon_api_enriches_kept_candidates_from_detail_pages(monkey
     coverage = discover_jobs.discover_infineon_api(source, ["security", "cryptography"], timeout_seconds=5)
 
     assert coverage.status == "complete"
-    assert coverage.direct_job_pages_opened == 1
-    candidate = coverage.candidates[0]
-    assert candidate.matched_terms == ["cryptography", "security"]
-    assert "Enumerated through Eightfold PCSx search for 'security'" in candidate.notes
-    assert "Tasks: Design identity security architecture for zero trust authentication." in candidate.notes
-    assert "Qualifications: Experience with cryptography, secure hardware, and protocol design." in candidate.notes
-    assert "contact copy" not in candidate.notes
+    assert coverage.direct_job_pages_opened == 2
+    candidates = {job["posting_id"]: job for job in discover_jobs.coverage_to_dict(coverage)["candidates"]}
+    assert set(candidates) == {"101", "102"}
+    _, tasks, qualifications = postings[102]
+    assert candidates["102"]["description"] == f"{tasks} {qualifications}"
+    architect = candidates["101"]
+    _, tasks, qualifications = postings[101]
+    assert architect["description"] == (
+        f"In your new role you will {tasks} You are best equipped for this task if you have {qualifications} "
+        "Contact Contact our recruitment team."
+    )
+    assert architect["matched_terms"] == ["cryptography", "security"]
+    assert "Enumerated through Eightfold PCSx search for 'security'" in architect["notes"]
+    assert "Tasks: Design identity security architecture for zero trust authentication." in architect["notes"]
+    assert "Qualifications: Experience with cryptography, secure hardware, and protocol design." in architect["notes"]
+    assert "Build a reference implementation" not in architect["notes"]
+    assert "recruitment team" not in architect["notes"]
+
+
+@pytest.mark.parametrize("final_page", ["complete", "empty", "empty_zero_count", "repeated", "error"])
+def test_infineon_checks_past_page_ten_and_reports_early_termination(monkeypatch, final_page):
+    source = discover_jobs.SourceConfig(
+        source="Infineon", url="https://jobs.infineon.com/careers",
+        discovery_mode="infineon_api", cadence_group="daily", last_checked=None,
+    )
+    offsets = []
+    detail_requests = []
+
+    def search(url, timeout):
+        offset = int(parse_qs(urlparse(url).query)["start"][0])
+        offsets.append(offset)
+        if offset == 100 and final_page == "error":
+            raise TimeoutError
+        if offset == 100 and final_page == "empty_zero_count":
+            return {"data": {"count": 0, "positions": []}}
+        ids = range(offset + 1, min(offset + 11, 103))
+        if offset == 100 and final_page == "empty":
+            ids = []
+        if offset == 100 and final_page == "repeated":
+            ids = range(91, 101)
+        return {"data": {"count": 102, "positions": [
+            {"id": job_id, "name": "Engineering Intern", "positionUrl": f"/careers/job/{job_id}"}
+            for job_id in ids
+        ]}}
+
+    def detail(url, timeout):
+        job_id = int(url.rsplit("/", 1)[-1])
+        detail_requests.append(job_id)
+        body = "Study cryptography for secure hardware." if job_id == 101 else "Maintain laboratory equipment."
+        return f"<h2>Responsibilities</h2><p>{body}</p>"
+
+    monkeypatch.setattr(discover_http, "fetch_json", search)
+    monkeypatch.setattr(discover_http, "fetch_text", detail)
+    coverage = discover_jobs.discover_infineon_api(source, ["cryptography"], timeout_seconds=5)
+
+    assert offsets == list(range(0, 101, 10))
+    expected_count = 102 if final_page == "complete" else 100
+    assert detail_requests == list(range(1, expected_count + 1))
+    assert f"{expected_count} of 102" in coverage.result_pages_scanned
+    assert coverage.enumerated_jobs == expected_count
+    if final_page == "complete":
+        assert coverage.status == "complete"
+        [job] = coverage.candidates
+        assert job.posting_id == "101"
+        assert "Study cryptography for secure hardware." in job.description
+    else:
+        assert coverage.status == "partial"
+        assert not coverage.candidates
+        reason = {
+            "empty": "empty page", "empty_zero_count": "empty page",
+            "repeated": "no progress", "error": "Errored terms",
+        }[final_page]
+        assert any(reason in limitation for limitation in coverage.limitations)
+
+
+def test_infineon_admits_url_only_and_untruncated_detail_matches(monkeypatch):
+    source = discover_jobs.SourceConfig("Infineon", "https://jobs.infineon.com/careers", "infineon_api", None, "every_run")
+    fetched = []
+
+    def search(url, timeout):
+        term = parse_qs(urlparse(url).query)["query"][0]
+        url_only = {"name": "Engineering Intern", "positionUrl": "/careers/job/451"}
+        if term == "privacy":
+            return {"data": {"count": 1, "positions": [{
+                **url_only, "positionUrl": "https://jobs.infineon.com/careers/job/451/#details",
+            }]}}
+        return {"data": {"count": 2, "positions": [
+            url_only, {"id": 452, "name": "Engineering Intern", "positionUrl": "/careers/job/452"},
+        ]}}
+
+    def detail(url, timeout):
+        fetched.append(url)
+        if url.endswith("/451"):
+            return "<h2>Responsibilities</h2><p>Review privacy impact assessments.</p>"
+        return (
+            "<h2>Responsibilities</h2><p>" + "Maintain test fixtures and document results. " * 120
+            + "Apply cryptography to embedded devices.</p>"
+        )
+
+    monkeypatch.setattr(discover_http, "fetch_json", search)
+    monkeypatch.setattr(discover_http, "fetch_text", detail)
+    coverage = discover_jobs.discover_infineon_api(source, ["Cryptography", "privacy"], timeout_seconds=5)
+
+    assert coverage.status == "complete"
+    assert coverage.enumerated_jobs == 2
+    assert fetched == [
+        "https://jobs.infineon.com/careers/job/451", "https://jobs.infineon.com/careers/job/452",
+    ]
+    assert coverage.direct_job_pages_opened == 2
+    url_only, late_match = coverage.candidates
+    assert url_only.posting_id == ""
+    assert url_only.matched_terms == ["privacy"]
+    assert "Review privacy impact assessments." in url_only.description
+    assert late_match.posting_id == "452"
+    assert late_match.matched_terms == ["Cryptography"]
+    assert late_match.description_truncated
+    assert "cryptography" not in late_match.description
 
 
 def test_extract_eightfold_detail_sections_prefers_jobposting_json_ld():
@@ -845,6 +983,122 @@ def test_discover_personio_page_enriches_embedded_jobs_from_xml_feed(monkeypatch
     assert candidate.location == "Munich"
     assert "Tasks: Plan and execute flight tests for autonomous UAV systems." in candidate.notes
     assert "Qualifications: Professional UAV flight-test and systems engineering experience." in candidate.notes
+
+
+def test_ibm_title_search_uses_supported_query_and_keeps_later_jobs(monkeypatch):
+    from urllib.error import HTTPError
+
+    source = discover_jobs.SourceConfig(
+        "IBM", "https://www.ibm.com/careers/search", "ibm_api", None, "every_run",
+    )
+    terms = ["post-quantum", "security architect"]
+    monkeypatch.setattr(ibm_provider, "IBM_RESULTS_PAGE_SIZE", 2)
+    offsets = []
+    first = {
+        "_id": "one",
+        "_source": {
+            "title": "Post-quantum Security Engineer",
+            "url": "https://careers.ibm.com/careers/JobDetail?jobId=1",
+            "description": "Work with industry partners to develop...",
+        },
+    }
+    second = {
+        "_id": "two",
+        "_source": {
+            "title": "Security Architect",
+            "url": "https://careers.ibm.com/careers/JobDetail?jobId=2",
+        },
+    }
+    reject_offset = None
+
+    def post(url, payload, timeout, headers=None):
+        assert payload["query"] == {
+            "bool": {"must": [{
+                "simple_query_string": {
+                    "query": r'"post\-quantum" | "security architect"',
+                    "fields": ["title"],
+                },
+            }]},
+        }
+        offset = payload["from"]
+        offsets.append(offset)
+        if offset == reject_offset:
+            raise HTTPError(url, 400, "Bad Request", {}, None)
+        hits = [first, first] if offset == 0 else [second]
+        return {"hits": {"total": {"value": 3}, "hits": hits}}
+
+    monkeypatch.setattr(discover_http, "post_json", post)
+    coverage = discover_jobs.discover_ibm_api(source, terms, 5)
+    assert offsets == [0, 2]
+    assert coverage.enumerated_jobs == 2
+    assert coverage.result_pages_scanned == "full_index=2p/2of3"
+    assert coverage.status == "partial"
+    assert [job.url for job in coverage.candidates] == [
+        "https://careers.ibm.com/careers/JobDetail?jobId=1",
+        "https://careers.ibm.com/careers/JobDetail?jobId=2",
+    ]
+    assert not coverage.candidates[0].description
+
+    reject_offset = 2
+    partial = discover_jobs.discover_ibm_api(source, terms, 5)
+    assert partial.status == "partial"
+    assert [job.title for job in partial.candidates] == ["Post-quantum Security Engineer"]
+    assert "offset 2: HTTP 400" in partial.limitations[0]
+
+    reject_offset = 0
+    failed = discover_jobs.discover_ibm_api(source, terms, 5)
+    assert failed.status == "failed"
+    assert failed.enumerated_jobs == 0
+
+
+
+def test_ibm_research_keeps_evidence_from_a_later_duplicate(monkeypatch):
+    source = discover_jobs.SourceConfig(
+        "IBM Research", "https://www.ibm.com/careers/search", "ibm_api", None, "every_run",
+    )
+    monkeypatch.setattr(ibm_provider, "IBM_RESULTS_PAGE_SIZE", 2)
+    offsets = []
+
+    def hit(job_id, summary):
+        return {
+            "_id": str(job_id),
+            "_source": {
+                "title": f"Research Scientist {job_id}",
+                "url": f"https://careers.ibm.com/careers/JobDetail?jobId={job_id}",
+                "description": summary,
+            },
+        }
+
+    def post(url, payload, timeout, headers=None):
+        offset = payload["from"]
+        offsets.append(offset)
+        page = [hit(1, "Develop statistical models."), hit(2, "Investigate robotics.")] if offset == 0 else [
+            hit(1, "Study applied cryptography."), hit(3, "Research computer vision."),
+        ]
+        return {"hits": {"total": {"value": 3}, "hits": page}}
+
+    monkeypatch.setattr(discover_http, "post_json", post)
+    coverage = discover_jobs.discover_ibm_api(source, ["research scientist", "cryptography"], 5)
+
+    assert offsets == [0, 2]
+    assert coverage.status == "complete"
+    assert coverage.enumerated_jobs == 3
+    assert [job.url for job in coverage.candidates] == ["https://careers.ibm.com/careers/JobDetail?jobId=1"]
+    assert coverage.candidates[0].matched_terms == ["cryptography", "research scientist"]
+    assert "Study applied cryptography." in coverage.candidates[0].notes
+
+
+def test_ibm_explicit_empty_search_is_complete(monkeypatch):
+    source = discover_jobs.SourceConfig(
+        "IBM Research", "https://www.ibm.com/careers/search", "ibm_api", None, "every_run",
+    )
+    monkeypatch.setattr(
+        discover_http, "post_json", lambda *a, **k: {"hits": {"total": {"value": 0}, "hits": []}},
+    )
+    coverage = discover_jobs.discover_ibm_api(source, ["postdoctoral"], 5)
+    assert coverage.status == "complete"
+    assert coverage.result_pages_scanned == "full_index=0p/0of0"
+    assert coverage.candidates == []
 
 
 def test_discover_ibm_api_filters_ibm_research_generic_noise_and_keeps_canary_detail(monkeypatch):
@@ -1620,6 +1874,93 @@ def test_discover_alphatheta_falls_back_to_generic_enumeration(monkeypatch):
     assert candidate.url == "https://alphatheta.com/careers/security-engineer"
 
 
+@pytest.mark.parametrize(
+    ("response", "reason"),
+    [
+        ({"data": None}, "data object"),
+        ({"data": {"jobBoard": None}}, "no jobBoard"),
+        ({"data": {"jobBoard": {"teams": []}}}, "jobPostings list"),
+        ({"data": {"jobBoard": {"jobPostings": {}}}}, "jobPostings list"),
+        ({"data": None, "errors": [{"message": "raw upstream diagnostic"}]}, "GraphQL errors"),
+    ],
+)
+def test_ashby_invalid_board_is_failed_not_empty(monkeypatch, response, reason):
+    source = discover_jobs.SourceConfig("Ashby", "https://jobs.ashbyhq.com/example", "ashby_api", None, "every_run")
+    monkeypatch.setattr(discover_http, "post_json", lambda *args, **kwargs: response)
+    coverage = discover_jobs.discover_ashby_api(source, ["security"], 5)
+    assert coverage.status == "failed"
+    assert reason in coverage.limitations[0]
+    assert "raw upstream diagnostic" not in coverage.limitations[0]
+
+
+def test_ashby_null_detail_preserves_other_roles_and_explicit_empty_board(monkeypatch):
+    source = discover_jobs.SourceConfig(
+        "Ashby", "https://jobs.ashbyhq.com/Example%20Org", "ashby_api", None, "every_run",
+    )
+    postings = [
+        {"id": "missing", "title": "Security Engineer"},
+        {"id": "healthy", "title": "Security Architect"},
+    ]
+
+    def post(url, payload, timeout, headers=None):
+        variables = payload["variables"]
+        assert variables["organizationHostedJobsPageName"] == "Example Org"
+        if payload["operationName"] == "ApiJobBoardWithTeams":
+            return {"data": {"jobBoard": {"teams": None, "jobPostings": postings}}}
+        if variables["jobPostingId"] == "missing":
+            return {"data": {"jobPosting": None}}
+        return {"data": {"jobPosting": {"descriptionHtml": "<p>Conduct secure design reviews.</p>"}}}
+
+    monkeypatch.setattr(discover_http, "post_json", post)
+    coverage = discover_jobs.discover_ashby_api(source, ["security"], 5)
+    assert coverage.status == "partial"
+    assert coverage.direct_job_pages_opened == 1
+    assert "no jobPosting record" in coverage.limitations[0]
+    assert [(job.url, job.description) for job in coverage.candidates] == [
+        ("https://jobs.ashbyhq.com/Example%20Org/missing", ""),
+        ("https://jobs.ashbyhq.com/Example%20Org/healthy", "Conduct secure design reviews."),
+    ]
+
+    postings.clear()
+    verified_empty = discover_jobs.discover_ashby_api(source, ["security"], 5)
+    assert verified_empty.status == "complete"
+    assert verified_empty.enumerated_jobs == 0
+
+
+
+@pytest.mark.parametrize("error_stage", ["board", "detail"])
+def test_ashby_keeps_usable_graphql_data_alongside_field_errors(monkeypatch, error_stage):
+    source = discover_jobs.SourceConfig(
+        "Ashby", "https://jobs.ashbyhq.com/example", "ashby_api", None, "every_run",
+    )
+    board = {"jobBoard": {"teams": [], "jobPostings": [
+        {"id": "job-1", "title": "Security Engineer", "compensationTierSummary": None},
+    ]}}
+    detail = {"jobPosting": {
+        "descriptionHtml": "<p>Perform security design reviews.</p>",
+        "compensationTierSummary": None,
+    }}
+
+    def post(url, payload, timeout, headers=None):
+        stage = "board" if payload["operationName"] == "ApiJobBoardWithTeams" else "detail"
+        response = {"data": board if stage == "board" else detail}
+        if stage == error_stage:
+            path = ["jobBoard", "jobPostings", 0] if stage == "board" else ["jobPosting"]
+            response["errors"] = [{"message": "upstream internal diagnostic", "path": [*path, "compensationTierSummary"]}]
+        return response
+
+    monkeypatch.setattr(discover_http, "post_json", post)
+    coverage = discover_jobs.discover_ashby_api(source, ["security"], 5)
+
+    assert coverage.status == "partial"
+    assert coverage.enumerated_jobs == coverage.direct_job_pages_opened == 1
+    assert [(job.url, job.description) for job in coverage.candidates] == [
+        ("https://jobs.ashbyhq.com/example/job-1", "Perform security design reviews."),
+    ]
+    assert any(error_stage in note.lower() and "GraphQL" in note for note in coverage.limitations)
+    assert all("upstream internal diagnostic" not in note for note in coverage.limitations)
+
+
 def test_discover_ashby_api_enriches_candidates_with_detail_sections(monkeypatch):
     source = discover_jobs.SourceConfig(
         source="Example Ashby",
@@ -1827,3 +2168,139 @@ def test_discover_personio_page_falls_back_to_xml_feed(monkeypatch):
     assert candidate.title == "Senior Security Engineer"
     assert candidate.url == "https://example.jobs.personio.de/job/4242"
     assert candidate.location == "Berlin"
+
+
+def test_workday_counts_valid_empty_responses_and_reports_listing_failures(monkeypatch):
+    source = discover_jobs.SourceConfig(
+        "Workday", "https://example.wd1.myworkdayjobs.com/Example", "workday_api", None, "every_run",
+    )
+    terms = ["empty", "malformed", "timeout"]
+    attempted = []
+
+    def post(url, payload, timeout, headers=None, **kwargs):
+        term = payload["searchText"]
+        attempted.append(term)
+        if term == "timeout":
+            raise TimeoutError("internal detail must not reach coverage")
+        if term == "malformed":
+            return {"total": "bad", "jobPostings": []}
+        return {"total": 0, "jobPostings": []}
+
+    monkeypatch.setattr(discover_http, "post_json", post)
+    coverage = discover_jobs.discover_workday_api(source, terms, 5)
+    # The board listing comes first; failed searches are tried once more at the end.
+    assert attempted == ["", *terms, "malformed", "timeout"]
+    assert coverage.search_terms_tried == terms
+    assert coverage.status == "partial"
+    assert coverage.listing_pages_scanned == 0
+    assert "empty=0p/0" in coverage.result_pages_scanned
+    assert any("TimeoutError" in note for note in coverage.limitations)
+    assert not any("internal detail" in note for note in coverage.limitations)
+
+    failed = discover_jobs.discover_workday_api(source, ["malformed", "timeout"], 5)
+    assert failed.status == "failed"
+    recovered = discover_jobs.discover_workday_api(source, ["empty"], 5)
+    assert recovered.status == "complete"
+
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "sustained", "expected_requests", "expected_waits"),
+    [
+        # A refused term gets three attempts, never hides later terms, and is tried again at the end.
+        ("2", False, "- privacy privacy privacy security architect privacy privacy privacy", [2] * 5),
+        ("Sat, 26 Dec 2026 12:00:02 GMT", False,
+         "- privacy privacy privacy security architect privacy privacy privacy", [2] * 5),
+        ("invalid", False, "- privacy privacy privacy security architect privacy privacy privacy", [1] * 5),
+        # After a failed page the next ones are single probes; five failures in a row earn a pause.
+        ("2", True, "- - - - privacy security architect privacy privacy privacy security architect",
+         [2] * 6 + [30] + [2] * 4),
+        # The scan ends when a cooldown does not fit in the 120 seconds it may wait in total.
+        ("12", True, "- - - - privacy security architect privacy privacy", [12] * 6 + [30, 12]),
+        ("31", True, "- - - -", [31] * 3),
+        ("121", True, "-", []),
+    ],
+)
+def test_workday_listing_throttle_honors_retry_after_within_the_wait_budget(
+    monkeypatch, retry_after, sustained, expected_requests, expected_waits,
+):
+    from datetime import UTC, datetime
+    from io import BytesIO
+    from types import SimpleNamespace
+    from urllib.error import HTTPError
+
+    source = discover_jobs.SourceConfig(
+        "Workday", "https://example.wd1.myworkdayjobs.com/Example", "workday_api", None, "every_run",
+    )
+    attempted = []
+    waits = []
+
+    class Response(BytesIO):
+        headers = SimpleNamespace(get_content_charset=lambda: "utf-8")
+
+    def urlopen(request, **kwargs):
+        term = json.loads(request.data)["searchText"]
+        attempted.append(term)
+        if term == "privacy" or sustained:
+            raise HTTPError(request.full_url, 429, "Too Many Requests", {"Retry-After": retry_after}, None)
+        jobs = [{"title": "Security Architect", "externalPath": "/job/123"}] if term == "security" else []
+        return Response(json.dumps({"total": len(jobs), "jobPostings": jobs}).encode())
+
+    monkeypatch.setattr(discover_http, "urlopen", urlopen)
+    monkeypatch.setattr(discover_http.time, "sleep", waits.append)
+    monkeypatch.setattr(discover_http.time, "time", lambda: datetime(2026, 12, 26, 12, tzinfo=UTC).timestamp())
+    monkeypatch.setattr(discover_http, "fetch_json", lambda *_: {
+        "jobPostingInfo": {"jobDescription": "<p>Review secure system designs.</p>"},
+    })
+
+    coverage = discover_jobs.discover_workday_api(source, ["privacy", "security", "architect"], 5)
+
+    terms = ["privacy", "security", "architect"]
+    assert [term or "-" for term in attempted] == expected_requests.split()
+    assert waits == expected_waits
+    assert coverage.search_terms_tried == [term for term in terms if term in attempted]
+    assert coverage.status == ("failed" if sustained else "partial")
+    assert any("HTTP 429" in note for note in coverage.limitations)
+    assert any("terms skipped" in note for note in coverage.limitations) is ("architect" not in attempted)
+    if sustained:
+        assert coverage.candidates == []
+    else:
+        assert [(job.url, job.description) for job in coverage.candidates] == [
+            (f"{source.url}/job/123", "Review secure system designs."),
+        ]
+
+
+def test_workday_preserves_first_page_when_later_offset_fails(monkeypatch):
+    from discover.sources import workday
+
+    monkeypatch.setattr(workday, "WORKDAY_RESULTS_PAGE_SIZE", 2)
+    source = discover_jobs.SourceConfig(
+        "Workday", "https://example.wd1.myworkdayjobs.com/Example", "workday_api", None, "every_run",
+    )
+    offsets = []
+    detail_calls = []
+
+    def post(url, payload, timeout, headers=None, **kwargs):
+        offset = payload["offset"]
+        offsets.append(offset)
+        if offset:
+            raise TimeoutError()
+        job = {"externalPath": "/job/Security-Engineer_R-123", "title": "Security Engineer"}
+        return {"total": 3, "jobPostings": [job, job]}
+
+    def detail(url, timeout):
+        detail_calls.append(url)
+        return {"jobPostingInfo": {"jobReqId": "R-123", "jobDescription": "<p>Perform security reviews.</p>"}}
+
+    monkeypatch.setattr(discover_http, "post_json", post)
+    monkeypatch.setattr(discover_http, "fetch_json", detail)
+    coverage = discover_jobs.discover_workday_api(source, ["security"], 5)
+    assert coverage.status == "partial"
+    # The board page, its failed second page twice, and the term's own first page.
+    assert offsets == [0, 2, 2, 0]
+    assert coverage.listing_pages_scanned == 2
+    assert coverage.enumerated_jobs == 1
+    assert len(detail_calls) == 1
+    assert [(job.posting_id, job.description) for job in coverage.candidates] == [
+        ("R-123", "Perform security reviews."),
+    ]

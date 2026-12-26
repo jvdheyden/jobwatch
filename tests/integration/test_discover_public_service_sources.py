@@ -266,6 +266,150 @@ def test_discover_ecb_avature_rss_extracts_digital_euro_roles(monkeypatch):
     assert "Qualifications: A master's degree in STEM" in candidate.notes
 
 
+def test_aa_distinguishes_failed_listing_feed_and_explicit_empty_results(monkeypatch):
+    from urllib.error import HTTPError
+
+    host = "https://www.auswaertiges-amt.de"
+    source = discover_jobs.SourceConfig(
+        "Auswärtiges Amt", f"{host}/de/karriere/stellenanzeigen", "auswaertiges_amt_json", None, "every_run",
+    )
+    endpoint = f"{host}/ajax/json-filterlist/de/karriere/stellenanzeigen/123-123"
+
+    def bad_request(url, timeout):
+        raise HTTPError(url, 400, "Bad Request", {}, None)
+
+    monkeypatch.setattr(discover_http, "fetch_text", bad_request)
+    failed = discover_jobs.discover_auswaertiges_amt_json(source, ["IT-Sicherheit"], 5)
+    assert failed.status == "failed"
+    assert "listing page failed: HTTP 400" in failed.limitations[0]
+
+    monkeypatch.setattr(discover_http, "fetch_text", lambda *_: f"<div data-url = '{endpoint}'></div>")
+    monkeypatch.setattr(discover_http, "fetch_json", bad_request)
+    failed = discover_jobs.discover_auswaertiges_amt_json(source, ["IT-Sicherheit"], 5)
+    assert failed.status == "failed"
+    assert "JSON feed failed: HTTP 400" in failed.limitations[0]
+
+    seen = []
+
+    def feed(url, timeout):
+        seen.append(url)
+        return payload
+
+    monkeypatch.setattr(discover_http, "fetch_json", feed)
+    payload = {"items": None}
+    failed = discover_jobs.discover_auswaertiges_amt_json(source, ["IT-Sicherheit"], 5)
+    assert failed.status == "failed"
+    assert "items list" in failed.limitations[0]
+
+    payload = {"items": [], "itemsTotal": "0"}
+    empty = discover_jobs.discover_auswaertiges_amt_json(source, ["IT-Sicherheit"], 5)
+    assert empty.status == "complete"
+    assert empty.candidates == []
+    assert seen == [endpoint, endpoint]
+
+
+def test_aa_browser_fallback_uses_public_feed_and_opens_actual_vacancy(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from urllib.error import HTTPError
+    from discover.sources import browser as browser_provider
+
+    host = "https://www.auswaertiges-amt.de"
+    listing = f"{host}/de/karriere/stellenanzeigen"
+    action = "/ajax/json-filterlist/de/karriere/stellenanzeigen/123-123"
+    detail = "/de/karriere/it/456-456"
+    missing = "/de/karriere/it/789-789"
+    source = discover_jobs.SourceConfig("Auswärtiges Amt", listing, "auswaertiges_amt_json", None, "every_run")
+    feed = {
+        "itemsTotal": "2",
+        "items": [{
+            "headline": "Referentin für IT-Sicherheit",
+            "department": ["Berlin"],
+            "link": detail,
+            "text": "Short teaser.",
+        }, {
+            "headline": "Sachbearbeiter für IT-Sicherheit",
+            "department": ["Berlin"],
+            "link": missing,
+        }],
+    }
+    visits = []
+
+    class Page:
+        main_frame = object()
+
+        def __init__(self):
+            self.listeners = []
+
+        def on(self, name, listener):
+            self.listeners.append(listener)
+
+        def remove_listener(self, name, listener):
+            self.listeners.remove(listener)
+
+        def emit(self, url, status, data=None, *, navigation=False):
+            response = SimpleNamespace(
+                url=url, ok=200 <= status < 300, status=status, json=lambda: data,
+                request=SimpleNamespace(is_navigation_request=lambda: navigation), frame=self.main_frame,
+            )
+            for listener in self.listeners:
+                listener(response)
+            return response
+
+        def goto(self, url, **kwargs):
+            visits.append(url)
+            self.url = url
+            if url == listing:
+                self.emit(f"{host}{action}?limit=10", 200, feed)
+                return self.emit(url, 200, navigation=True)
+            if url == f"{host}{detail}":
+                self.pending_url = url
+                self.url = f"{host}/.enodia/challenge"
+                return self.emit(self.url, 400, navigation=True)
+            return self.emit(url, 404, navigation=True)
+
+        def content(self):
+            return f'<form action="{action}"></form>'
+
+        def wait_for_url(self, predicate, **kwargs):
+            if self.url.endswith("/.enodia/challenge"):
+                self.url = self.pending_url
+                self.emit(self.url, 200, navigation=True)
+            assert predicate(self.url)
+
+        def locator(self, selector):
+            if selector == "main":
+                body = "Seite nicht gefunden" if self.url.endswith(missing) else (
+                    "Referentin für IT-Sicherheit\nSie untersuchen sicherheitsrelevante Vorfälle."
+                )
+                return SimpleNamespace(
+                    inner_text=lambda **kwargs: body,
+                    locator=lambda _: SimpleNamespace(count=lambda: 1),
+                )
+            return SimpleNamespace(first=SimpleNamespace(wait_for=lambda **kwargs: None))
+
+    def blocked(url, timeout):
+        raise HTTPError(f"{host}/.enodia/challenge", 400, "Bad Request", {}, None)
+
+    page = Page()
+    browser = SimpleNamespace(new_page=lambda: page, close=lambda: None)
+    playwright = SimpleNamespace(chromium=SimpleNamespace(launch=lambda **kwargs: browser))
+    monkeypatch.setattr(discover_http, "fetch_text", blocked)
+    monkeypatch.setattr(browser_provider, "load_sync_playwright", lambda: lambda: nullcontext(playwright))
+
+    coverage = discover_jobs.discover_auswaertiges_amt_json(source, ["IT-Sicherheit"], 5)
+    assert visits == [listing, f"{host}{detail}", f"{host}{missing}"]
+    assert coverage.status == "partial"
+    assert coverage.direct_job_pages_opened == 1
+    assert [(job.employer, job.location, job.url) for job in coverage.candidates] == [
+        ("Auswärtiges Amt", "Berlin", f"{host}{detail}"),
+        ("Auswärtiges Amt", "Berlin", f"{host}{missing}"),
+    ]
+    assert "sicherheitsrelevante Vorfälle" in coverage.candidates[0].description
+    assert "Short teaser" not in coverage.candidates[0].description
+    assert coverage.candidates[1].description == ""
+
+
 def test_discover_auswaertiges_amt_json_extracts_structured_listings(monkeypatch):
     source = discover_jobs.SourceConfig(
         source="Auswärtiges Amt",
@@ -1339,10 +1483,16 @@ def test_discover_bnd_career_search_extracts_native_result_cards(monkeypatch):
       </a>
     </body></html>
     """
-    seen_urls: list[str] = []
+    from urllib.error import HTTPError
 
-    def fake_fetch_text(url: str, timeout_seconds: int) -> str:
+    seen_urls: list[str] = []
+    fail_one_term = False
+
+    def fake_fetch_text(url: str, timeout_seconds: int, headers=None) -> str:
+        assert headers == {"User-Agent": "jobwatch"}
         seen_urls.append(url)
+        if fail_one_term and "templateQueryString=Referent" in url:
+            raise HTTPError(url, 403, "Forbidden", {}, None)
         return html
 
     monkeypatch.setattr(discover_http, "fetch_text", fake_fetch_text)
@@ -1363,3 +1513,59 @@ def test_discover_bnd_career_search_extracts_native_result_cards(monkeypatch):
     assert candidate.location == "Pullach"
     assert candidate.url == "https://www.bnd.bund.de/SharedDocs/Stellenangebote/DE/Stellenangebote/AS-2026-038-ma-it-anforderungsmanagement-pullach.html?nn=415896"
     assert candidate.matched_terms == ["engineering"]
+
+    fail_one_term = True
+    partial = discover_jobs.discover_bnd_career_search(source, ["IT-Sicherheit", "Referent", "engineering"], 5)
+    assert partial.status == "partial"
+    assert partial.listing_pages_scanned == 2
+    assert [job.url for job in partial.candidates] == [candidate.url]
+
+
+def test_bnd_rejects_all_failed_queries_but_keeps_successful_empty_page(monkeypatch):
+    from urllib.error import HTTPError
+
+    source = discover_jobs.SourceConfig(
+        "BND",
+        "https://www.bnd.bund.de/SiteGlobals/Forms/Suche/erweiterte_Karrieresuche_Formular.html?cl2Categories_Abschluss=master",
+        "bnd_career_search", None, "every_run",
+    )
+    empty_listing = '''
+    <div class="l-content-wrapper btn-color--lila btn-txt-color--gold" id="sprg415980">
+      <div class="row align-center">
+        <div class="column small-12 large-8 text-center">
+          <h2></h2>
+          <p class="subheadline"></p>
+        </div>
+      </div>
+    </div>
+    '''
+    queried = []
+
+    def fetch(url, timeout, headers=None):
+        params = parse_qs(urlparse(url).query)
+        assert headers == {"User-Agent": "jobwatch"}
+        assert params["cl2Categories_Abschluss"] == ["master"]
+        term = params["templateQueryString"][0]
+        queried.append(term)
+        if term == "Störung":
+            raise HTTPError(url, 403, "Forbidden", {}, None)
+        if term == "Wartung":
+            return "<main>Temporary maintenance</main>"
+        return empty_listing
+
+    monkeypatch.setattr(discover_http, "fetch_text", fetch)
+
+    failed = discover_jobs.discover_bnd_career_search(source, ["Störung", "Wartung"], 5)
+    assert failed.status == "failed"
+    assert failed.listing_pages_scanned == 0
+    assert "HTTP 403" in failed.limitations[0]
+    assert queried == ["Störung", "Wartung"]
+
+    partial = discover_jobs.discover_bnd_career_search(source, ["Kryptographie", "Wartung"], 5)
+    assert partial.status == "partial"
+    assert partial.listing_pages_scanned == 1
+    assert partial.result_pages_scanned == "Kryptographie:1p/0"
+
+    empty = discover_jobs.discover_bnd_career_search(source, ["Kryptographie"], 5)
+    assert empty.status == "complete"
+    assert empty.candidates == []

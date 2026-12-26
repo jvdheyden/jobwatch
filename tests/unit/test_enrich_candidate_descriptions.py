@@ -73,6 +73,25 @@ def test_enrich_skips_candidates_that_already_have_description(monkeypatch):
     assert candidate.description == "Already fetched JD body."
 
 
+def test_eightfold_fallback_prefers_structured_job_text_over_page_template(monkeypatch):
+    board = "https://jobs.example.com/careers"
+    candidate = Candidate("Example", "Security Architect", f"{board}/job/123", board)
+    coverage = _coverage([candidate])
+    coverage.discovery_mode = "eightfold_api"
+    html = '''
+    <script type="application/ld+json">
+    {"@type":"JobPosting","description":"<p>Design and review secure architectures.</p>"}
+    </script>
+    <div>{"themeOptions": "page configuration"}</div>
+    '''
+    monkeypatch.setattr(http, "fetch_text", lambda url, timeout: html)
+
+    enrich_candidate_descriptions(coverage, 5)
+
+    assert candidate.description == "Design and review secure architectures."
+    assert not coverage.limitations
+
+
 def test_thales_browser_detail_fallback_excludes_page_token(monkeypatch):
     html = ('<html><body><p>Build cryptography systems.</p></body></html>'
             '<div style="display:none" id="csrfToken">82d0493428bc47b08fcaa555de97c060</div>')
@@ -370,4 +389,25 @@ def test_enrich_rejects_bundeswehr_loading_shell(monkeypatch):
 
     assert coverage.candidates == [candidate]
     assert candidate.description == ""
+    assert coverage.limitations == ["JD fetch failed for 1 candidate(s)"]
+
+
+def test_workday_fallback_reads_job_posting_and_rejects_loading_shell(monkeypatch):
+    board = "https://example.wd1.myworkdayjobs.com/External"
+    active = Candidate("Example", "Security Engineer", f"{board}/job/active", board)
+    unavailable = Candidate("Example", "Security Architect", f"{board}/job/unavailable", board)
+    pages = {
+        active.url: '''<script type="application/ld+json">
+        {"@type":"JobPosting","description":"<p>Build and maintain security services.</p>"}
+        </script>''',
+        unavailable.url: "<main>Loading Workday. Please enable JavaScript.</main>",
+    }
+    monkeypatch.setattr(http, "fetch_text", lambda url, timeout: pages[url])
+    coverage = _coverage([active, unavailable])
+    coverage.discovery_mode = "workday_api"
+
+    enrich_candidate_descriptions(coverage, 5)
+
+    assert active.description == "Build and maintain security services."
+    assert unavailable.description == ""
     assert coverage.limitations == ["JD fetch failed for 1 candidate(s)"]

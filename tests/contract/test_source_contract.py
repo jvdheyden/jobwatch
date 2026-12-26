@@ -79,7 +79,7 @@ def _install_fixture(monkeypatch: pytest.MonkeyPatch, fixture_dir: Path, stem: s
             "fetch_json",
             lambda url, timeout_seconds, headers=None: payload[url] if isinstance(payload, dict) and url in payload else payload,
         )
-        monkeypatch.setattr(http, "post_json", lambda url, data, timeout_seconds, headers=None: payload)
+        monkeypatch.setattr(http, "post_json", lambda url, data, timeout_seconds, headers=None, **kwargs: payload)
         installed = True
     if installed:
         return
@@ -242,7 +242,7 @@ def test_provider_transport_failure_is_truthful(mode, _adapter, monkeypatch, err
 
     monkeypatch.setattr(http, "fetch_text", raise_url_error)
     monkeypatch.setattr(http, "fetch_json", raise_url_error)
-    monkeypatch.setattr(http, "post_json", lambda url, data, timeout_seconds, headers=None: raise_url_error(url, timeout_seconds))
+    monkeypatch.setattr(http, "post_json", lambda url, data, timeout_seconds, headers=None, **kwargs: raise_url_error(url, timeout_seconds))
 
     coverage = core.discover_source(_source_for_mode(mode), TERMS, 5)
 
