@@ -2294,3 +2294,41 @@ def test_workday_preserves_first_page_when_later_offset_fails(monkeypatch):
     assert [(job.posting_id, job.description) for job in coverage.candidates] == [
         ("R-123", "Perform security reviews."),
     ]
+
+
+@pytest.mark.parametrize("failure", ["http", "shape", "empty", "repeated", None])
+def test_microsoft_pagination_keeps_distinct_jobs_and_reports_incomplete_terms(monkeypatch, failure):
+    from urllib.error import HTTPError
+
+    source = discover_jobs.SourceConfig("Microsoft", "https://apply.careers.microsoft.com/careers",
+                                       "eightfold_api", None, "every_run")
+    offsets = []
+
+    def row(posting):
+        return {"id": posting, "name": f"Security Engineer {posting}", "positionUrl": f"/careers/job/{posting}"}
+
+    def fetch(url, timeout):
+        start = int(parse_qs(urlparse(url).query)["start"][0])
+        offsets.append(start)
+        if start == 0:
+            return {"data": {"count": 3, "positions": [row(1), row(2)]}}
+        if failure == "http":
+            raise HTTPError(url, 503, "Service Unavailable", {}, None)
+        if failure == "shape":
+            return {"data": {"positions": {"reason": "unavailable"}}}
+        if failure == "empty":
+            return {"data": {"count": 2, "positions": []}}
+        if failure == "repeated":
+            return {"data": {"count": 3, "positions": [row(2), row(1)]}}
+        return {"data": {"count": 2, "positions": [row(2), row(3)]}}
+
+    monkeypatch.setattr(discover_http, "fetch_json", fetch)
+    coverage = discover_jobs.discover_eightfold_api(source, ["security"], timeout_seconds=5)
+    assert offsets == [0, 2]
+    assert coverage.enumerated_jobs == (2 if failure else 3)
+    assert {c.posting_id for c in coverage.candidates} == ({"1", "2"} if failure else {"1", "2", "3"})
+    assert coverage.status == ("partial" if failure else "complete")
+    if failure:
+        assert any("offset 2" in note for note in coverage.limitations)
+    if failure == "http":
+        assert any("HTTP 503" in note for note in coverage.limitations)

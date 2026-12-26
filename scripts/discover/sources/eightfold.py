@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterator
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urljoin, urlparse
 
 from discover import helpers, http
@@ -315,6 +316,7 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
     limitations: list[str] = []
     term_summaries: list[str] = []
     errored_terms: list[str] = []
+    successful_responses = 0
     total_pages_scanned = 0
     parsed_source = urlparse(source.url)
     base_url = f"{parsed_source.scheme}://{parsed_source.netloc}"
@@ -342,17 +344,25 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
             endpoint = f"{base_url}/api/pcsx/search?{query}&"
             try:
                 payload = http.fetch_json(endpoint, timeout_seconds)
-            except Exception:
-                errored_terms.append(term)
+                data = payload.get("data") if isinstance(payload, dict) else None
+                positions = data.get("positions") if isinstance(data, dict) else None
+                if not isinstance(positions, list) or not all(isinstance(row, dict) for row in positions):
+                    raise ValueError("invalid Eightfold listings response")
+                reported_total = int(data.get("count", term_total))
+                if reported_total < 0:
+                    raise ValueError("invalid Eightfold result count")
+            except Exception as exc:
+                cause = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+                errored_terms.append(f"{term} (offset {start}: {cause})")
                 break
 
-            data = payload.get("data", {}) if isinstance(payload, dict) else {}
-            positions = data.get("positions", [])
-            reported_total = int(data.get("count", term_total) or 0)
-            term_total = max(term_total, reported_total) if infineon else reported_total
+            successful_responses += 1
+            term_total = max(term_total, reported_total)
             if not positions:
-                if infineon and len(term_ids) < term_total:
-                    limitations.append(f"Infineon search for '{term}' returned an empty page at offset {start} before its reported total")
+                if len(term_ids) < term_total:
+                    limitations.append(
+                        f"{source.source} search for '{term}' returned an empty page at offset {start} before its reported total"
+                    )
                 break
 
             term_pages_scanned += 1
@@ -362,16 +372,17 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
                 job_id = str(position.get("id") or position.get("atsJobId") or "")
                 position_url = position.get("positionUrl")
                 url = urljoin(source.url, position_url) if position_url else ""
-                if infineon and url:
+                if url:
                     url = helpers.normalize_url_without_fragment(url)
-                key = (job_id or url) if infineon else job_id
-                if key:
-                    raw_seen_ids.add(key)
-                    if infineon:
-                        term_ids.add(key)
-                        matched_queries = queries_by_key.setdefault(key, [])
-                        if term not in matched_queries:
-                            matched_queries.append(term)
+                key = job_id or url
+                if not key:
+                    continue
+                raw_seen_ids.add(key)
+                term_ids.add(key)
+                if infineon:
+                    matched_queries = queries_by_key.setdefault(key, [])
+                    if term not in matched_queries:
+                        matched_queries.append(term)
                 title = position.get("name") or "unknown"
                 location = "; ".join(position.get("locations") or position.get("standardizedLocations") or []) or "unknown"
                 workplace_values = position.get("efcustomTextWorkplaceType") or []
@@ -403,21 +414,19 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
                 else:
                     detail_only.setdefault(key, candidate)
 
-            if infineon and len(term_ids) == previous_term_count:
-                limitations.append(f"Infineon search for '{term}' made no progress at offset {start}")
+            if len(term_ids) == previous_term_count:
+                limitations.append(f"{source.source} search for '{term}' made no progress at offset {start}")
                 break
             start += len(positions)
-            fetched = len(term_ids) if infineon else start
-            if term_total and fetched >= term_total:
+            if term_total and len(term_ids) >= term_total:
                 break
-            if len(positions) < INFINEON_RESULTS_PAGE_SIZE and (not infineon or not term_total):
+            if len(positions) < INFINEON_RESULTS_PAGE_SIZE and not term_total:
                 break
             if term_pages_scanned >= page_limit:
                 limitations.append(f"Eightfold PCSx search for '{term}' hit the page cap ({page_limit})")
                 break
 
-        count = f"{len(term_ids)} of {term_total}" if infineon else str(term_total)
-        term_summaries.append(f"{term}={term_pages_scanned}p/{count}")
+        term_summaries.append(f"{term}={term_pages_scanned}p/{len(term_ids)} of {term_total}")
 
     if errored_terms:
         limitations.append("Errored terms: " + ", ".join(sorted(set(errored_terms))))
@@ -442,7 +451,7 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="partial" if limitations else "complete",
+        status=("partial" if successful_responses else "failed") if limitations else "complete",
         listing_pages_scanned=total_pages_scanned,
         search_terms_tried=terms,
         result_pages_scanned=", ".join(term_summaries) if term_summaries else "none",
