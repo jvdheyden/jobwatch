@@ -173,6 +173,7 @@ def test_enbw_enriched_role_ignores_template_token_and_skips_closed_vacancy(tmp_
         edited, _ = prepare_review(tmp_path, discover(body, "b" * 32, **changes))
         assert queued(edited)[0]["candidate_id"] == queued(first)[0]["candidate_id"]
 
+
 @pytest.mark.parametrize("changed_section", ["unstructured", "work_arrangement", "preferred_qualifications"])
 def test_infineon_html_posting_changes_reopen_review(tmp_path, monkeypatch, changed_section):
     source = SourceConfig("Infineon", "https://jobs.infineon.com/careers", "infineon_api", None, "every_run")
