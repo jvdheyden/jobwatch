@@ -27,8 +27,10 @@
       "note": "Provider-specific role content or enrichment; common fallback is tested in unit/test_enrich_candidate_descriptions.py."
     },
     "browser": {
-      "tests": [],
-      "note": "HTTP transport; no browser automation."
+      "tests": [
+        "integration/test_discover_public_service_sources.py"
+      ],
+      "note": "HTTP is preferred. The normal browser navigation is used when the public listing presents a verification page."
     }
   }
 }

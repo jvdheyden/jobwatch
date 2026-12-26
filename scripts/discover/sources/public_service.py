@@ -9,14 +9,14 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
 from discover import helpers, http
-from discover.core import Candidate, Coverage, SourceConfig
+from discover.core import Candidate, Coverage, SourceConfig, failed_coverage
 from discover.registry import SourceAdapter
 from discover.sources.service_bund import should_keep_service_bund_candidate
 
 
 VERFASSUNGSSCHUTZ_RSS_URL = "https://www.verfassungsschutz.de/SiteGlobals/Functions/RSSNewsFeed/Stellenangebote.xml"
 AUSWAERTIGES_AMT_ACTION_RE = re.compile(
-    r'(?:action|dataUrl)="(?P<endpoint>/ajax/json-filterlist/[^"]+)"',
+    r"""(?:action|data-?url)\s*=\s*(?P<quote>["'])(?P<endpoint>(?:https://[^/"']+)?/ajax/json-filterlist/[^"']+)(?P=quote)""",
     flags=re.IGNORECASE,
 )
 BND_HTTP_HEADERS = {"User-Agent": "jobwatch"}
@@ -195,36 +195,126 @@ def discover_verfassungsschutz_rss(source: SourceConfig, terms: list[str], timeo
     )
 
 
-def discover_auswaertiges_amt_json(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
-    html = http.fetch_text(source.url, timeout_seconds)
+def _aa_endpoint(source_url: str, html: str) -> str:
     match = AUSWAERTIGES_AMT_ACTION_RE.search(html)
     if not match:
-        return Coverage(
-            source=source.source,
-            source_url=source.url,
-            discovery_mode=source.discovery_mode,
-            cadence_group=source.cadence_group,
-            last_checked=source.last_checked,
-            due_today=False,
-            status="partial",
-            listing_pages_scanned=1,
-            search_terms_tried=terms,
-            result_pages_scanned="json_feed=0",
-            direct_job_pages_opened=0,
-            enumerated_jobs=0,
-            matched_jobs=0,
-            limitations=["Ausw\u00e4rtiges Amt JSON job-list endpoint was not found in the page HTML."],
-            candidates=[],
-        )
+        raise ValueError("Auswärtiges Amt listing has no JSON job-list endpoint")
+    endpoint = helpers.normalize_url_without_fragment(urljoin(source_url, unescape(match.group("endpoint"))))
+    if urlparse(endpoint).netloc != urlparse(source_url).netloc:
+        raise ValueError("Auswärtiges Amt listing points to an unexpected JSON feed host")
+    return endpoint
 
-    endpoint = helpers.normalize_url_without_fragment(urljoin(source.url, unescape(match.group("endpoint"))))
-    payload = http.fetch_json(endpoint, timeout_seconds)
-    items = payload.get("items") or []
+
+def _aa_request_failure(source: SourceConfig, terms: list[str], stage: str, exc: Exception) -> Coverage:
+    detail = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+    return failed_coverage(source, terms, f"Auswärtiges Amt {stage} failed: {detail}")
+
+
+def discover_auswaertiges_amt_json(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
+    stage = "listing page"
+    try:
+        html = http.fetch_text(source.url, timeout_seconds)
+        try:
+            endpoint = _aa_endpoint(source.url, html)
+        except ValueError as exc:
+            return failed_coverage(source, terms, str(exc))
+        stage = "JSON feed"
+        payload = http.fetch_json(endpoint, timeout_seconds)
+    except HTTPError as exc:
+        # The public page navigates through Enodia in a normal browser session.
+        # Let the first-party page load its own feed and consume that response.
+        if exc.code == 400 and urlparse(exc.geturl() or "").path == "/.enodia/challenge":
+            return _discover_aa_in_browser(source, terms, timeout_seconds)
+        return _aa_request_failure(source, terms, stage, exc)
+    except Exception as exc:
+        return _aa_request_failure(source, terms, stage, exc)
+    return _aa_job_coverage(source, terms, payload)
+
+
+def _discover_aa_in_browser(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
+    from discover.sources.browser import load_sync_playwright
+
+    timeout_ms = timeout_seconds * 1000
+    stage = "browser listing"
+    try:
+        with load_sync_playwright()() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                feed_responses = {}
+
+                def remember_feed(response):
+                    parsed = urlparse(response.url)
+                    if parsed.netloc == urlparse(source.url).netloc and parsed.path.startswith("/ajax/json-filterlist/"):
+                        feed_responses[parsed.path] = response
+
+                page.on("response", remember_feed)
+                page.goto(source.url, wait_until="domcontentloaded", timeout=timeout_ms)
+                page.locator(
+                    'form[action*="/ajax/json-filterlist/"], [data-url*="/ajax/json-filterlist/"]',
+                ).first.wait_for(state="attached", timeout=timeout_ms)
+                endpoint = _aa_endpoint(source.url, page.content())
+                feed_path = urlparse(endpoint).path
+                stage = "browser JSON feed"
+                response = feed_responses.get(feed_path)
+                if response is None:
+                    with page.expect_response(
+                        lambda item: urlparse(item.url).netloc == urlparse(endpoint).netloc
+                        and urlparse(item.url).path == feed_path,
+                        timeout=timeout_ms,
+                    ) as pending:
+                        page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+                    response = pending.value
+                if not response.ok:
+                    return failed_coverage(source, terms, f"Auswärtiges Amt browser JSON feed failed: HTTP {response.status}")
+                coverage = _aa_job_coverage(source, terms, response.json())
+                _aa_enrich_browser_details(page, coverage, timeout_ms)
+                return coverage
+            finally:
+                browser.close()
+    except Exception as exc:
+        return _aa_request_failure(source, terms, stage, exc)
+
+
+def _aa_enrich_browser_details(page, coverage: Coverage, timeout_ms: int) -> None:
+    failures = 0
+    for candidate in coverage.candidates:
+        try:
+            target = urlparse(candidate.url)
+            page.goto(candidate.url, wait_until="domcontentloaded", timeout=timeout_ms)
+            page.wait_for_url(
+                lambda value: (urlparse(value).netloc, urlparse(value).path) == (target.netloc, target.path),
+                timeout=timeout_ms,
+            )
+            main = page.locator("main")
+            body = main.inner_text(timeout=timeout_ms)
+            if not body or not main.locator("h1").count():
+                failures += 1
+                continue
+            helpers.set_candidate_description(candidate, body)
+            coverage.direct_job_pages_opened += 1
+        except Exception:
+            failures += 1
+    if failures:
+        coverage.status = "partial"
+        coverage.limitations.append(f"Auswärtiges Amt browser detail text unavailable for {failures} candidate(s)")
+
+
+def _aa_job_coverage(source: SourceConfig, terms: list[str], payload: object) -> Coverage:
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return failed_coverage(source, terms, "Auswärtiges Amt JSON feed is missing its items list")
+    limitations: list[str] = []
+    total = helpers.join_text(payload.get("itemsTotal"))
+    if total.isdecimal() and len(items) < int(total):
+        limitations.append(f"Auswärtiges Amt JSON feed exposed {len(items)} of {total} items")
     candidates_by_url: dict[str, Candidate] = {}
 
+    valid_items = 0
     for item in items:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or not item.get("headline") or not item.get("link"):
             continue
+        valid_items += 1
         title = helpers.normalize_whitespace(helpers.join_text(item.get("headline"))) or "unknown"
         link = helpers.normalize_url_without_fragment(urljoin(source.url, helpers.join_text(item.get("link")) or source.url))
         description = helpers.strip_html_fragment(helpers.join_text(item.get("text")))
@@ -255,6 +345,8 @@ def discover_auswaertiges_amt_json(source: SourceConfig, terms: list[str], timeo
             ),
         )
 
+    if valid_items < len(items):
+        limitations.append(f"Auswärtiges Amt JSON feed has {len(items) - valid_items} malformed items")
     return Coverage(
         source=source.source,
         source_url=source.url,
@@ -262,14 +354,14 @@ def discover_auswaertiges_amt_json(source: SourceConfig, terms: list[str], timeo
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="complete",
+        status=("partial" if valid_items or not items else "failed") if limitations else "complete",
         listing_pages_scanned=1,
         search_terms_tried=terms,
         result_pages_scanned=f"json_items={len(items)}",
         direct_job_pages_opened=0,
-        enumerated_jobs=len(items),
+        enumerated_jobs=valid_items,
         matched_jobs=len(candidates_by_url),
-        limitations=[],
+        limitations=limitations,
         candidates=list(candidates_by_url.values()),
     )
 
