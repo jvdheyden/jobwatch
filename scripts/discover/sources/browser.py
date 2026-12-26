@@ -1042,14 +1042,21 @@ def dismiss_onetrust_banner(page: Any) -> None:
         pass
 
 
+def meta_show_more_button(page: Any) -> Any:
+    return page.get_by_role("button", name="Show more", exact=True).first
+
+
 def advance_meta_results(page: Any, source: SourceConfig, term: str, page_num: int) -> bool:
     del source, term, page_num
-    button = page.get_by_role("button", name="Show more").first
+    button = meta_show_more_button(page)
     if not button.count():
         return False
     before_count = page.locator(META_CARD_SELECTOR).count()
-    button.scroll_into_view_if_needed(timeout=5000)
-    button.click(timeout=5000)
+    try:
+        button.scroll_into_view_if_needed(timeout=5000)
+        button.click(timeout=5000)
+    except Exception:
+        return False
     for _ in range(16):
         page.wait_for_timeout(500)
         after_count = page.locator(META_CARD_SELECTOR).count()
@@ -1704,6 +1711,7 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                 term_declared_total: int | None = None
                 term_hit_page_cap = False
                 term_count_conflict = False
+                meta_has_more = False
                 page_num = 1
                 while page_num <= strategy.max_pages:
                     try:
@@ -1751,12 +1759,17 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                     for raw_id in result.raw_ids:
                         raw_seen_ids.add(raw_id)
                     term_page_signatures.add(result.page_signature)
-                    if source.source == "Meta" and result.declared_total is not None:
-                        term_count_conflict = result.declared_total < term_visible_total
-                        term_declared_total = None if term_count_conflict else result.declared_total
+                    if source.source == "Meta":
+                        if result.declared_total is not None:
+                            term_declared_total = result.declared_total
+                        term_count_conflict = term_declared_total is not None and term_declared_total < term_visible_total
                     if result.visible_results == 0:
                         break
-                    if term_declared_total is not None and term_visible_total >= term_declared_total:
+                    meta_has_more = source.source == "Meta" and bool(meta_show_more_button(page).count())
+                    if (
+                        term_declared_total is not None and term_visible_total >= term_declared_total
+                        and not term_count_conflict and not meta_has_more
+                    ):
                         break
                     if not strategy.supports_pagination:
                         break
@@ -1767,6 +1780,8 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                         term_hit_page_cap = True
                         break
                     page_num = next_page_num
+                if term_count_conflict:
+                    term_declared_total = None
                 if term_declared_total is not None:
                     result_summaries.append(f"{term}={term_pages_scanned}p/{term_visible_total}of{term_declared_total}")
                     if term_visible_total < term_declared_total:
@@ -1779,9 +1794,12 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                 if term_count_conflict:
                     status = "partial"
                     limitations.append(f"Meta browser search for '{term}' showed more visible jobs than its displayed count")
-                if term_hit_page_cap and (term_declared_total is None or term_visible_total < term_declared_total):
+                if term_hit_page_cap:
                     status = "partial"
                     limitations.append(f"{source.source} browser search for '{term}' hit the page cap ({strategy.max_pages})")
+                elif meta_has_more:
+                    status = "partial"
+                    limitations.append(f"Meta browser search for '{term}' did not advance through Show more")
             if strategy.enrich_candidates:
                 enrichment = strategy.enrich_candidates(page, candidates_by_url, terms, timeout_ms)
                 direct_job_pages_opened += enrichment.direct_job_pages_opened

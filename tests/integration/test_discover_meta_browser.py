@@ -557,6 +557,7 @@ def test_meta_waits_for_delayed_cards_and_preserves_partial_details(monkeypatch)
         {
             'a[href^="/profile/job_details/"]': [{'href': '/profile/job_details/1', 'text': 'Privacy Engineer'}],
             'body': [{'text': '1 Items'}],
+            'button:Show more': [],
         },
         {'a[href^="/profile/job_details/"]': [], 'body': [{'text': 'Verify that you are human.'}]},
         {'body': [{'text': 'Responsibilities\nBuild privacy libraries.'}]},
@@ -582,8 +583,9 @@ def test_meta_waits_for_delayed_cards_and_preserves_partial_details(monkeypatch)
     ]
 
 
+@pytest.mark.parametrize("first_count", ["0 Items", "1 Item"])
 @pytest.mark.parametrize("later_count", ["2 Items", "0 Items", ""])
-def test_meta_follows_show_more_when_visible_cards_contradict_the_count(monkeypatch, later_count):
+def test_meta_follows_show_more_despite_an_outdated_count(monkeypatch, first_count, later_count):
     from browser_fixtures import install_browser
 
     card_selector = 'a[href^="/profile/job_details/"]'
@@ -591,7 +593,7 @@ def test_meta_follows_show_more_when_visible_cards_contradict_the_count(monkeypa
     late_match = {"href": "/profile/job_details/2", "text": "Privacy Engineer"}
     detail_url = "https://www.metacareers.com/profile/job_details/2"
     fake = install_browser(monkeypatch, [
-        {card_selector: [original], "body": [{"text": "0 Items"}], "button:Show more": [{}]},
+        {card_selector: [original], "body": [{"text": first_count}], "button:Show more": [{}]},
         {card_selector: [original, late_match], "body": [{"text": later_count}], "button:Show more": []},
         {"body": [{"text": "Responsibilities\nMaintain user data privacy."}]},
     ])
@@ -612,3 +614,25 @@ def test_meta_follows_show_more_when_visible_cards_contradict_the_count(monkeypa
     assert coverage.status == ("complete" if later_count == "2 Items" else "partial")
     if coverage.status == "partial":
         assert any("count" in note and "visible" in note for note in coverage.limitations)
+
+
+
+@pytest.mark.parametrize("cap", [1, 10])
+def test_meta_with_a_count_matching_the_first_page_reports_unread_remaining_cards(monkeypatch, cap):
+    from dataclasses import replace
+    from browser_fixtures import install_browser
+
+    install_browser(monkeypatch, [{
+        'a[href^="/profile/job_details/"]': [{"href": "/profile/job_details/1", "text": "Writer"}],
+        "body": [{"text": "1 Item"}],
+        "button:Show more": [{}],
+    }])
+    strategy = browser_source.BROWSER_STRATEGIES["Meta"]
+    monkeypatch.setitem(browser_source.BROWSER_STRATEGIES, "Meta", replace(strategy, max_pages=cap))
+    source = discover_jobs.SourceConfig("Meta", "https://www.metacareers.com/jobs", "browser", None, "every_run")
+    coverage = browser_source.discover_browser(source, ["privacy"], 1)
+    assert coverage.enumerated_jobs == 1
+    assert not coverage.candidates
+    assert coverage.status == "partial"
+    indication = "page cap" if cap == 1 else "Show more"
+    assert any(indication in note for note in coverage.limitations)
