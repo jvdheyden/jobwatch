@@ -71,6 +71,7 @@ class BrowserPageResult:
     declared_total: int | None
     page_signature: str
     limitations: list[str] = field(default_factory=list)
+    page_count: int | None = None
 
 
 @dataclass
