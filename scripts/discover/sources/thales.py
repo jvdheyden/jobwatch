@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import json
 import re
-from collections.abc import Iterator
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urlparse
 
 from discover import helpers, http
 from discover.core import Candidate, Coverage, SourceConfig
 from discover.registry import SourceAdapter
 from discover.sources.generic_html import collect_job_links
+from discover.sources.phenom import read_phenom_job_detail, read_phenom_job_posting
 
 
 THALES_RESULTS_PAGE_SIZE = 10
@@ -31,10 +31,6 @@ THALES_PAYLOAD_TERM_ALIASES = {
         "homomorpher verschluesselung",
     ),
 }
-THALES_JSON_LD_RE = re.compile(
-    r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(?P<payload>.*?)</script>',
-    flags=re.IGNORECASE | re.DOTALL,
-)
 THALES_PAGE_TOKEN_RE = re.compile(
     r"""<div\b[^>]*\s+id\s*=\s*(['"])csrfToken\1[^>]*>\s*[0-9a-f]{32}\s*</div\s*>""",
     flags=re.IGNORECASE,
@@ -158,30 +154,6 @@ THALES_COMPENSATION_MARKERS = (
 )
 
 
-def iter_thales_json_objects(value: object) -> Iterator[dict[str, object]]:
-    if isinstance(value, dict):
-        yield value
-        for nested in value.values():
-            yield from iter_thales_json_objects(nested)
-    elif isinstance(value, list):
-        for item in value:
-            yield from iter_thales_json_objects(item)
-
-
-def _thales_json_ld_jobposting(content: str) -> dict[str, object]:
-    for match in THALES_JSON_LD_RE.finditer(content or ""):
-        try:
-            payload = json.loads(match.group("payload").strip())
-        except json.JSONDecodeError:
-            continue
-        for item in iter_thales_json_objects(payload):
-            item_type = item.get("@type")
-            item_types = item_type if isinstance(item_type, list) else [item_type]
-            if "JobPosting" in item_types:
-                return item
-    return {}
-
-
 def _thales_visible_text_lines(value: str) -> list[str]:
     text = value or ""
     lines: list[str] = []
@@ -226,33 +198,38 @@ def _thales_base_salary_text(value: object) -> str:
     return helpers.normalize_whitespace(" ".join(parts))
 
 
-def thales_detail_text(content: str) -> str:
-    job_posting = _thales_json_ld_jobposting(content)
-    description = job_posting.get("description") if job_posting else ""
-    if isinstance(description, str) and description.strip():
-        return "\n".join(_thales_visible_text_lines(description))
-    return "\n".join(helpers.extract_visible_text_lines_from_html(content))
-
-
 THALES_CLOSED_MESSAGE = "the job you are trying to apply for is no longer available"
 
 
+def _thales_detail(content: str) -> tuple[str | None, dict[str, object]]:
+    job_posting = read_phenom_job_posting(content)
+    embedded_job, confirmed_empty = read_phenom_job_detail(content)
+    for job in (job_posting, embedded_job):
+        description = job.get("description")
+        if isinstance(description, str):
+            text = "\n".join(_thales_visible_text_lines(description))
+            if text:
+                return text, job_posting
+
+    visible = "\n".join(helpers.extract_visible_text_lines_from_html(THALES_PAGE_TOKEN_RE.sub("", content)))
+    if THALES_CLOSED_MESSAGE in helpers.normalize_whitespace(visible).casefold():
+        # This notice is also included in the live job template.
+        return (None if confirmed_empty and not job_posting else ""), job_posting
+    return visible, job_posting
+
+
+def thales_detail_text(content: str) -> str:
+    text, _ = _thales_detail(content)
+    return text or ""
+
+
 def thales_description(content: str) -> str:
-    job_posting = _thales_json_ld_jobposting(content)
-    description = job_posting.get("description")
-    if isinstance(description, str) and description.strip():
-        return helpers.normalize_whitespace(thales_detail_text(content))
-    # Active vacancy pages can also include the closed-page template, so only
-    # use it when the real job body is absent.
-    if THALES_CLOSED_MESSAGE in content.lower():
-        return ""
-    # The careers site puts a rotating CSRF token in a hidden div after the page.
-    return helpers.visible_text_from_html(THALES_PAGE_TOKEN_RE.sub("", content))
+    return helpers.normalize_whitespace(thales_detail_text(content))
 
 
 def extract_thales_detail_sections(content: str) -> dict[str, str]:
-    job_posting = _thales_json_ld_jobposting(content)
-    detail_text = thales_detail_text(content)
+    detail_text, job_posting = _thales_detail(content)
+    detail_text = detail_text or ""
 
     tasks = _thales_json_field_text(job_posting.get("responsibilities")) if job_posting else ""
     qualifications = (
@@ -357,19 +334,22 @@ def enrich_thales_candidate_details(
     for candidate in list(candidates_by_url.values()):
         try:
             detail_html = http.fetch_text(candidate.url, timeout_seconds)
-        except Exception:
-            failed_urls.append(candidate.url)
-            continue
-        direct_job_pages_opened += 1
-        description = thales_description(detail_html)
-        if not description:
-            if THALES_CLOSED_MESSAGE in detail_html.lower():
+        except Exception as exc:
+            if isinstance(exc, HTTPError) and exc.code == 410:
                 del candidates_by_url[candidate.url]
             else:
-                missing_detail_urls.append(candidate.url)
+                failed_urls.append(candidate.url)
+            continue
+        direct_job_pages_opened += 1
+        description, _ = _thales_detail(detail_html)
+        if description is None:
+            del candidates_by_url[candidate.url]
+            continue
+        if not description:
+            missing_detail_urls.append(candidate.url)
             continue
         apply_thales_detail_text(candidate, detail_html, terms)
-        helpers.set_candidate_description(candidate, description)
+        helpers.set_candidate_description(candidate, helpers.normalize_whitespace(description))
 
     if failed_urls:
         limitations.append(f"Thales detail page fetch errored for {len(failed_urls)} matched roles")

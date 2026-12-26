@@ -33,6 +33,9 @@ dedicated providers (``thales_html``, ``enbw_phenom``).
 
 from __future__ import annotations
 
+import json
+import re
+from collections.abc import Iterator
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse
 
@@ -112,6 +115,49 @@ def phenom_job_searchable_text(job: dict[str, Any], title: str, location: str) -
         helpers.join_text(job.get("multi_location")),
     ]
     return " ".join(part for part in parts if part)
+
+
+def read_phenom_job_detail(html: str) -> tuple[dict[str, Any], bool]:
+    """Read the embedded job and whether a successful lookup explicitly found none."""
+    marker = re.search(r"\bphApp\.ddo\s*=\s*(?=\{)", html)
+    if not marker:
+        return {}, False
+    try:
+        payload = helpers.extract_json_object_after_marker(html, marker[0]) or {}
+    except (ValueError, RecursionError):
+        return {}, False
+    detail = payload.get("jobDetail")
+    data = detail.get("data") if isinstance(detail, dict) else None
+    if not isinstance(data, dict):
+        return {}, False
+    job = data.get("job")
+    empty = detail.get("status") == 200 and type(detail.get("hits")) is int and detail["hits"] == 0 and not data
+    return (job if isinstance(job, dict) else {}), empty
+
+
+def _json_objects(value: object) -> Iterator[dict[str, Any]]:
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from _json_objects(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _json_objects(child)
+
+
+def read_phenom_job_posting(html: str) -> dict[str, Any]:
+    for match in re.finditer(
+        r"""<script\b[^>]*\stype\s*=\s*(["'])application/ld\+json\1[^>]*>(.*?)</script\s*>""",
+        html, flags=re.IGNORECASE | re.DOTALL,
+    ):
+        try:
+            for item in _json_objects(json.loads(match[2])):
+                item_type = item.get("@type")
+                if item_type == "JobPosting" or isinstance(item_type, list) and "JobPosting" in item_type:
+                    return item
+        except (ValueError, RecursionError):
+            continue
+    return {}
 
 
 def phenom_detail_description(html: str) -> str:
