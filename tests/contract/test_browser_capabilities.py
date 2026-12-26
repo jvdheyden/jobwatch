@@ -148,3 +148,35 @@ def test_google_queries_all_configured_terms_and_follows_advertised_total(monkey
     assert any('/221-security-engineer' in c.url for c in coverage.candidates)
     assert any('/220-security-engineer' in c.url for c in coverage.candidates)
     assert len(fake.page.visited) == 13
+
+
+@pytest.mark.parametrize("cap", [2, 3])
+def test_google_continues_when_the_advertised_total_grows(monkeypatch, cap):
+    from dataclasses import replace
+    from urllib.parse import parse_qs, urlsplit
+
+    board = _source_for_mode('browser')
+    pages = []
+    for first, last, total in [(1, 21, 40), (21, 41, 41), (41, 42, 41)]:
+        rows = [[str(i), 'Security Engineer' if i == 41 else 'Writer', '', None, None, None, None,
+                 'Google', None, [['Remote']]] for i in range(first, last)]
+        script = "AF_initDataCallback({key: 'ds:1', data:" + json.dumps([rows, None, total, 20]) + ', sideChannel: {}});'
+        pages.append({'script': [{'text': script}]})
+    fake = install_browser(monkeypatch, pages)
+
+    def goto(url, **kwargs):
+        fake.page.visited.append(url)
+        fake.page.index = int(parse_qs(urlsplit(url).query).get('page', ['1'])[0]) - 1
+
+    monkeypatch.setattr(fake.page, 'goto', goto)
+    monkeypatch.setitem(browser.BROWSER_STRATEGIES, 'Google', replace(browser.BROWSER_STRATEGIES['Google'], max_pages=cap))
+    coverage = core.discover_source(board, ['security'], 1)
+    assert len(fake.page.visited) == cap
+    if cap == 2:
+        assert coverage.status == 'partial'
+        assert coverage.result_pages_scanned == 'security=2p/40of41'
+        assert not coverage.candidates
+    else:
+        assert coverage.status == 'complete'
+        assert coverage.result_pages_scanned == 'security=3p/41of41'
+        assert [c.url for c in coverage.candidates] == [board.url + '/41-security-engineer']

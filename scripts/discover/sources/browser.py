@@ -1712,8 +1712,11 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                         term_visible_total = max(term_visible_total, result.visible_results)
                     else:
                         term_visible_total += result.visible_results
-                    if term_declared_total is None and result.declared_total is not None:
-                        term_declared_total = result.declared_total
+                    if result.declared_total is not None:
+                        if source.source == "Google":
+                            term_declared_total = max(term_declared_total or 0, result.declared_total)
+                        elif term_declared_total is None:
+                            term_declared_total = result.declared_total
                     limitations.extend(result.limitations)
                     if result.limitations:
                         status = "partial"
