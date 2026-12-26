@@ -36,6 +36,18 @@ def build_enbw_apply_url(source_url: str, job_seq_no: str) -> str:
     return helpers.normalize_url_without_fragment(f"{base}/de/de/apply?{urlencode({'jobSeqNo': job_seq_no})}")
 
 
+def enbw_job_description(content: str) -> str | None:
+    """Return a structured job body, or None for a confirmed filled posting."""
+    payload = helpers.extract_json_object_after_marker(content, "phApp.ddo = ") or {}
+    job = ((payload.get("jobDetail") or {}).get("data") or {}).get("job") or {}
+    description = job.get("description")
+    if isinstance(description, str) and description.strip():
+        return helpers.visible_text_from_html(description)
+    if "the job you are trying to apply for has been filled" in helpers.visible_text_from_html(content).casefold():
+        return None
+    return ""
+
+
 def discover_enbw_phenom(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     candidates_by_url: dict[str, Candidate] = {}
     raw_seen_ids: set[str] = set()
