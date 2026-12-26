@@ -202,9 +202,9 @@ def test_solr_search_preserves_filters_pagination_and_job_text(monkeypatch):
         if params.get("tx_solr[page]") == ["2"]:
             if fail_later:
                 raise HTTPError(url, 503, "Unavailable", {}, None)
-            return _solr_listing("erste", "zweite", total=3)
+            return _solr_listing("erste", "zweite", total=2)
         return _solr_listing(
-            "erste", total=3,
+            "erste", total=2,
             next_page=f'<a class="page-link page-forward solr-ajaxified" href="{next_page}">Weiter</a>',
         )
 
@@ -228,6 +228,34 @@ def test_solr_search_preserves_filters_pagination_and_job_text(monkeypatch):
     assert partial.listing_pages_scanned == 1
     assert [job.url for job in partial.candidates] == [f"{root}/stellenangebote-detail/erste"]
     assert "HTTP 503" in partial.limitations[0]
+
+
+
+def test_solr_repeated_final_page_does_not_satisfy_declared_total(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    root = "https://service.bund.de/stellenangebote"
+    source = discover_jobs.SourceConfig("Bund", root, "service_bund_search", None, "every_run")
+    slugs = [f"vacancy-{number}" for number in range(15)]
+    later_page = '<a class="page-link page-forward" href="?tx_solr%5Bpage%5D=2">Weiter</a>'
+
+    def fetch(url, timeout):
+        parsed = urlsplit(url)
+        if "/stellenangebote-detail/" in parsed.path:
+            return '<script type="application/ld+json">{"@type":"JobPosting","description":"Sie prüfen sichere Verbindungen."}</script>'
+        if parse_qs(parsed.query).get("tx_solr[page]") == ["2"]:
+            return _solr_listing(*(f"{slug}?ref=page2" for slug in slugs), total=30)
+        return _solr_listing(*slugs, total=30, next_page=later_page)
+
+    monkeypatch.setattr(discover_http, "fetch_text", fetch)
+    coverage = discover_jobs.discover_service_bund_search(source, ["IT-Sicherheit"], 5)
+
+    assert coverage.status == "partial"
+    assert coverage.listing_pages_scanned == 2
+    assert coverage.result_pages_scanned == "IT-Sicherheit:2p/15"
+    assert coverage.enumerated_jobs == 15
+    assert [job.url for job in coverage.candidates] == [f"{root}/stellenangebote-detail/{slug}" for slug in slugs]
+    assert any("15 of 30" in limitation for limitation in coverage.limitations)
 
 
 def test_solr_distinguishes_empty_results_from_missing_listing(monkeypatch):

@@ -309,7 +309,7 @@ def _discover_solr(
 
     for term, url in searches:
         page_urls: set[str] = set()
-        result_count = 0
+        term_links: set[str] = set()
         total = None
         while url:
             if url in page_urls or len(page_urls) >= 34:
@@ -331,13 +331,14 @@ def _discover_solr(
                 total = int(count_match.group(1).replace(".", ""))
             page_urls.add(url)
             pages += 1
-            result_count += len(matches)
+            previous_count = len(term_links)
             for match in matches:
                 link = urljoin(SOLR_SEARCH_URL, unescape(match.group("href")))
                 if urlparse(link).netloc != "service.bund.de" or not urlparse(link).path.startswith(SOLR_DETAIL_PATH):
                     limitations.append(f"Unrecognized service.bund posting link for query {term!r}")
                     continue
                 link = urlparse(link)._replace(query="", fragment="").geturl()
+                term_links.add(link)
                 seen.add(link)
                 title = clean_service_bund_text(match.group("title"))
                 employer, _, location = clean_service_bund_text(match.group("provider")).partition(" | ")
@@ -355,14 +356,18 @@ def _discover_solr(
                     notes="service.bund native search",
                 ))
 
+            if matches and len(term_links) == previous_count:
+                limitations.append(f"service.bund query {term!r} repeated a page without new vacancy links")
+                break
+
             next_match = SOLR_NEXT_RE.search(html)
             url = urljoin(SOLR_SEARCH_URL, unescape(next_match.group(1))) if next_match else ""
             if url and urlparse(url)._replace(query="", fragment="").geturl() != SOLR_SEARCH_URL:
                 limitations.append(f"Unrecognized service.bund next page for query {term!r}")
                 break
-            if not url and total is not None and result_count < total:
-                limitations.append(f"service.bund query {term!r} exposed {result_count} of {total} results")
-        summaries.append(f"{term}:{len(page_urls)}p/{result_count}")
+        if total is not None and len(term_links) < total:
+            limitations.append(f"service.bund query {term!r} exposed {len(term_links)} of {total} distinct results")
+        summaries.append(f"{term}:{len(page_urls)}p/{len(term_links)}")
 
     detail_pages = 0
     missing_details = 0
