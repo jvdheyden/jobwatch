@@ -39,3 +39,25 @@ def test_qedit_extracts_multiple_current_roles_and_their_own_descriptions(monkey
         ("Privacy Engineer", "Build private computing services.", "privacy-engineer"),
         ("Research Scientist", "Evaluate applied cryptography designs.", "research-scientist"),
     ]
+
+
+@pytest.mark.parametrize("with_ids", [False, True])
+def test_qedit_keeps_a_later_same_title_opening_that_matches(monkeypatch, with_ids):
+    first_id = ' id="vision"' if with_ids else ""
+    second_id = ' id="security"' if with_ids else ""
+    matching = f"<h3{second_id}>Research Scientist</h3><p>Build applied cryptography systems.</p>"
+    html = (
+        f"<h2>Open Positions</h2><h3{first_id}>Research Scientist</h3><p>Study computer vision.</p>"
+        f"{matching}{matching}<h2>Join us</h2>"
+    )
+    monkeypatch.setattr(http, "fetch_text", lambda *_: html)
+    source = SourceConfig("QEDIT", "https://qed-it.com/careers", "qedit_inline", None, "every_run")
+    coverage = discover_qedit_inline(source, ["cryptography"], 5)
+    assert coverage.enumerated_jobs == 2
+    assert coverage.result_pages_scanned == "inline_roles=2"
+    assert coverage.status == ("complete" if with_ids else "partial")
+    [job] = coverage.candidates
+    assert job.description == "Build applied cryptography systems."
+    assert job.identity_ambiguous is not with_ids
+    assert job.posting_id == ("security" if with_ids else "")
+    assert job.url == source.url + ("#security" if with_ids else "")
