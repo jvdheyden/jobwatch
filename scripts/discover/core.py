@@ -212,7 +212,14 @@ def enrich_candidate_descriptions(
             extract_description = helpers.visible_text_from_html
 
         def fetch_description(url: str, timeout: int) -> str:
-            return extract_description(http.fetch_text(url, timeout))
+            html = http.fetch_text(url, timeout)
+            if coverage.discovery_mode == "eightfold_api":
+                from discover.sources.eightfold import extract_eightfold_json_ld_description
+
+                structured_description = extract_eightfold_json_ld_description(html)
+                if structured_description:
+                    return helpers.visible_text_from_html(structured_description)
+            return extract_description(html)
 
     for candidate in coverage.candidates:
         if candidate.description:
