@@ -36,9 +36,11 @@ Behaviour:
 - Opens matched job detail pages and stores the embedded ``jobDetail``
   description, bounded through ``helpers.set_candidate_description``. Pages that
   fail or hold no text are tried once more after the others.
-- Starts no request later than ``PHENOM_SCAN_SECONDS`` into the scan, which is why
-  the shared description step leaves this mode alone. Matched jobs whose page was
-  not opened by then have no description, and coverage is partial.
+- Starts to fetch no page later than ``PHENOM_SCAN_SECONDS`` into the scan, which is
+  why the shared description step leaves this mode alone. A fetch that started in
+  time can end later, as the HTTP helper tries a page up to three times. Matched
+  jobs whose page was not opened by then have no description, and coverage is
+  partial.
 
 Supported source ``filters``: none; encode native Phenom parameters in the
 source URL.
