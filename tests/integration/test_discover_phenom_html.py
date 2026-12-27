@@ -1254,3 +1254,22 @@ def test_phenom_html_empty_detail_page_is_read_again(monkeypatch, tmp_path, reco
     assert len(board.details) == 2
     assert complete_source_ids(artifact, {"bcg-x"}) == ({"bcg-x"} if recovers else set())
     assert source["limitations"] == ([] if recovers else ["Phenom detail page errored for 1 of 1 matched roles"])
+
+
+def test_phenom_html_track_rules_see_a_term_that_only_the_description_names(monkeypatch, tmp_path):
+    board = FakeBoard(monkeypatch, [LEAD])
+    monkeypatch.setattr(
+        http,
+        "fetch_text",
+        lambda url, timeout: _detail_page("Shape our security offer.") if "/job/" in url else board.fetch(url, timeout),
+    )
+
+    artifact = _run_with_track_rule(
+        monkeypatch, tmp_path, "security", "product lead", "security", "founder", url=SCOPED_SOURCE_URL
+    )
+
+    candidates = artifact["sources"][0]["candidates"]
+    assert [(candidate["title"], candidate["matched_terms"]) for candidate in candidates] == [
+        ("Product Lead", ["product lead"])
+    ]
+    assert "founder" not in candidates[0]["notes"]
