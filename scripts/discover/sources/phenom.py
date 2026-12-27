@@ -209,9 +209,16 @@ def phenom_detail_description(html: str) -> str:
 
 
 def open_phenom_detail_page(candidate: Candidate, timeout_seconds: int) -> bool:
+    """Store the page's description and return whether the page was read as intended."""
     try:
-        description = phenom_detail_description(http.fetch_text(candidate.url, timeout_seconds))
+        html = http.fetch_text(candidate.url, timeout_seconds)
     except Exception:
+        return False
+    try:
+        description = phenom_detail_description(html)
+    except Exception:
+        # The embedded job is broken, but the page may still show its text.
+        helpers.set_candidate_description(candidate, helpers.visible_text_from_html(html))
         return False
     helpers.set_candidate_description(candidate, description)
     return True
@@ -270,37 +277,48 @@ def phenom_row_title(row: dict[str, Any]) -> str:
     return helpers.normalize_whitespace(title) if isinstance(title, str) else ""
 
 
-def phenom_row_id(row: dict[str, Any], *keys: str) -> str:
-    """Return the first usable identifier among ``keys``: text or a positive whole number."""
-    for key in keys:
+def phenom_row_ids(row: dict[str, Any]) -> PhenomIds:
+    """Return a row's identifiers. Only text and positive whole numbers are usable."""
+    ids = []
+    for key in ("jobSeqNo", "jobId", "reqId"):
         value = row.get(key)
         if type(value) is int and value > 0:
-            return str(value)
-        if isinstance(value, str) and (text := helpers.normalize_whitespace(value)):
-            return text
-    return ""
+            value = str(value)
+        ids.append(helpers.normalize_whitespace(value) if isinstance(value, str) else "")
+    return tuple(ids)
 
 
-def phenom_row_identity(row: object) -> tuple[str, str] | None:
-    """Return a posting's sequence number and job id, or None for a row too incomplete to match."""
+def phenom_row_identity(row: object) -> PhenomIds | None:
+    """Return a posting's identifiers, or None for a row too incomplete to match."""
     if not isinstance(row, dict) or not phenom_row_title(row):
         return None
-    identity = phenom_row_id(row, "jobSeqNo"), phenom_row_id(row, "jobId", "reqId")
-    return identity if any(identity) else None
+    ids = phenom_row_ids(row)
+    return ids if any(ids) else None
 
 
-def count_phenom_jobs(identities: set[tuple[str, str]]) -> int:
+def count_phenom_jobs(identities: set[PhenomIds]) -> int:
     """Count postings the way ``totalHits`` does, never counting one twice.
 
     One job id can cover several sequence numbers, each counted on its own. A row
-    without a sequence number is an extra posting only if its job id is new and no
-    sequence number without a job id could stand for it.
+    without a sequence number is an extra posting only if its job id, or else its
+    requisition id, is new. Each posting counted without that id could be such a
+    row, so it takes one of them off.
     """
-    sequences = {sequence for sequence, _ in identities if sequence}
-    named_sequences = {sequence for sequence, job_id in identities if sequence and job_id}
-    sequenced_job_ids = {job_id for sequence, job_id in identities if sequence}
-    other_job_ids = {job_id for sequence, job_id in identities if not sequence} - sequenced_job_ids
-    return len(sequences) + max(0, len(other_job_ids) - len(sequences - named_sequences))
+    named = {ids for ids in identities if ids[0] or ids[1]}
+    sequences = {sequence for sequence, _, _ in named if sequence}
+    sequences_with_job_id = {sequence for sequence, job_id, _ in named if job_id}
+    job_ids = {job_id for sequence, job_id, _ in named if not sequence}
+    job_ids -= {job_id for sequence, job_id, _ in named if sequence}
+    requisition_ids = {requisition_id for *_, requisition_id in identities - named}
+    requisition_ids -= {requisition_id for *_, requisition_id in named}
+    sequences_with_requisition_id = {sequence for sequence, _, requisition_id in named if requisition_id}
+    job_ids_with_requisition_id = {job_id for _, job_id, requisition_id in named if requisition_id}
+    without_requisition_id = len(sequences - sequences_with_requisition_id) + len(job_ids - job_ids_with_requisition_id)
+    return (
+        len(sequences)
+        + max(0, len(job_ids) - len(sequences - sequences_with_job_id))
+        + max(0, len(requisition_ids) - without_requisition_id)
+    )
 
 
 def read_phenom_results_page(html: str) -> tuple[list[object], int | None] | None:
@@ -328,12 +346,17 @@ class PhenomEvidence:
     in_scope: bool = False
     terms: set[str] = field(default_factory=set)
     location: str = "unknown"
+    location_matched: bool = False
 
     def add(self, other: PhenomEvidence) -> None:
         self.in_scope = self.in_scope or other.in_scope
         self.terms |= other.terms
-        if self.location == "unknown":
+        # One job id can cover openings in several places, so prefer the place of a row that matched by itself.
+        if other.location != "unknown" and (
+            self.location == "unknown" or (other.location_matched and not self.location_matched)
+        ):
             self.location = other.location
+            self.location_matched = other.location_matched
 
 
 class PhenomMatches:
@@ -344,7 +367,8 @@ class PhenomMatches:
         self.terms = terms
         self.scope_keywords = phenom_url_keywords(source.url)
         self.rows: dict[PhenomIds, dict[str, PhenomEvidence]] = {}
-        self.job_id_by_sequence: dict[str, str] = {}
+        self.rows_by_sequence: dict[str, set[PhenomIds]] = {}
+        self.rows_by_requisition: dict[str, set[PhenomIds]] = {}
 
     def add(self, rows: list[object]) -> set[PhenomIds]:
         """Record what each row shows, and return the identities of the rows that have one."""
@@ -352,30 +376,36 @@ class PhenomMatches:
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            ids = tuple(phenom_row_id(row, key) for key in ("jobSeqNo", "jobId", "reqId"))
+            ids = phenom_row_ids(row)
             if not any(ids):
                 continue
             added.add(ids)
-            sequence, job_id, requisition_id = ids
-            if sequence and job_id:
-                self.job_id_by_sequence[sequence] = job_id
-            elif sequence and requisition_id:
-                self.job_id_by_sequence.setdefault(sequence, requisition_id)
+            self.rows_by_sequence.setdefault(ids[0], set()).add(ids)
+            self.rows_by_requisition.setdefault(ids[2], set()).add(ids)
             title = phenom_row_title(row)
             location = phenom_job_location(row)
             text = phenom_job_searchable_text(row, title, location)
-            found = PhenomEvidence(
-                in_scope=not self.scope_keywords or bool(helpers.match_terms(text, [self.scope_keywords])),
-                terms=set(helpers.match_terms(text, self.terms)),
-                location=location,
-            )
+            in_scope = not self.scope_keywords or bool(helpers.match_terms(text, [self.scope_keywords]))
+            terms = set(helpers.match_terms(text, self.terms))
+            found = PhenomEvidence(in_scope, terms, location, location_matched=in_scope and bool(terms))
             self.rows.setdefault(ids, {}).setdefault(title, PhenomEvidence()).add(found)
         return added
 
     def posting_id(self, ids: PhenomIds) -> str:
-        """Return a row's job id, borrowing it from another row of the same posting when it has none."""
+        """Return a row's job id, borrowing it from other rows of the same posting when they agree on one."""
         sequence, job_id, requisition_id = ids
-        return job_id or self.job_id_by_sequence.get(sequence) or requisition_id or sequence
+        if job_id:
+            return job_id
+        linked = self.rows_by_sequence[sequence] if sequence else set()
+        if requisition_id:
+            # Different jobs can wrongly share a sequence number, but not with different requisition ids.
+            linked = {row for row in linked if row[2] in ("", requisition_id)}
+            linked |= self.rows_by_requisition[requisition_id]
+        job_ids = {row[1] for row in linked if row[1]}
+        if len(job_ids) == 1:
+            return job_ids.pop()
+        requisition_ids = {row[2] for row in linked if row[2]}
+        return requisition_id or (requisition_ids.pop() if len(requisition_ids) == 1 else sequence)
 
     def candidates(self) -> dict[str, Candidate]:
         jobs: dict[str, dict[str, PhenomEvidence]] = {}
@@ -431,12 +461,13 @@ def read_phenom_listing(
     offset.
     """
     listing = PhenomListing(keywords)
-    identities: set[tuple[str, str]] = set()
+    identities: set[PhenomIds] = set()
     had_unusable_rows = False
     total_disproved = False
     for _ in range(passes):
         offset = 0
-        pass_identities: set[tuple[str, str]] = set()
+        pass_identities: set[PhenomIds] = set()
+        pass_ids: set[PhenomIds] = set()
         unusable_rows = False
         listing.problem = "capped"
         for _ in range(max_pages):
@@ -456,13 +487,15 @@ def read_phenom_listing(
                 return listing
             rows, total = page
             listing.pages += 1
-            listing.ids |= matches.add(rows)
+            page_ids = matches.add(rows)
+            listing.ids |= page_ids
             offset += len(rows)
             page_identities = {phenom_row_identity(row) for row in rows}
             if None in page_identities:
                 unusable_rows = True
                 page_identities.remove(None)
-            repeated = bool(page_identities) and page_identities <= pass_identities
+            repeated = page_ids <= pass_ids
+            pass_ids |= page_ids
             pass_identities |= page_identities
             identities |= page_identities
             listing.distinct_jobs = count_phenom_jobs(identities)
