@@ -109,7 +109,7 @@ def test_discover_greenhouse_api_builds_consensys_board_job_url(monkeypatch):
     assert coverage.candidates[0].url == "https://job-boards.greenhouse.io/consensys/jobs/7821125"
 
 
-def test_discover_workday_api_posts_search_terms_and_builds_detail_urls(monkeypatch):
+def test_discover_workday_api_lists_board_and_builds_detail_urls(monkeypatch):
     source = discover_jobs.SourceConfig(
         source="Example Workday",
         url="https://example.wd1.myworkdayjobs.com/Example",
@@ -120,7 +120,7 @@ def test_discover_workday_api_posts_search_terms_and_builds_detail_urls(monkeypa
 
     def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         assert url == "https://example.wd1.myworkdayjobs.com/wday/cxs/example/Example/jobs"
-        assert payload == {"limit": 20, "offset": 0, "searchText": "security"}
+        assert payload == {"limit": 20, "offset": 0, "searchText": ""}
         assert headers == {"Referer": source.url}
         return {
             "total": 1,
@@ -2188,7 +2188,9 @@ def test_workday_counts_valid_empty_responses_and_reports_listing_failures(monke
 
     monkeypatch.setattr(discover_http, "post_json", post)
     coverage = discover_jobs.discover_workday_api(source, terms, 5)
-    assert coverage.search_terms_tried == attempted == terms
+    # The board listing comes first; failed searches are tried once more at the end.
+    assert attempted == ["", *terms, "malformed", "timeout"]
+    assert coverage.search_terms_tried == terms
     assert coverage.status == "partial"
     assert coverage.listing_pages_scanned == 0
     assert "empty=0p/0" in coverage.result_pages_scanned
@@ -2205,16 +2207,21 @@ def test_workday_counts_valid_empty_responses_and_reports_listing_failures(monke
 @pytest.mark.parametrize(
     ("retry_after", "sustained", "expected_requests", "expected_waits"),
     [
-        ("2", False, ["privacy", "privacy", "privacy", "security", "architect"], [2, 2, 2]),
-        ("2", True, ["privacy", "privacy", "privacy", "security"], [2, 2, 2]),
-        ("31", True, ["privacy"], []),
-        ("12", True, ["privacy", "privacy", "privacy"], [12, 12]),
+        # A refused term gets three attempts, never hides later terms, and is tried again at the end.
+        ("2", False, "- privacy privacy privacy security architect privacy privacy privacy", [2] * 5),
         ("Sat, 26 Dec 2026 12:00:02 GMT", False,
-         ["privacy", "privacy", "privacy", "security", "architect"], [2, 2, 2]),
-        ("invalid", False, ["privacy", "privacy", "privacy", "security", "architect"], [1, 1, 1]),
+         "- privacy privacy privacy security architect privacy privacy privacy", [2] * 5),
+        ("invalid", False, "- privacy privacy privacy security architect privacy privacy privacy", [1] * 5),
+        # After a failed page the next ones are single probes; five failures in a row earn a pause.
+        ("2", True, "- - - - privacy security architect privacy privacy privacy security architect",
+         [2] * 6 + [30] + [2] * 4),
+        # The scan ends when a cooldown does not fit in the 120 seconds it may wait in total.
+        ("12", True, "- - - - privacy security architect privacy privacy", [12] * 6 + [30, 12]),
+        ("31", True, "- - - -", [31] * 3),
+        ("121", True, "-", []),
     ],
 )
-def test_workday_listing_throttle_retains_later_terms_or_stops_after_probe(
+def test_workday_listing_throttle_honors_retry_after_within_the_wait_budget(
     monkeypatch, retry_after, sustained, expected_requests, expected_waits,
 ):
     from datetime import UTC, datetime
@@ -2248,12 +2255,13 @@ def test_workday_listing_throttle_retains_later_terms_or_stops_after_probe(
 
     coverage = discover_jobs.discover_workday_api(source, ["privacy", "security", "architect"], 5)
 
-    assert attempted == expected_requests
+    terms = ["privacy", "security", "architect"]
+    assert [term or "-" for term in attempted] == expected_requests.split()
     assert waits == expected_waits
-    assert coverage.search_terms_tried == list(dict.fromkeys(expected_requests))
+    assert coverage.search_terms_tried == [term for term in terms if term in attempted]
     assert coverage.status == ("failed" if sustained else "partial")
     assert any("HTTP 429" in note for note in coverage.limitations)
-    assert any("terms skipped" in note for note in coverage.limitations) is sustained
+    assert any("terms skipped" in note for note in coverage.limitations) is ("architect" not in attempted)
     if sustained:
         assert coverage.candidates == []
     else:
@@ -2288,8 +2296,10 @@ def test_workday_preserves_first_page_when_later_offset_fails(monkeypatch):
     monkeypatch.setattr(discover_http, "fetch_json", detail)
     coverage = discover_jobs.discover_workday_api(source, ["security"], 5)
     assert coverage.status == "partial"
-    assert coverage.listing_pages_scanned == coverage.enumerated_jobs == 1
-    assert offsets == [0, 2]
+    # The board page, its failed second page twice, and the term's own first page.
+    assert offsets == [0, 2, 2, 0]
+    assert coverage.listing_pages_scanned == 2
+    assert coverage.enumerated_jobs == 1
     assert len(detail_calls) == 1
     assert [(job.posting_id, job.description) for job in coverage.candidates] == [
         ("R-123", "Perform security reviews."),

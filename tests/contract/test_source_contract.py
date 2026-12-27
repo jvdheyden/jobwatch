@@ -231,6 +231,7 @@ def test_thales_html_enriches_kept_candidates_from_detail_pages(monkeypatch: pyt
 @pytest.mark.parametrize(("mode", "_adapter"), _provider_modes())
 @pytest.mark.parametrize("error", [URLError("fixture network failure"), ValueError("malformed response: invalid JSON/XML")], ids=["network", "decode"])
 def test_provider_transport_failure_is_truthful(mode, _adapter, monkeypatch, error):
+    monkeypatch.setattr("time.sleep", lambda seconds: None)  # provider pauses between refused requests
     if _contract(mode).get("transport") == "browser":
         from browser_fixtures import install_browser
         install_browser(monkeypatch, [{}], error=error)
