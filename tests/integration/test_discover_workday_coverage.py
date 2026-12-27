@@ -1436,12 +1436,15 @@ def test_track_rules_see_the_places_that_only_the_job_page_names(monkeypatch, tm
     board = FakeBoard(size)
     board.jobs[-1]["locationsText"] = "2 Locations"
     detail = _describe(
-        "Join the team.", location="Bengaluru", additionalLocations=["Pune"], country={"descriptor": "India"}
+        "Join the team.", location="Bengaluru", additionalLocations=["Pune"], country={"descriptor": "India", "id": "c4f78be1"}
     )
 
-    artifact = _run_with_track_rule(monkeypatch, tmp_path, board.post, ["security engineer", keep], [keep], detail=detail)
+    terms = ["security engineer", keep, "c4"]
+    artifact = _run_with_track_rule(monkeypatch, tmp_path, board.post, terms, [keep], detail=detail)
 
-    assert [job["title"] for job in artifact["sources"][0]["candidates"]] == ["Security Engineer, Platform"]
+    candidates = artifact["sources"][0]["candidates"]
+    assert [job["title"] for job in candidates] == ["Security Engineer, Platform"]
+    assert "c4" not in candidates[0]["notes"]
 
 
 @pytest.mark.parametrize("description", ["", None, ["text"]], ids=["empty", "missing", "not_text"])

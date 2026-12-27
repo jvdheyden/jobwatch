@@ -622,7 +622,9 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
         detail_parts = build_workday_detail_note_parts(sections)
         description = helpers.visible_text_from_html(job_description_html)
         # The row of a job in several places only counts them, such as "2 Locations".
-        places = helpers.join_text([posting_info.get(key) for key in ("location", "additionalLocations", "country")])
+        country = posting_info.get("country")
+        country_name = country.get("descriptor") if isinstance(country, dict) else ""
+        places = helpers.join_text([posting_info.get("location"), posting_info.get("additionalLocations"), country_name])
         page_terms = sorted(set(helpers.match_terms(f"{description} {places}", terms)) - set(candidate.matched_terms))
         if page_terms:
             detail_parts.insert(0, f"Job page names {quote_workday_terms(page_terms)}")
