@@ -789,6 +789,7 @@ def test_phenom_html_row_without_sequence_number_is_not_an_extra_job(monkeypatch
 
     assert _titles(coverage) == ["Product Lead"]
     assert coverage.result_pages_scanned.startswith("whole board (incomplete)=2p/2of3")
+    assert coverage.enumerated_jobs == 3
 
 
 @pytest.mark.parametrize(
