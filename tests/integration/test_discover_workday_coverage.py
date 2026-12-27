@@ -1341,8 +1341,8 @@ def test_page_that_repeats_past_a_low_total_is_partial(monkeypatch, reorder):
     assert coverage.status == "partial"
 
 
-def _describe(text: str) -> Callable[..., dict]:
-    return lambda *a, **k: {"jobPostingInfo": {"jobDescription": text}}
+def _describe(text: str, **fields: object) -> Callable[..., dict]:
+    return lambda *a, **k: {"jobPostingInfo": {"jobDescription": text, **fields}}
 
 
 def _run_with_track_rule(
@@ -1376,19 +1376,17 @@ def test_match_in_the_bullet_fields_reaches_the_track_rules(monkeypatch, tmp_pat
     assert complete_source_ids(artifact, {"example"}) == {"example"}
 
 
-@pytest.mark.parametrize("keep", ["san diego", "team leader"])
+@pytest.mark.parametrize("keep", ["san diego", "retail"])
 def test_track_rules_see_every_matching_term_of_a_job_on_a_large_board(monkeypatch, tmp_path, keep):
-    """The unfiltered first page and both term searches return the same row, and only its bullet names the place."""
+    """The unfiltered first page and both term searches return the same row, and only its bullets name the terms."""
     board = FakeBoard(200)
-    board.jobs[0] = {"title": "Full Time Team Leader", "externalPath": "/job/leader", "bulletFields": ["San Diego"]}
+    board.jobs[0] = {"title": "Team Leader", "externalPath": "/job/leader", "bulletFields": ["San Diego", "Retail"]}
 
-    artifact = _run_with_track_rule(monkeypatch, tmp_path, board.post, ["team leader", "san diego"], [keep])
+    artifact = _run_with_track_rule(monkeypatch, tmp_path, board.post, ["retail", "san diego"], [keep])
 
-    assert {query for query, _ in board.requests} == {"", "team leader", "san diego"}
+    assert {query for query, _ in board.requests} == {"", "retail", "san diego"}
     candidates = artifact["sources"][0]["candidates"]
-    assert [(job["title"], job["matched_terms"]) for job in candidates] == [
-        ("Full Time Team Leader", ["san diego", "team leader"])
-    ]
+    assert [(job["title"], job["matched_terms"]) for job in candidates] == [("Team Leader", ["retail", "san diego"])]
 
 
 def test_track_rules_do_not_keep_a_job_for_a_term_it_does_not_show(monkeypatch, tmp_path):
@@ -1429,3 +1427,30 @@ def test_search_that_returned_a_job_counts_while_its_vacancy_text_is_refused(mon
 
     assert [job["title"] for job in artifact["sources"][0]["candidates"]] == kept
     assert complete_source_ids(artifact, {"example"}) == set()
+
+
+@pytest.mark.parametrize("size", [100, 200], ids=["listed", "searched"])
+@pytest.mark.parametrize("keep", ["bengaluru", "pune", "india"])
+def test_track_rules_see_the_places_that_only_the_job_page_names(monkeypatch, tmp_path, size, keep):
+    """The row of a job in several places only counts them."""
+    board = FakeBoard(size)
+    board.jobs[-1]["locationsText"] = "2 Locations"
+    detail = _describe(
+        "Join the team.", location="Bengaluru", additionalLocations=["Pune"], country={"descriptor": "India"}
+    )
+
+    artifact = _run_with_track_rule(monkeypatch, tmp_path, board.post, ["security engineer", keep], [keep], detail=detail)
+
+    assert [job["title"] for job in artifact["sources"][0]["candidates"]] == ["Security Engineer, Platform"]
+
+
+@pytest.mark.parametrize("description", ["", None, ["text"]], ids=["empty", "missing", "not_text"])
+def test_job_page_without_vacancy_text_is_partial(monkeypatch, tmp_path, description):
+    monkeypatch.setattr(http, "fetch_text", lambda *a, **k: "")
+
+    artifact = _run_with_track_rule(
+        monkeypatch, tmp_path, FakeBoard(100).post, TERMS, ["security"], detail=_describe(description)
+    )
+
+    assert [job["title"] for job in artifact["sources"][0]["candidates"]] == ["Security Engineer, Platform"]
+    assert artifact["sources"][0]["status"] == "partial"

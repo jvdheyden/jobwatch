@@ -621,9 +621,11 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
         sections = extract_workday_detail_sections(job_description_html)
         detail_parts = build_workday_detail_note_parts(sections)
         description = helpers.visible_text_from_html(job_description_html)
-        described_terms = sorted(set(helpers.match_terms(description, terms)) - set(candidate.matched_terms))
-        if described_terms:
-            detail_parts.insert(0, f"Vacancy text names {quote_workday_terms(described_terms)}")
+        # The row of a job in several places only counts them, such as "2 Locations".
+        places = helpers.join_text([posting_info.get(key) for key in ("location", "additionalLocations", "country")])
+        page_terms = sorted(set(helpers.match_terms(f"{description} {places}", terms)) - set(candidate.matched_terms))
+        if page_terms:
+            detail_parts.insert(0, f"Job page names {quote_workday_terms(page_terms)}")
         candidate.notes = "; ".join([candidate.notes, *detail_parts])
         helpers.set_candidate_description(candidate, description)
         job_id = posting_info.get("jobReqId")
@@ -635,7 +637,7 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
         searches = sorted(scan.searches.get(external_path, set()) - set(candidate.matched_terms))
         if searches and not candidate.description:
             # Workday also searches the vacancy text, which is unread here and could name these terms.
-            candidate.notes += f"; Vacancy text not read, returned by the searches for {quote_workday_terms(searches)}"
+            candidate.notes += f"; Returned by the searches for {quote_workday_terms(searches)}"
 
     covered = bool(candidates_by_url) or any(listing.valid_responses for listing in listings)
     # A whole-board listing covers every term, since terms are matched locally.
