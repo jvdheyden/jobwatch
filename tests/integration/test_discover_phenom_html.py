@@ -507,6 +507,59 @@ def test_phenom_html_keeps_different_openings_that_share_a_job_id(monkeypatch):
     assert _titles(coverage) == ["Security Engineer", "Security Analyst"]
 
 
+@pytest.mark.parametrize(
+    ("scope", "terms", "london", "munich", "keep"),
+    [
+        ("?keywords=Germany", ["security"], ("Security Engineer", ""), ("Security Engineer", ""), "munich"),
+        ("", ["munich"], ("Security Engineer", ""), ("Security Engineer", ""), "germany"),
+        ("", ["security"], ("Engineer", ""), ("Engineer", "Security services"), "germany"),
+    ],
+    ids=["scope", "location-term", "teaser"],
+)
+def test_phenom_html_location_comes_from_the_opening_that_matched(monkeypatch, tmp_path, scope, terms, london, munich, keep):
+    """One job id covers two openings, and only the one in Munich matches."""
+    FakeBoard(
+        monkeypatch,
+        [
+            _job("7", *london, jobSeqNo="S1", location="London, United Kingdom"),
+            _job("7", *munich, jobSeqNo="S2", location="Munich, Germany"),
+        ],
+    )
+
+    artifact = _run_with_track_rule(monkeypatch, tmp_path, keep, *terms, url=UNSCOPED_SOURCE_URL + scope)
+
+    assert [candidate["location"] for candidate in artifact["sources"][0]["candidates"]] == ["Munich, Germany"]
+
+
+@pytest.mark.parametrize(
+    ("rows", "links"),
+    [
+        # Rows of different jobs that wrongly share a sequence number keep their own ids.
+        ([("X", None, f"R{n}") for n in (1, 2, 3)], ["R1", "R2", "R3"]),
+        ([("X", "1", "R1"), ("X", False, "R2"), ("X", "3", "R3")], ["1", "R2", "3"]),
+        ([("X", "1", None), ("X", "2", None), ("X", None, "R3")], ["1", "2", "R3"]),
+        # Rows of one posting use the job id that any of them has.
+        ([("S7", "7", "R7"), ("S7", False, "R7"), (None, False, "R7"), ("S7", None, None)], ["7"] * 4),
+        ([("S7", None, "R7"), ("S7", None, None)], ["R7", "R7"]),
+    ],
+    ids=["shared-sequence", "shared-sequence-bad-id", "shared-sequence-no-requisition", "one-posting", "no-job-id"],
+)
+def test_phenom_html_rows_only_borrow_the_id_of_their_own_posting(monkeypatch, rows, links):
+    board = FakeBoard(
+        monkeypatch,
+        [
+            {"jobSeqNo": sequence, "jobId": job_id, "reqId": requisition_id, "title": f"Security {index}"}
+            for index, (sequence, job_id, requisition_id) in enumerate(rows)
+        ],
+    )
+
+    board.scan("security", url=UNSCOPED_SOURCE_URL)
+
+    assert [url.split("/job/")[1] for url in board.details] == [
+        f"{link}/security-{index}" for index, link in enumerate(links)
+    ]
+
+
 @pytest.mark.parametrize("bad_id", [False, True, 0, -1, 7.5, ["x", "y"], {"id": "x"}, None, " "])
 def test_phenom_html_unusable_job_id_leaves_the_link_to_the_requisition_id(monkeypatch, bad_id):
     board = FakeBoard(monkeypatch, [_job("7", "Security Engineer", "", jobId=bad_id)])
@@ -669,17 +722,38 @@ def test_phenom_html_row_without_sequence_number_is_not_an_extra_job(monkeypatch
     assert coverage.result_pages_scanned.startswith("whole board (incomplete)=2p/2of3")
 
 
-def test_phenom_html_job_named_once_by_id_and_once_by_sequence_is_not_two_jobs(monkeypatch):
-    """Nothing links the two rows of job 1, so they cannot prove that both listed jobs were read."""
-    readings = {
-        1: [{"jobId": "1", "title": "Consultant"}, {"jobId": "1", "title": "Consultant"}],
-        2: [{"jobSeqNo": "S1", "title": "Consultant"}, {"jobSeqNo": "S1", "title": "Consultant"}],
-    }
-    board = FakeBoard(
-        monkeypatch, lambda offset, attempt: _search_page(readings[attempt], total=2), {"BCG X product lead": [LEAD]}
-    )
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ({"jobId": "1"}, {"jobSeqNo": "S1"}),
+        ({"reqId": "R1"}, {"jobSeqNo": "S1"}),
+        ({"reqId": "R1"}, {"jobId": "1"}),
+        ({"reqId": "R1"}, {"jobSeqNo": "S1", "jobId": "1"}),
+        ({"jobId": "1"}, {"jobSeqNo": "S1", "reqId": "R1"}),
+        ({"jobSeqNo": False, "jobId": False, "reqId": "R1"}, {"jobSeqNo": "S1", "jobId": "1", "reqId": "R1"}),
+        ({"jobId": False, "reqId": "R1"}, {"jobId": "1", "reqId": "R1"}),
+    ],
+)
+@pytest.mark.parametrize("swapped", [False, True])
+def test_phenom_html_rows_that_may_be_one_job_do_not_count_as_two(monkeypatch, first, second, swapped):
+    """The board has two jobs, but both rows can be the same one, so the lead may still be missing."""
+    rows = [{**first, "title": "Consultant"}, {**second, "title": "Consultant"}]
+    listing = lambda offset, attempt: _search_page(rows[::-1] if swapped else rows, total=2)
+    board = FakeBoard(monkeypatch, listing, {"BCG X product lead": [LEAD]})
 
     assert _titles(board.scan("product lead")) == ["Product Lead"]
+
+
+@pytest.mark.parametrize("keys", [("jobSeqNo",), ("jobId",), ("reqId",), ("jobId", "reqId")])
+def test_phenom_html_board_that_never_sends_some_ids_can_be_complete(monkeypatch, keys):
+    jobs = [{key: job[key] for key in (*keys, "title", "descriptionTeaser")} for job in (LEAD, _other(1), _other(2))]
+    board = FakeBoard(monkeypatch, jobs)
+
+    coverage = board.scan("product lead")
+
+    assert coverage.status == "complete"
+    assert board.requests == [("", 0)]
+    assert _titles(coverage) == ["Product Lead"]
 
 
 def test_phenom_html_page_without_a_usable_title_does_not_hide_the_next_one(monkeypatch):
@@ -691,6 +765,14 @@ def test_phenom_html_page_without_a_usable_title_does_not_hide_the_next_one(monk
 
     assert _titles(coverage) == ["Product Lead"]
     assert coverage.status == "partial"
+
+
+def test_phenom_html_stops_early_when_the_board_repeats_a_page_without_titles(monkeypatch):
+    same_page = lambda offset, attempt: _search_page([{**_other(1), "title": None}], total=15)
+    board = FakeBoard(monkeypatch, same_page, {"BCG X product lead": same_page})
+
+    assert board.scan("product lead").status == "partial"
+    assert len(board.requests) == 6
 
 
 def test_phenom_html_combines_two_readings_that_are_each_short(monkeypatch):
@@ -741,6 +823,17 @@ def test_phenom_html_bad_detail_page_does_not_lose_the_other_jobs(monkeypatch, b
     assert _titles(coverage) == ["Product Lead", "Product Lead II"]
     assert coverage.candidates[1].description == "Detail."
     assert coverage.limitations == ["Phenom detail page errored for 1 of 2 matched roles"]
+
+
+@pytest.mark.parametrize("payload", ['{"jobDetail": {bad}}', '{"jobDetail": {"data": [1]}}'])
+def test_phenom_html_keeps_the_page_text_when_the_embedded_job_is_broken(monkeypatch, payload):
+    page = f"<script>phApp.ddo = {payload};</script><p>Real duties</p>"
+    monkeypatch.setattr(http, "fetch_text", lambda url, timeout: page if "/job/" in url else _search_page([LEAD]))
+
+    coverage = _scan_and_describe("product lead")
+
+    assert coverage.status == "partial"
+    assert coverage.candidates[0].description == "Real duties"
 
 
 def _slow_site(monkeypatch, listing, seconds_per_request: float, *, failing=()):
