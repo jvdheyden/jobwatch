@@ -561,6 +561,7 @@ def test_phenom_html_location_comes_from_the_opening_that_matched(
         ([("X", "1", "R1"), ("X", False, "R2")], ["1", "R2"]),
         ([("S0", None, "R"), ("S1", "1", "R"), (None, "1", "R")], ["R", "1", "1"]),
         ([("S0", None, "R"), (None, None, "R"), ("S1", "1", "R")], ["R", "R", "1"]),
+        ([("S0", None, "R"), ("S1", None, "R"), (None, "1", "R")], ["R", "R", "1"]),
         # A row without a sequence number can still name the job id when no other posting has it.
         ([("S7", False, "R"), (None, "7", "R"), ("S8", "8", "R")], ["7", "7", "8"]),
         ([(None, None, "R7"), ("S7", None, "R7"), (None, "7", "R7")], ["7"] * 3),
@@ -578,6 +579,7 @@ def test_phenom_html_location_comes_from_the_opening_that_matched(
         "one-usable-id-in-shared-sequence",
         "other-posting-without-its-sequence",
         "row-of-either-posting",
+        "job-id-of-either-posting",
         "job-id-without-its-sequence",
         "only-requisition-of-one-posting",
         "only-requisition-of-one-job-id",

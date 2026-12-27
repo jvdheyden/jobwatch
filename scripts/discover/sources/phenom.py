@@ -382,13 +382,14 @@ class PhenomMatches:
         if requisition_id:
             # Different jobs can wrongly share a sequence number, but not with different requisition ids.
             linked = {row for row in linked if row[2] in ("", requisition_id)}
-            # Different postings can share a requisition id, so take no job id that may be another posting's.
+            # Different postings can share a requisition id, so take no job id that another one shows or still lacks.
             same_requisition = self.rows_by_requisition[requisition_id]
             sequences = {row[0] for row in same_requisition if row[0]}
-            if sequence:
+            sequences_without_job_id = sequences - {row[0] for row in same_requisition if row[1]}
+            if sequence and sequences_without_job_id <= {sequence}:
                 others = {row[1] for row in same_requisition if row[0] not in ("", sequence)}
                 linked |= {row for row in same_requisition if row[1] not in others}
-            elif len(sequences) < 2 or sequences <= {row[0] for row in same_requisition if row[1]}:
+            elif not sequence and (len(sequences) < 2 or not sequences_without_job_id):
                 linked = same_requisition
         job_ids = {row[1] for row in linked if row[1]}
         if len(job_ids) == 1:
