@@ -274,9 +274,9 @@ class WorkdayListing:
 
     def queue_pages_after(self, offset: int, total: int, rows: int) -> None:
         """Queue every later page any answer reported, or else the next one after a full page."""
-        self.total = self.total or total
+        self.total = max(self.total, total)
         offsets = list(range(offset + WORKDAY_RESULTS_PAGE_SIZE, self.expected, WORKDAY_RESULTS_PAGE_SIZE))
-        if not self.total and max(rows, self.rejected.get(offset, 0)) >= WORKDAY_RESULTS_PAGE_SIZE:
+        if not total and max(rows, self.rejected.get(offset, 0)) >= WORKDAY_RESULTS_PAGE_SIZE:
             offsets.append(offset + WORKDAY_RESULTS_PAGE_SIZE)
         for later in offsets:
             if later not in self.queued:
@@ -404,12 +404,13 @@ class WorkdayBoardScan:
         )
         rows = len(postings) if isinstance(postings, list) else 0
         shown = max(rows, listing.rejected.get(offset, 0))
-        # A total below the rows any answer for this page showed is wrong, so it cannot mark the end of the list.
-        claimed_total = reported_total or 0 if total_is_valid else 0
-        if claimed_total < offset + shown:
-            claimed_total = 0
+        # Workday only reports the total on the first page, so keep the highest one.
+        total = max(listing.total, reported_total or 0 if total_is_valid else 0)
+        if total < offset + shown:
+            # A total below the rows any answer for this page showed is wrong, so it cannot mark the end of the list.
+            total = 0
         if not isinstance(postings, list):
-            listing.reject(offset, "malformed listing response", rows, claimed_total)
+            listing.reject(offset, "malformed listing response", rows, total)
             return
         readable = [posting for posting in postings if is_readable_workday_posting(posting)]
         has_new_jobs = any(workday_posting_id(posting) not in self.postings for posting in readable)
@@ -417,7 +418,7 @@ class WorkdayBoardScan:
             self._keep_posting(posting, listing.query)
         # Reject an unusable page before it changes the listing, so that a retry starts clean.
         if not all(is_complete_workday_posting(posting) for posting in postings):
-            listing.reject(offset, "page with unreadable job postings", rows, claimed_total)
+            listing.reject(offset, "page with unreadable job postings", rows, total)
             if has_new_jobs:
                 # The listing still brings jobs, so go on with its next pages.
                 listing.unusable_in_a_row = 0
@@ -425,8 +426,6 @@ class WorkdayBoardScan:
         if not total_is_valid:
             listing.reject(offset, "malformed listing response", rows, 0)
             return
-        # Workday only reports the total on the first page.
-        total = listing.total or claimed_total
         if not postings and offset < max(total, listing.expected):
             listing.reject(offset, "empty page before the reported total", rows, total)
             return
@@ -435,7 +434,7 @@ class WorkdayBoardScan:
             listing.reject(offset, "page came back empty on retry", rows, total)
             return
         listing.valid_responses += 1
-        listing.total_missing = listing.total_missing or (reported_total is None and not total)
+        listing.total_missing = listing.total_missing or (reported_total is None and not listing.total)
         if not postings:
             listing.unusable_in_a_row = 0
             return
@@ -451,8 +450,8 @@ class WorkdayBoardScan:
                 listing.queued.difference_update(listing.pending)
                 listing.pending.clear()
             if not total:
-                # Nothing else shows that jobs are missing.
-                listing.mark_failed(offset, "page repeated and no total reported")
+                # No total that shows how many jobs are missing.
+                listing.mark_failed(offset, "page repeated")
             return
         listing.unusable_in_a_row = 0
         listing.page_signatures.add(signature)
