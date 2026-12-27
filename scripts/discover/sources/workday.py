@@ -37,6 +37,8 @@ from discover.sources.eightfold import extract_eightfold_json_ld_description
 
 
 WORKDAY_RESULTS_PAGE_SIZE = 20
+# A larger total is damaged data, not a job board.
+WORKDAY_MAX_TOTAL = 200_000
 # List the whole board instead of searching per term up to this many pages.
 WORKDAY_BOARD_PAGES_PER_TERM = 3
 WORKDAY_MAX_BOARD_PAGES = 50
@@ -271,12 +273,10 @@ class WorkdayListing:
         self.error = error
 
     def queue_pages_after(self, offset: int, total: int, rows: int) -> None:
-        """Queue every later page an answer reported, or else the next one after a full page."""
-        if self.total:
-            return
-        self.total = total
+        """Queue every later page any answer reported, or else the next one after a full page."""
+        self.total = self.total or total
         offsets = list(range(offset + WORKDAY_RESULTS_PAGE_SIZE, self.expected, WORKDAY_RESULTS_PAGE_SIZE))
-        if not total and max(rows, self.rejected.get(offset, 0)) >= WORKDAY_RESULTS_PAGE_SIZE:
+        if not self.total and max(rows, self.rejected.get(offset, 0)) >= WORKDAY_RESULTS_PAGE_SIZE:
             offsets.append(offset + WORKDAY_RESULTS_PAGE_SIZE)
         for later in offsets:
             if later not in self.queued:
@@ -399,11 +399,14 @@ class WorkdayBoardScan:
     def _read_page(self, listing: WorkdayListing, offset: int, response: object) -> None:
         answer = response if isinstance(response, dict) else {}
         postings, reported_total = answer.get("jobPostings"), answer.get("total")
-        total_is_valid = reported_total is None or (type(reported_total) is int and reported_total >= 0)
+        total_is_valid = reported_total is None or (
+            type(reported_total) is int and 0 <= reported_total <= WORKDAY_MAX_TOTAL
+        )
         rows = len(postings) if isinstance(postings, list) else 0
-        # A total below the rows this very page shows is wrong, so it cannot mark the end of the list.
+        shown = max(rows, listing.rejected.get(offset, 0))
+        # A total below the rows any answer for this page showed is wrong, so it cannot mark the end of the list.
         claimed_total = reported_total or 0 if total_is_valid else 0
-        if claimed_total < offset + rows:
+        if claimed_total < offset + shown:
             claimed_total = 0
         if not isinstance(postings, list):
             listing.reject(offset, "malformed listing response", rows, claimed_total)
@@ -432,32 +435,32 @@ class WorkdayBoardScan:
             listing.reject(offset, "page came back empty on retry", rows, total)
             return
         listing.valid_responses += 1
-        listing.unusable_in_a_row = 0
         listing.total_missing = listing.total_missing or (reported_total is None and not total)
         if not postings:
+            listing.unusable_in_a_row = 0
             return
         listing.queue_pages_after(offset, total, rows)
         signature = ",".join(workday_posting_id(posting) for posting in postings)
         page_ids = {workday_posting_id(posting) for posting in postings}
-        nothing_new = (
-            not total
-            and rows == WORKDAY_RESULTS_PAGE_SIZE
-            and offset + rows >= listing.expected
-            and page_ids <= listing.ids
-        )
-        if signature in listing.page_signatures or nothing_new:
-            # The host ignores the offset, so further pages would repeat too.
-            listing.pending.clear()
+        repeated = signature in listing.page_signatures
+        nothing_new = not total and rows == WORKDAY_RESULTS_PAGE_SIZE and page_ids <= listing.ids
+        if repeated or nothing_new:
+            listing.unusable_in_a_row += 1
+            if repeated or offset + rows >= listing.expected:
+                # The host ignores the offset, so further pages would repeat too. A better retry can queue them again.
+                listing.queued.difference_update(listing.pending)
+                listing.pending.clear()
             if not total:
                 # Nothing else shows that jobs are missing.
                 listing.mark_failed(offset, "page repeated and no total reported")
             return
+        listing.unusable_in_a_row = 0
         listing.page_signatures.add(signature)
         listing.pages += 1
         self.pages += 1
         listing.ids |= page_ids
-        if rows < listing.rejected.get(offset, 0) and offset + listing.rejected[offset] > listing.expected:
-            # The rejected answer held more jobs, and the total cannot tell whether they were found elsewhere.
+        if rows < shown and not total:
+            # The rejected answer held more jobs, and no accepted total tells whether they were found elsewhere.
             listing.mark_failed(offset, "page came back shorter on retry")
 
     def _keep_posting(self, posting: dict, query: str) -> None:

@@ -1165,3 +1165,131 @@ def test_empty_answer_without_a_total_is_partial_and_not_a_crash(monkeypatch):
     assert requests == [("security engineer", 0)]
     assert coverage.status == "partial"
     assert coverage.limitations == ["Workday reported no total for: security engineer"]
+
+
+@pytest.mark.parametrize("reorder", [False, True], ids=["same_order", "reordered"])
+def test_pages_after_a_repeated_page_are_read_once_its_retry_is_right(monkeypatch, reorder):
+    jobs = [*_jobs(*range(45)), MATCH, *_jobs(*range(46, 60))]
+
+    def answer(term, offset, attempt):
+        if offset == 20 and attempt == 1:
+            return {"jobPostings": jobs[19::-1] if reorder else jobs[:20]}
+        return {"jobPostings": jobs[offset : offset + 20]}
+
+    coverage, requests, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert [offset for _, offset in requests] == [0, 20, 20, 40, 60]
+    assert coverage.status == "complete"
+
+
+def test_reordered_page_below_a_rejected_total_is_retried(monkeypatch):
+    jobs = [*_jobs(*range(30)), MATCH, *_jobs(*range(31, 100))]
+
+    def answer(term, offset, attempt):
+        if attempt == 1 and not offset:
+            return {"total": 100, "jobPostings": [None, *jobs[1:20]]}
+        if attempt == 1 and offset == 20:
+            return {"jobPostings": jobs[19::-1]}
+        return {"jobPostings": jobs[offset : offset + 20]}
+
+    coverage, _, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.status == "complete"
+
+
+def test_host_that_ignores_the_offset_is_not_paged_to_a_large_rejected_total(monkeypatch):
+    jobs = _jobs(*range(20))
+
+    def answer(term, offset, attempt):
+        if not offset and attempt == 1:
+            return {"total": 20000, "jobPostings": [None, *jobs[1:]]}
+        shift = (offset // 20 + attempt) % 20
+        return {"jobPostings": [*jobs[shift:], *jobs[:shift]]}
+
+    coverage, requests, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert len(requests) <= 25
+    assert coverage.status == "partial"
+
+
+@pytest.mark.parametrize(
+    ("later_offset", "later_total"), [(20, 100), (0, 0)], ids=["larger_total_later", "own_size_as_total"]
+)
+def test_answers_that_disagree_about_the_size_do_not_hide_later_pages(monkeypatch, later_offset, later_total):
+    """Either a later rejected page reports more jobs, or the retry of a full page claims to be the whole list."""
+    jobs = [*_jobs(*range(70)), MATCH, *_jobs(*range(71, 100))]
+
+    def answer(term, offset, attempt):
+        page = jobs[offset : offset + 20]
+        if offset == later_offset and attempt == 1:
+            return {"total": later_total, "jobPostings": [*page[:19], {}]}
+        if later_offset:
+            return {"total": 0 if offset else 40, "jobPostings": page}
+        return {"jobPostings": page} if offset else {"total": 19, "jobPostings": page[:19]}
+
+    coverage, _, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert (coverage.status, coverage.enumerated_jobs) == (("complete", 100) if later_offset else ("partial", 99))
+
+
+def test_job_missing_from_a_shorter_retry_is_not_made_up_by_a_low_total(monkeypatch):
+    """61 jobs, a first answer that says 60, and a retry that leaves the unreadable one out."""
+    jobs = [*_jobs(*range(19)), MATCH, *_jobs(*range(20, 61))]
+
+    def answer(term, offset, attempt):
+        if offset:
+            return {"jobPostings": jobs[offset : offset + 20]}
+        return {"total": 60, "jobPostings": [*jobs[:19], {}]} if attempt == 1 else {"jobPostings": jobs[:19]}
+
+    coverage, _, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert coverage.enumerated_jobs == 60
+    assert coverage.status == "partial"
+
+
+@pytest.mark.parametrize("total", [10**30, 10**9, float("inf")], ids=["huge", "billion", "infinite"])
+@pytest.mark.parametrize("offset_with_total", [0, 20])
+@pytest.mark.parametrize("bad_row", [True, False])
+def test_absurd_total_does_not_lose_the_source(monkeypatch, total, offset_with_total, bad_row):
+    jobs = [*_jobs(*range(59)), MATCH]
+
+    def answer(term, offset, attempt):
+        page = jobs[offset : offset + 20]
+        if offset == offset_with_total and attempt == 1:
+            return {"total": total, "jobPostings": [None, *page[1:]] if bad_row else page}
+        return {"total": 0 if offset else 60, "jobPostings": page}
+
+    coverage, requests, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.status == "complete"
+    assert coverage.enumerated_jobs == 60
+    assert len(requests) <= 5
+
+
+def test_terms_recover_jobs_that_only_a_rejected_board_total_shows_missing(monkeypatch):
+    """The board first says 60 jobs, then 40, and its last page repeats an earlier one."""
+    jobs = _jobs(*range(40))
+    attempts: list[tuple[str, int]] = []
+
+    def post(url, payload, timeout_seconds, headers=None, **kwargs):
+        key = (payload["searchText"], payload["offset"])
+        attempts.append(key)
+        if key[0]:
+            return {"total": 1, "jobPostings": [MATCH]}
+        if attempts == [("", 0)]:
+            return {"total": 60, "jobPostings": [None, *jobs[1:20]]}
+        offset = key[1] if key[1] < 40 else 20
+        return {"total": 0 if key[1] else 40, "jobPostings": jobs[offset : offset + 20]}
+
+    monkeypatch.setattr(http, "post_json", post)
+    monkeypatch.setattr(http, "fetch_json", lambda *a, **k: {"jobPostingInfo": {}})
+
+    coverage = discover_source(SOURCE, ["security engineer"], 5)
+
+    assert ("security engineer", 0) in attempts
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.status == "partial"
