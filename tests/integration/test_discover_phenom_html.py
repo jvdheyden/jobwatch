@@ -559,6 +559,13 @@ def test_phenom_html_location_comes_from_the_opening_that_matched(
         # Another posting with the same requisition id or sequence number does not lend its job id.
         ([("S0", False, "R"), ("S1", "1", "R")], ["R", "1"]),
         ([("X", "1", "R1"), ("X", False, "R2")], ["1", "R2"]),
+        ([("S0", None, "R"), ("S1", "1", "R"), (None, "1", "R")], ["R", "1", "1"]),
+        ([("S0", None, "R"), (None, None, "R"), ("S1", "1", "R")], ["R", "R", "1"]),
+        # A row without a sequence number can still name the job id when no other posting has it.
+        ([("S7", False, "R"), (None, "7", "R"), ("S8", "8", "R")], ["7", "7", "8"]),
+        ([(None, None, "R7"), ("S7", None, "R7"), (None, "7", "R7")], ["7"] * 3),
+        ([("en", "7", "R7"), ("de", "7", "R7"), (None, None, "R7")], ["7"] * 3),
+        ([("X", None, "R1"), ("X", None, "R2"), ("X", None, None)], ["R1", "R2", "X"]),
     ],
     ids=[
         "shared-sequence",
@@ -569,6 +576,12 @@ def test_phenom_html_location_comes_from_the_opening_that_matched(
         "linked-over-two-rows",
         "shared-requisition",
         "one-usable-id-in-shared-sequence",
+        "other-posting-without-its-sequence",
+        "row-of-either-posting",
+        "job-id-without-its-sequence",
+        "only-requisition-of-one-posting",
+        "only-requisition-of-one-job-id",
+        "sequence-shared-by-requisitions",
     ],
 )
 def test_phenom_html_rows_only_borrow_the_id_of_their_own_posting(monkeypatch, rows, links):
