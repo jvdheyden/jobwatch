@@ -1323,3 +1323,18 @@ def test_accepted_later_page_that_shows_more_jobs_leads_on(monkeypatch, later_to
 
     assert _titles(coverage) == ["Security Engineer, Platform"]
     assert coverage.status == "complete"
+
+
+@pytest.mark.parametrize("reorder", [False, True], ids=["same_order", "reordered"])
+def test_page_that_repeats_past_a_low_total_is_partial(monkeypatch, reorder):
+    """The board says 30 jobs but shows more, and its third page repeats the second."""
+    jobs = [*_jobs(*range(59)), MATCH, *_jobs(*range(60, 80))]
+
+    def answer(term, offset, attempt):
+        start = 20 if offset == 40 else offset
+        page = jobs[start : start + 20]
+        return {"total": 0 if offset else 30, "jobPostings": page[::-1] if reorder and offset == 40 else page}
+
+    coverage, _, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert coverage.status == "partial"
