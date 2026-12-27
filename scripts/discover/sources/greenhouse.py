@@ -66,7 +66,10 @@ GREENHOUSE_FALLBACK_IGNORED_HEADINGS = {
 
 
 def greenhouse_board_token(source_url: str) -> str:
-    path_bits = [bit for bit in urlparse(source_url).path.split("/") if bit]
+    board = urlparse(source_url)
+    if board.hostname in {"coinbase.com", "www.coinbase.com"} and board.path.rstrip("/") == "/careers/positions":
+        return "coinbase"
+    path_bits = [bit for bit in board.path.split("/") if bit]
     if not path_bits:
         raise ValueError(f"Could not derive Greenhouse board token from {source_url}")
     return path_bits[0]
@@ -139,33 +142,54 @@ def build_greenhouse_candidate_notes(content: str) -> str:
     return "; ".join(note_parts)
 
 
+def coinbase_description(content_html: str) -> str:
+    lines = helpers.extract_visible_text_lines_from_html(content_html)
+    for index, line in enumerate(lines):
+        if line.casefold().startswith(("application limit:", "equal opportunity employer:", "data privacy & arbitration:")):
+            return "\n".join(lines[:index])
+    return "\n".join(lines)
+
+
 def discover_greenhouse_api(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     token = greenhouse_board_token(source.url)
     api_url = f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs?content=true"
     payload = http.fetch_json(api_url, timeout_seconds)
-    jobs = payload.get("jobs", []) if isinstance(payload, dict) else []
+    jobs = payload.get("jobs") if isinstance(payload, dict) else None
+    if not isinstance(jobs, list):
+        raise ValueError("Greenhouse response is missing a jobs list")
     candidates_by_url: dict[str, Candidate] = {}
+    enumerated_jobs = 0
 
     for job in jobs:
         if not isinstance(job, dict):
             continue
-        title = job.get("title", "unknown")
-        location_payload = job.get("location", {})
-        if not isinstance(location_payload, dict):
-            location_payload = {}
-        location = location_payload.get("name") or "unknown"
-        content = job.get("content", "")
-        searchable_text = f"{title} {location} {content}"
+        title = job.get("title")
+        content = job.get("content")
+        if not isinstance(title, str) or not title.strip() or (content is not None and not isinstance(content, str)):
+            continue
+        candidate_url = job.get("absolute_url")
+        if token.casefold() == "consensys" and job.get("id"):
+            candidate_url = consensys_greenhouse_job_url(source.url, job)
+        try:
+            if not isinstance(candidate_url, str):
+                continue
+            parsed_url = urlparse(candidate_url)
+            if parsed_url.scheme not in {"https", "http"} or not parsed_url.hostname:
+                continue
+        except ValueError:
+            continue
+        location_payload = job.get("location")
+        location = location_payload.get("name") if isinstance(location_payload, dict) else None
+        location = location if isinstance(location, str) and location.strip() else "unknown"
+        enumerated_jobs += 1
+        content_html = unescape(content or "")
+        # Coinbase appends the same hiring and privacy text to each posting.
+        # Preserve the raw-content matching behavior on other Greenhouse boards.
+        role_description = coinbase_description(content_html) if token.casefold() == "coinbase" else None
+        searchable_text = f"{title} {location} {content if role_description is None else role_description}"
         matched = helpers.match_terms(searchable_text, terms)
         if not matched:
             continue
-        # The boards API returns HTML-entity-encoded HTML; unescape once before
-        # parsing notes/description. Matching above stays on the raw content so
-        # deterministic matching semantics are unchanged.
-        content_html = unescape(content or "")
-        candidate_url = job.get("absolute_url") or source.url
-        if token.casefold() == "consensys":
-            candidate_url = consensys_greenhouse_job_url(source.url, job)
         candidate = Candidate(
             employer=source.source,
             title=title,
@@ -176,8 +200,15 @@ def discover_greenhouse_api(source: SourceConfig, terms: list[str], timeout_seco
             notes=build_greenhouse_candidate_notes(content_html),
             posting_id=str(job.get("id") or ""),
         )
-        helpers.set_candidate_description(candidate, greenhouse_content_text(content_html))
+        helpers.set_candidate_description(
+            candidate, greenhouse_content_text(content_html) if role_description is None else role_description,
+        )
         helpers.merge_candidate(candidates_by_url, candidate)
+
+    if jobs and not enumerated_jobs:
+        raise ValueError("Greenhouse jobs list contains no usable postings")
+    skipped = len(jobs) - enumerated_jobs
+    limitations = [f"Greenhouse skipped {skipped} malformed job rows"] if skipped else []
 
     return Coverage(
         source=source.source,
@@ -186,14 +217,14 @@ def discover_greenhouse_api(source: SourceConfig, terms: list[str], timeout_seco
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="complete",
+        status="partial" if limitations else "complete",
         listing_pages_scanned=1,
         search_terms_tried=terms,
         result_pages_scanned="local_filter=1",
         direct_job_pages_opened=0,
-        enumerated_jobs=len(jobs),
+        enumerated_jobs=enumerated_jobs,
         matched_jobs=len(candidates_by_url),
-        limitations=[],
+        limitations=limitations,
         candidates=list(candidates_by_url.values()),
     )
 

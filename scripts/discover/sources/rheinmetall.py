@@ -12,7 +12,7 @@ from discover.registry import SourceAdapter
 from discover.sources.service_bund import should_keep_service_bund_candidate
 
 
-MAX_RHEINMETALL_PAGES = 20
+MAX_RHEINMETALL_PAGES = 30
 RHEINMETALL_CARD_START_RE = re.compile(r'<div class="flex gap-0\.5 group">', flags=re.IGNORECASE)
 RHEINMETALL_CARD_URL_RE = re.compile(
     r'<a href="(?P<href>/de/job/[^"]+)"[^>]*class="print-avoid-page-break flex-grow pr-8"',
@@ -71,9 +71,7 @@ def discover_rheinmetall_html(source: SourceConfig, terms: list[str], timeout_se
         listing_pages_scanned += 1
         card_starts = [match.start() for match in RHEINMETALL_CARD_START_RE.finditer(html)]
         result_summaries.append(f"{page_num}:{len(card_starts)}")
-        if not card_starts:
-            continue
-
+        previous_job_count = len(raw_urls)
         for index, start in enumerate(card_starts):
             end = card_starts[index + 1] if index + 1 < len(card_starts) else len(html)
             chunk = html[start:end]
@@ -114,6 +112,9 @@ def discover_rheinmetall_html(source: SourceConfig, terms: list[str], timeout_se
                     notes=f"Rheinmetall SSR jobs page {page_num}/{total_pages}",
                 ),
             )
+
+        if len(raw_urls) == previous_job_count and (card_starts or total_pages > 1):
+            limitations.append(f"Rheinmetall page {page_num} yielded no new job IDs")
 
     return Coverage(
         source=source.source,

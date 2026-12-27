@@ -128,7 +128,7 @@ MODE_DETAILS = {
         "limitations": "Uses Getro collection API pagination and provider-side post-filtering.",
     },
     "greenhouse_api": {
-        "url_shape": "`https://job-boards.greenhouse.io/<board>`",
+        "url_shape": "`https://job-boards.greenhouse.io/<board>` or the official Coinbase positions URL",
         "filters": "none",
         "limitations": "Uses the Greenhouse public job-board API shape.",
     },

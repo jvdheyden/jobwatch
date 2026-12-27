@@ -131,6 +131,26 @@ def looks_like_non_job_link(text: str, href: str) -> bool:
     )
 
 
+def probe_asdro_homepage(source: SourceConfig, terms: list[str], links: list[dict[str, str]]) -> Coverage:
+    careers_urls = sorted({
+        urljoin(source.url, link["href"])
+        for link in links
+        if helpers.normalize_whitespace(link["text"]).casefold() in {"karriere", "stellenangebote", "careers", "jobs"}
+        and urlparse(urljoin(source.url, link["href"])).scheme in {"http", "https"}
+        and not is_same_page_link(source.url, urljoin(source.url, link["href"]))
+    })
+    limitation = "ASDRO's homepage did not expose a linked careers board."
+    if careers_urls:
+        limitation = "ASDRO's homepage linked possible careers pages without establishing vacancy coverage: " + ", ".join(careers_urls)
+    return Coverage(
+        source=source.source, source_url=source.url, discovery_mode=source.discovery_mode,
+        cadence_group=source.cadence_group, last_checked=source.last_checked, due_today=False,
+        status="partial", listing_pages_scanned=1, search_terms_tried=terms,
+        result_pages_scanned="homepage_probe=1", direct_job_pages_opened=0,
+        enumerated_jobs=0, matched_jobs=0, limitations=[limitation],
+    )
+
+
 def collect_job_links(html: str, base_url: str, path_fragment: str) -> dict[str, str]:
     parser = helpers.LinkCollector()
     parser.feed(html)
@@ -345,7 +365,60 @@ def enrich_amodo_candidate(candidate: Candidate, html: str, terms: list[str]) ->
     return True
 
 
+def discover_bergwaldprojekt(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
+    html = http.fetch_text(source.url, timeout_seconds)
+    main = re.search(r"<main\b[^>]*>(.*?)</main>", html, flags=re.IGNORECASE | re.DOTALL)
+    sections = re.split(
+        r'<section\b(?=[^>]*data-component-id="bwp:layout")[^>]*\sid="([^"]+)"[^>]*>',
+        main[1] if main else "",
+        flags=re.IGNORECASE,
+    )
+    candidates: list[Candidate] = []
+    limitations: list[str] = []
+    role_ids: set[str] = set()
+    for role_id, section in zip(sections[1::2], sections[2::2], strict=True):
+        headings = [
+            helpers.strip_html_fragment(text)
+            for text in re.findall(r'<h3\b[^>]*class="[^"]*headline-text--title__title[^"]*"[^>]*>(.*?)</h3>',
+                                   section, flags=re.IGNORECASE | re.DOTALL)
+        ]
+        if not headings or "Bewerbungsverfahren" not in headings[1:]:
+            continue
+        description_html = re.search(
+            r'<div\b[^>]*class="headline-text__content text-formatted"[^>]*>(.*?)</div>',
+            section,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if not description_html:
+            limitations.append(f"Bergwaldprojekt opening '{role_id}' had no description.")
+            continue
+        if role_id in role_ids:
+            continue
+        role_ids.add(role_id)
+        title = headings[0]
+        description = helpers.visible_text_from_html(description_html[1])
+        matched = sorted(set(helpers.match_terms(f"{title} {description}", terms)))
+        if not matched:
+            continue
+        candidate = Candidate(source.source, title, urljoin(source.url, f"#{role_id}"), source.url,
+                              posting_id=role_id, matched_terms=matched)
+        helpers.set_candidate_description(candidate, description)
+        candidates.append(candidate)
+    if not role_ids and not limitations:
+        limitations.append("Bergwaldprojekt did not expose a recognized vacancy section.")
+    return Coverage(
+        source=source.source, source_url=source.url, discovery_mode=source.discovery_mode,
+        cadence_group=source.cadence_group, last_checked=source.last_checked, due_today=False,
+        status="partial" if limitations else "complete", listing_pages_scanned=1, search_terms_tried=terms,
+        result_pages_scanned=f"inline_roles={len(role_ids)}", direct_job_pages_opened=0,
+        enumerated_jobs=len(role_ids), matched_jobs=len(candidates), limitations=limitations, candidates=candidates,
+    )
+
+
 def discover_html(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
+    board = urlparse(source.url)
+    if board.hostname in {"bergwaldprojekt.de", "www.bergwaldprojekt.de"} and board.path.rstrip("/") == "/ueber-uns/stellen":
+        return discover_bergwaldprojekt(source, terms, timeout_seconds)
     if is_wuppertal_jobs_source(source.url):
         return discover_wuppertal_hr4you(source, terms, timeout_seconds)
     if urlparse(source.url).netloc.lower() in {"bwi.de", "www.bwi.de"}:
@@ -353,8 +426,17 @@ def discover_html(source: SourceConfig, terms: list[str], timeout_seconds: int) 
     duality_careers = is_duality_careers_source(source.url)
     fetch_listing = http.fetch_text_ipv4 if duality_careers else http.fetch_text
     html = fetch_listing(source.url, timeout_seconds)
+    board = urlparse(source.url)
+    if (
+        board.hostname in {"deutschewildtierstiftung.de", "www.deutschewildtierstiftung.de"}
+        and board.path.rstrip("/") == "/ueber-uns/stellenangebote"
+    ):
+        return discover_wildtier_vacancies(source, terms, html)
     parser = helpers.LinkCollector()
     parser.feed(html)
+    source_location = urlparse(source.url)
+    if source_location.hostname in {"asdro.de", "www.asdro.de"} and source_location.path in {"", "/"}:
+        return probe_asdro_homepage(source, terms, parser.links)
     candidates: list[Candidate] = []
     seen_urls: set[str] = set()
     enumerated_urls: set[str] = set()
@@ -424,6 +506,56 @@ def discover_html(source: SourceConfig, terms: list[str], timeout_seconds: int) 
                 coverage.limitations.append(f"Amodo vacancy body was missing for {candidate.url}")
         coverage.result_pages_scanned += f"; amodo_job_details={coverage.direct_job_pages_opened}"
     return coverage
+
+
+def discover_wildtier_vacancies(source: SourceConfig, terms: list[str], html: str) -> Coverage:
+    items = re.findall(
+        r"<li\b[^>]*\bdata-accordion-item\b[^>]*>(.*?)</div>\s*</li>",
+        html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    candidates: list[Candidate] = []
+    limitations: list[str] = []
+    seen_ids: set[str] = set()
+    for item in items:
+        header = re.search(r'<a\b[^>]*href="#([^"]+)"[^>]*>\s*<h3\b[^>]*>(.*?)</h3>',
+                           item, flags=re.IGNORECASE | re.DOTALL)
+        panel = re.search(r"<div\b[^>]*\bdata-tab-content\b[^>]*>(.*)", item, flags=re.IGNORECASE | re.DOTALL)
+        if not header or not panel:
+            limitations.append("A Wildtier Stiftung vacancy accordion was missing its title or job body.")
+            continue
+        role_id = header[1]
+        title = helpers.strip_html_fragment(header[2])
+        description = helpers.visible_text_from_html(panel[1])
+        if role_id in seen_ids:
+            continue
+        seen_ids.add(role_id)
+        if not title or not description:
+            limitations.append(f"Wildtier Stiftung opening '{role_id}' had no usable inline body.")
+            continue
+        matched = sorted(set(helpers.match_terms(f"{title} {description}", terms)))
+        if not matched:
+            continue
+        links = helpers.LinkCollector()
+        links.feed(panel[1])
+        pdf = next(
+            (urljoin(source.url, link["href"]) for link in links.links
+             if urlparse(link["href"]).path.lower().endswith(".pdf")),
+            "",
+        )
+        candidate = Candidate(source.source, title, urljoin(source.url, f"#{role_id}"), source.url,
+                              alternate_url=pdf, posting_id=role_id, matched_terms=matched)
+        helpers.set_candidate_description(candidate, description)
+        candidates.append(candidate)
+    if not items:
+        limitations.append("Wildtier Stiftung did not expose a recognized vacancy accordion.")
+    return Coverage(
+        source=source.source, source_url=source.url, discovery_mode=source.discovery_mode,
+        cadence_group=source.cadence_group, last_checked=source.last_checked, due_today=False,
+        status="partial" if limitations else "complete", listing_pages_scanned=1, search_terms_tried=terms,
+        result_pages_scanned=f"inline_roles={len(seen_ids)}", direct_job_pages_opened=0,
+        enumerated_jobs=len(seen_ids), matched_jobs=len(candidates), limitations=limitations, candidates=candidates,
+    )
 
 
 def discover_filtered_html_links(

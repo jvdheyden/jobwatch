@@ -15,7 +15,7 @@ ROOT = Path(os.environ.get("JOB_AGENT_ROOT", Path(__file__).resolve().parents[1]
 
 sys.path.insert(0, str(ROOT / "scripts"))
 from discover.constants import DEFAULT_TIMEOUT_SECONDS
-from source_quality import DEFAULT_REVIEW_TIMEOUT_SECONDS
+from source_quality import DEFAULT_REVIEW_TIMEOUT_SECONDS, positive_timeout_seconds
 
 try:
     from integrate_next_source import select_next_source, _integration_state, _priority
@@ -33,13 +33,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--today", help="Pass through date to integrate_next_source.py")
     parser.add_argument(
         "--timeout-seconds",
-        type=int,
+        type=positive_timeout_seconds,
         default=DEFAULT_TIMEOUT_SECONDS,
         help="Network timeout in seconds for discovery and evaluation requests (default: %(default)s)",
     )
     parser.add_argument(
         "--reviewer-timeout-seconds",
-        type=int,
+        type=positive_timeout_seconds,
         default=DEFAULT_REVIEW_TIMEOUT_SECONDS,
         help="Timeout in seconds for the LLM reviewer subprocess (default: %(default)s)",
     )

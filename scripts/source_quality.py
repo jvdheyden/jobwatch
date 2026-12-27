@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import subprocess
@@ -106,6 +107,16 @@ class ValidatorResult:
     status: str
     severity: str
     details: str
+
+
+def positive_timeout_seconds(value: str) -> int:
+    try:
+        seconds = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a positive number of seconds") from None
+    if seconds <= 0:
+        raise argparse.ArgumentTypeError("expected a positive number of seconds")
+    return seconds
 
 
 def generated_at() -> str:

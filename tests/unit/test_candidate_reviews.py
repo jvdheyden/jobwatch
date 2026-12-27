@@ -136,6 +136,46 @@ def test_thales_page_token_is_ignored_but_role_edits_reopen_review(tmp_path, mon
     assert next_token not in edited["description"]
 
 
+
+def test_enbw_enriched_role_ignores_template_token_and_skips_closed_vacancy(tmp_path, monkeypatch):
+    from discover.core import Candidate, Coverage, enrich_candidate_descriptions
+
+    url = "https://careers.enbw.com/de/de/job/123/security-engineer"
+    stable_reference = "a13ef47d6df64c1ebae13efb26fc781b"
+    filled = "<h2>The job you are trying to apply for has been filled.</h2>"
+
+    def discover(body, token, *, title="Security Engineer", location="Berlin"):
+        candidate = Candidate("EnBW", title, url, BOARD, posting_id="123", location=location)
+        coverage = Coverage("EnBW", BOARD, "enbw_phenom", "every_run", None, True, "complete",
+                            1, ["security"], "security=1", 0, 1, 1, candidates=[candidate])
+        html = filled + f'<div id="csrfToken">{token}</div>'
+        if body:
+            data = {"jobDetail": {"data": {"job": {"description": f"<p>{body}</p><p>{stable_reference}</p>"}}}}
+            html += f"<script>phApp.ddo={json.dumps(data)};</script>"
+        else:
+            html += '<script>phApp.ddo={"jobDetail":{"status":200,"hits":0,"data":{}}};</script>'
+        monkeypatch.setattr(http, "fetch_text", lambda *_: html)
+        enrich_candidate_descriptions(coverage, 5)
+        assert coverage.matched_jobs == len(coverage.candidates)
+        return [asdict(c) for c in coverage.candidates]
+
+    assert discover("", "a" * 32) == []
+    first, fingerprint = prepare_review(tmp_path, discover("Build secure libraries.", "a" * 32))
+    assert stable_reference in queued(first)[0]["description"]
+    assert "has been filled" not in queued(first)[0]["description"]
+    acknowledge(tmp_path, first, fingerprint)
+
+    repeated, _ = prepare_review(tmp_path, discover("Build secure libraries.", "b" * 32))
+    assert not queued(repeated)
+    for body, changes in [
+        ("Build secure applications.", {}),
+        ("Build secure libraries.", {"title": "Security Architect"}),
+        ("Build secure libraries.", {"location": "Munich"}),
+    ]:
+        edited, _ = prepare_review(tmp_path, discover(body, "b" * 32, **changes))
+        assert queued(edited)[0]["candidate_id"] == queued(first)[0]["candidate_id"]
+
+
 @pytest.mark.parametrize("changed_section", ["unstructured", "work_arrangement", "preferred_qualifications"])
 def test_infineon_html_posting_changes_reopen_review(tmp_path, monkeypatch, changed_section):
     source = SourceConfig("Infineon", "https://jobs.infineon.com/careers", "infineon_api", None, "every_run")
@@ -224,3 +264,61 @@ def test_repair_cannot_overwrite_a_digest_changed_after_preparation(tmp_path):
     assert daily_digest.read_text() == "{later failed write"
     retry, _ = prepare_review(tmp_path, [posting()])
     assert retry["review_counts"] == {"queued": 1, "skipped": 0, "deferred": 0}
+
+
+def test_empty_review_preserves_reported_coverage_and_recovers_invalid_digest(tmp_path):
+    from candidate_reviews import write_empty_review
+
+    discovery = tmp_path / "discovery.json"
+    write_json_atomic(discovery, {
+        "schema_version": 1, "track": "demo", "today": DATE, "mode": "discover",
+        "generated_at": f"{DATE}T12:31:00+00:00",
+        "sources": [
+            {"source_id": key, "source": name, "discovery_mode": "html", "due_today": True,
+             "status": status, "listing_pages_scanned": pages, "search_terms_tried": ["security"],
+             "result_pages_scanned": result, "direct_job_pages_opened": 0, "limitations": [reason],
+             "matched_jobs": 0, "candidates": []}
+            for key, name, status, pages, result, reason in [
+                ("first", "First", "partial", 1, "1 of 2 pages", "Second page unavailable."),
+                ("second", "Second", "failed", "unknown", "unknown", "Connection failed."),
+            ]
+        ],
+    })
+    path = digest_artifact_path("demo", DATE, tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text("{invalid previous file")
+    run_id, fingerprint = prepare(tmp_path, "demo", DATE, discovery)
+
+    assert write_empty_review(tmp_path, "demo", DATE, run_id, fingerprint, discovery)
+    assert path.read_text() == "{invalid previous file"
+    commit(tmp_path, "demo", DATE, run_id, fingerprint)
+    [initial] = json.loads(path.read_text())["runs"]
+    assert initial["generated_at"] == f"{DATE}T12:31:00+00:00"
+    assert [(n["status"], n["result_pages_summary"], n["limitations"]) for n in initial["source_notes"]] == [
+        ("partial", "1 of 2 pages", ["Second page unavailable."]),
+        ("failed", "unknown", ["Connection failed."]),
+    ]
+    assert not (tmp_path / "tracks/demo/candidate_review_history.json").exists()
+
+
+def test_empty_review_does_not_overwrite_a_concurrently_created_digest(tmp_path):
+    from candidate_reviews import write_empty_review
+
+    discovery = tmp_path / "discovery.json"
+    write_json_atomic(discovery, {
+        "schema_version": 1, "track": "demo", "today": DATE, "mode": "discover",
+        "generated_at": f"{DATE}T12:31:00+00:00", "sources": [],
+    })
+    run_id, fingerprint = prepare(tmp_path, "demo", DATE, discovery)
+    assert write_empty_review(tmp_path, "demo", DATE, run_id, fingerprint, discovery)
+    path = digest_artifact_path("demo", DATE, tmp_path)
+    new_digest = {
+        "schema_version": 1, "track": "demo", "date": DATE,
+        "runs": [{"kind": "initial", "generated_at": f"{DATE}T13:00:00+00:00"}],
+    }
+    write_json_atomic(path, new_digest)
+
+    with pytest.raises(ValueError, match="Daily digest changed"):
+        commit(tmp_path, "demo", DATE, run_id, fingerprint)
+    assert json.loads(path.read_text()) == new_digest
+    assert not (tmp_path / "tracks/demo/candidate_review_history.json").exists()

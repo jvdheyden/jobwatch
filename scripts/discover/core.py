@@ -71,6 +71,7 @@ class BrowserPageResult:
     declared_total: int | None
     page_signature: str
     limitations: list[str] = field(default_factory=list)
+    page_count: int | None = None
 
 
 @dataclass
@@ -86,7 +87,6 @@ class BrowserStrategy:
     prepare_page: Callable[[Any], None] | None = None
     advance_page: Callable[[Any, SourceConfig, str, int], bool] | None = None
     enrich_candidates: Callable[[Any, dict[str, Candidate], list[str], int], BrowserEnrichmentResult] | None = None
-    override_terms: tuple[str, ...] | None = None
     supports_pagination: bool = False
     cumulative_results: bool = False
     page_size: int | None = None
@@ -187,6 +187,7 @@ def enrich_candidate_descriptions(
 
     attempts = 0
     failures = 0
+    closed_urls: set[str] = set()
     budget_exhausted_at: int | None = None
     started_at = time.monotonic()
     deadline = started_at + max_seconds
@@ -205,6 +206,8 @@ def enrich_candidate_descriptions(
 
         def fetch_description(url: str, timeout: int) -> str:
             return helpers.visible_text_from_html(http.fetch_text(url, timeout, headers=BND_HTTP_HEADERS))
+    elif coverage.discovery_mode == "enbw_phenom":
+        from discover.sources.enbw import fetch_enbw_job_description as fetch_description
     else:
         if coverage.discovery_mode in {"thales_html", "thales_browser"}:
             from discover.sources.thales import thales_description as extract_description
@@ -243,20 +246,33 @@ def enrich_candidate_descriptions(
         except Exception:
             failures += 1
             continue
-        if (coverage.discovery_mode == "workday_api" and not text) or (
+        if text is None:
+            closed_urls.add(url)
+            continue
+        if (coverage.discovery_mode in {"workday_api", "enbw_phenom"} and not text) or (
             coverage.discovery_mode == "bundeswehr_jobsuche" and helpers.is_bundeswehr_loading_shell(text)
         ):
             failures += 1
             continue
+        if coverage.discovery_mode == "thales_browser" and not text:
+            failures += 1
+            continue
         helpers.set_candidate_description(candidate, text, char_budget=char_budget)
+    if closed_urls:
+        coverage.candidates[:] = [candidate for candidate in coverage.candidates if candidate.url not in closed_urls]
+        coverage.matched_jobs = len(coverage.candidates)
     if failures:
         coverage.limitations.append(f"JD fetch failed for {failures} candidate(s)")
+        if coverage.discovery_mode == "enbw_phenom" and coverage.status == "complete":
+            coverage.status = "partial"
     if budget_exhausted_at is not None:
         unfilled = sum(1 for c in coverage.candidates if not c.description)
         coverage.limitations.append(
             f"JD fetch budget exhausted after {budget_exhausted_at} fetch attempt(s); "
             f"{unfilled} candidate(s) left without description"
         )
+    if failures and coverage.discovery_mode == "thales_browser" and coverage.status == "complete":
+        coverage.status = "partial"
 
 
 def discover_source(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:

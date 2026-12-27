@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from email.utils import parsedate_to_datetime
 from itertools import chain
 from urllib.error import HTTPError
 from urllib.parse import urlparse
@@ -189,19 +188,6 @@ def describe_workday_error(exc: Exception) -> str:
         challenged = exc.headers is not None and exc.headers.get("Cf-Mitigated") == "challenge"
         return f"HTTP {exc.code}" + (" bot-protection challenge" if challenged else "")
     return type(exc).__name__
-
-
-def _retry_after_seconds(exc: HTTPError) -> float:
-    value = (exc.headers.get("Retry-After", "") if exc.headers else "").strip()
-    if value.isascii() and value.isdecimal():
-        return float(value)
-    try:
-        retry_at = parsedate_to_datetime(value)
-        if retry_at.tzinfo is not None:
-            return max(0.0, retry_at.timestamp() - time.time())
-    except (ValueError, OverflowError, OSError):
-        pass
-    return WORKDAY_DEFAULT_THROTTLE_DELAY
 
 
 def is_temporary_workday_error(exc: Exception) -> bool:
@@ -370,7 +356,7 @@ class WorkdayBoardScan:
             except HTTPError as exc:
                 if exc.code != 429:
                     raise
-                self.cooldown = _retry_after_seconds(exc)
+                self.cooldown = http.retry_after_seconds(exc, WORKDAY_DEFAULT_THROTTLE_DELAY)
                 if self.cooldown > self.wait_remaining:
                     self.stop_reason = f"the cooldown after {describe_workday_error(exc)} exceeds the remaining wait budget"
                 if self.stopped or not attempts:

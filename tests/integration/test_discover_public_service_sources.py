@@ -5,6 +5,8 @@ import re
 from html import escape
 from urllib.parse import parse_qs, urlparse
 
+import pytest
+
 import discover_jobs
 from discover import http as discover_http
 from discover.core import enrich_candidate_descriptions
@@ -1569,3 +1571,35 @@ def test_bnd_rejects_all_failed_queries_but_keeps_successful_empty_page(monkeypa
     empty = discover_jobs.discover_bnd_career_search(source, ["Kryptographie"], 5)
     assert empty.status == "complete"
     assert empty.candidates == []
+
+
+@pytest.mark.parametrize("scenario", ["complete", "repeated", "request_error"])
+def test_rheinmetall_keeps_first_and_late_page_results(monkeypatch, scenario):
+    from urllib.parse import parse_qs, urlsplit
+
+    source = discover_jobs.SourceConfig("Rheinmetall", "https://www.rheinmetall.com/de/jobs?filter=it",
+                                       "rheinmetall_html", None, "every_run")
+    pages_requested = []
+
+    def fetch(url, timeout):
+        params = parse_qs(urlsplit(url).query)
+        assert params["filter"] == ["it"]
+        page = int(params.get("page", ["1"])[0])
+        pages_requested.append(page)
+        if scenario == "request_error" and page == 2:
+            raise TimeoutError("page unavailable")
+        card = 1 if scenario == "repeated" and page == 2 else page
+        title = "Privacy Engineer" if card in (1, 21, 22) else "Office Manager"
+        return (
+            f'<div class="flex gap-0.5 group">'
+            f'<a href="/de/job/vacancy/{card}" class="print-avoid-page-break flex-grow pr-8">'
+            f'<div class="text-sm font-bold md:text-xl mb-2">{title}</div></a></div>'
+            '<a class="cursor-pointer inline-flex">22</a>'
+        )
+
+    monkeypatch.setattr(discover_http, "fetch_text", fetch)
+    coverage = discover_jobs.discover_rheinmetall_html(source, ["privacy"], 5)
+    assert pages_requested == list(range(1, 23))
+    assert {c.url.rsplit("/", 1)[-1] for c in coverage.candidates} == {"1", "21", "22"}
+    assert coverage.enumerated_jobs == (22 if scenario == "complete" else 21)
+    assert coverage.status == ("complete" if scenario == "complete" else "partial")

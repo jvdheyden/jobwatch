@@ -623,68 +623,86 @@ run_agent_command() {
   esac
 }
 
-log "$AGENT_LABEL phase started"
-mkfifo "$AGENT_OUTPUT_PIPE"
-printf '%s\n' "$(date +%s)" >"$AGENT_ACTIVITY_FILE"
-(
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    printf '%s\n' "$line"
-    printf '%s\n' "$(date +%s)" >"$AGENT_ACTIVITY_FILE"
-  done <"$AGENT_OUTPUT_PIPE"
-) &
-AGENT_READER_PID=$!
-
-set -m
-(
-  export JOB_AGENT_ROOT="$ROOT"
-  export JOB_AGENT_TRACK="$TRACK"
-  export JOB_AGENT_TODAY="$TODAY"
-  export JOB_AGENT_PROVIDER="$AGENT_PROVIDER"
-  export JOB_AGENT_BIN="$AGENT_BIN"
-  run_agent_command
-) >"$AGENT_OUTPUT_PIPE" 2>&1 &
-AGENT_PID=$!
-set +m
-start_timeout_watchdog "$AGENT_PID" "$TIMEOUT_SECS" "$AGENT_LABEL" "$AGENT_TIMEOUT_FLAG"
-AGENT_WATCHDOG_PID="$LAST_BG_PID"
-if [[ "$AGENT_HEARTBEAT_SECS" -gt 0 ]]; then
-  start_heartbeat "$AGENT_PID" "$AGENT_HEARTBEAT_SECS" "$AGENT_LABEL"
-  AGENT_HEARTBEAT_PID="$LAST_BG_PID"
-else
-  AGENT_HEARTBEAT_PID=""
-fi
-start_idle_watchdog "$AGENT_PID" "$AGENT_IDLE_TIMEOUT_SECS" "$AGENT_LABEL" "$AGENT_ACTIVITY_FILE" "$AGENT_IDLE_FLAG"
-AGENT_IDLE_WATCHDOG_PID="$LAST_BG_PID"
-
-set +e
-wait "$AGENT_PID"
-AGENT_STATUS=$?
-set -e
-
-stop_helper "$AGENT_WATCHDOG_PID"
-stop_helper "$AGENT_HEARTBEAT_PID"
-stop_helper "$AGENT_IDLE_WATCHDOG_PID"
-if [[ -f "$AGENT_TIMEOUT_FLAG" || -f "$AGENT_IDLE_FLAG" ]]; then
-  stop_process_group "$AGENT_PID"
-fi
-wait "$AGENT_READER_PID" 2>/dev/null || true
-
-if [[ -f "$AGENT_TIMEOUT_FLAG" ]]; then
-  log "$AGENT_LABEL phase timed out after ${TIMEOUT_SECS}s"
-  exit 124
+EMPTY_REVIEW_READY=0
+if [[ -n "$REVIEW_RUN_ID" ]]; then
+  if EMPTY_REVIEW_SUMMARY="$("$PYTHON_BIN" "$ROOT/scripts/candidate_reviews.py" \
+      --root "$ROOT" --track "$TRACK" --date "$TODAY" write-empty \
+      --run-id "$REVIEW_RUN_ID" --fingerprint "$REVIEW_FINGERPRINT" --discovery "$DISCOVERY_ARTIFACT")"; then
+    log "$EMPTY_REVIEW_SUMMARY Skipping the $AGENT_LABEL phase."
+    EMPTY_REVIEW_READY=1
+  else
+    EMPTY_REVIEW_STATUS=$?
+    if [[ $EMPTY_REVIEW_STATUS -ne 3 ]]; then
+      log "Could not write an empty candidate review receipt"
+      exit "$EMPTY_REVIEW_STATUS"
+    fi
+  fi
 fi
 
-if [[ -f "$AGENT_IDLE_FLAG" ]]; then
-  log "$AGENT_LABEL phase went idle after ${AGENT_IDLE_TIMEOUT_SECS}s without new output"
-  exit 125
-fi
+if [[ $EMPTY_REVIEW_READY -eq 0 ]]; then
+  log "$AGENT_LABEL phase started"
+  mkfifo "$AGENT_OUTPUT_PIPE"
+  printf '%s\n' "$(date +%s)" >"$AGENT_ACTIVITY_FILE"
+  (
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      printf '%s\n' "$line"
+      printf '%s\n' "$(date +%s)" >"$AGENT_ACTIVITY_FILE"
+    done <"$AGENT_OUTPUT_PIPE"
+  ) &
+  AGENT_READER_PID=$!
 
-if [[ $AGENT_STATUS -ne 0 ]]; then
-  log "$AGENT_LABEL exited with status $AGENT_STATUS"
-  exit "$AGENT_STATUS"
-fi
+  set -m
+  (
+    export JOB_AGENT_ROOT="$ROOT"
+    export JOB_AGENT_TRACK="$TRACK"
+    export JOB_AGENT_TODAY="$TODAY"
+    export JOB_AGENT_PROVIDER="$AGENT_PROVIDER"
+    export JOB_AGENT_BIN="$AGENT_BIN"
+    run_agent_command
+  ) >"$AGENT_OUTPUT_PIPE" 2>&1 &
+  AGENT_PID=$!
+  set +m
+  start_timeout_watchdog "$AGENT_PID" "$TIMEOUT_SECS" "$AGENT_LABEL" "$AGENT_TIMEOUT_FLAG"
+  AGENT_WATCHDOG_PID="$LAST_BG_PID"
+  if [[ "$AGENT_HEARTBEAT_SECS" -gt 0 ]]; then
+    start_heartbeat "$AGENT_PID" "$AGENT_HEARTBEAT_SECS" "$AGENT_LABEL"
+    AGENT_HEARTBEAT_PID="$LAST_BG_PID"
+  else
+    AGENT_HEARTBEAT_PID=""
+  fi
+  start_idle_watchdog "$AGENT_PID" "$AGENT_IDLE_TIMEOUT_SECS" "$AGENT_LABEL" "$AGENT_ACTIVITY_FILE" "$AGENT_IDLE_FLAG"
+  AGENT_IDLE_WATCHDOG_PID="$LAST_BG_PID"
 
-log "$AGENT_LABEL phase finished successfully"
+  set +e
+  wait "$AGENT_PID"
+  AGENT_STATUS=$?
+  set -e
+
+  stop_helper "$AGENT_WATCHDOG_PID"
+  stop_helper "$AGENT_HEARTBEAT_PID"
+  stop_helper "$AGENT_IDLE_WATCHDOG_PID"
+  if [[ -f "$AGENT_TIMEOUT_FLAG" || -f "$AGENT_IDLE_FLAG" ]]; then
+    stop_process_group "$AGENT_PID"
+  fi
+  wait "$AGENT_READER_PID" 2>/dev/null || true
+
+  if [[ -f "$AGENT_TIMEOUT_FLAG" ]]; then
+    log "$AGENT_LABEL phase timed out after ${TIMEOUT_SECS}s"
+    exit 124
+  fi
+
+  if [[ -f "$AGENT_IDLE_FLAG" ]]; then
+    log "$AGENT_LABEL phase went idle after ${AGENT_IDLE_TIMEOUT_SECS}s without new output"
+    exit 125
+  fi
+
+  if [[ $AGENT_STATUS -ne 0 ]]; then
+    log "$AGENT_LABEL exited with status $AGENT_STATUS"
+    exit "$AGENT_STATUS"
+  fi
+
+  log "$AGENT_LABEL phase finished successfully"
+fi
 
 if [[ -n "$REVIEW_RUN_ID" ]]; then
   "$PYTHON_BIN" "$ROOT/scripts/candidate_reviews.py" --root "$ROOT" --track "$TRACK" --date "$TODAY" \

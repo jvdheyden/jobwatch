@@ -23,6 +23,7 @@ from source_quality import (
     description_status,
     generated_at,
     load_source_coverage,
+    positive_timeout_seconds,
     source_slug,
     truncate_text,
 )
@@ -980,13 +981,13 @@ def main() -> int:
     )
     parser.add_argument(
         "--timeout-seconds",
-        type=int,
+        type=positive_timeout_seconds,
         default=DEFAULT_TIMEOUT_SECONDS,
         help="Network timeout in seconds for discovery and evaluation requests (default: %(default)s)",
     )
     parser.add_argument(
         "--reviewer-timeout-seconds",
-        type=int,
+        type=positive_timeout_seconds,
         default=DEFAULT_REVIEW_TIMEOUT_SECONDS,
         help="Timeout in seconds for the LLM reviewer subprocess (default: %(default)s)",
     )

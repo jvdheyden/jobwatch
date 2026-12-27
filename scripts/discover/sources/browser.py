@@ -22,6 +22,7 @@ from discover.registry import SourceAdapter
 
 
 GOOGLE_RESULTS_PAGE_SIZE = 20
+GOOGLE_MAX_RESULT_PAGES = 15
 GIZ_JOBS_CATALOG_URL = "https://jobs.giz.de/index.php?ac=search_result"
 GIZ_JOBS_SEARCH_API_URL = "https://giz-beesite-production-gjb.app.beesite.de/search/"
 GIZ_RESULTS_PAGE_SIZE = 10
@@ -31,6 +32,13 @@ GOOGLE_LOCATION_FILTERS = (
     "London, UK",
     "New York, NY, USA",
 )
+
+META_CARD_SELECTOR = 'a[href^="/profile/job_details/"]'
+META_EMPTY_MESSAGE = "There are currently no open roles matching your search."
+META_PAGE_LABEL = re.compile(r"^Page (\d+) of (\d+)$", flags=re.MULTILINE)
+META_NEXT_PAGE_SELECTOR = '[role="button"][aria-label="Button to select next week"]:not([aria-disabled="true"])'
+META_COOKIE_DIALOG_SELECTOR = '[role="dialog"]:visible:has-text("Accept cookies from Meta Careers on this browser?")'
+META_MAX_RESULT_PAGES = 25
 
 META_TASK_HEADINGS = (
     "Responsibilities",
@@ -493,7 +501,11 @@ def enrich_meta_candidates(
 
     try:
         for candidate in sorted(candidates_by_url.values(), key=lambda item: item.url):
-            detail_page.goto(candidate.url, wait_until="domcontentloaded", timeout=timeout_ms)
+            try:
+                detail_page.goto(candidate.url, wait_until="domcontentloaded", timeout=timeout_ms)
+            except Exception:
+                missing_detail_urls.append(candidate.url)
+                continue
             opened_pages += 1
             try:
                 detail_page.wait_for_function(
@@ -510,7 +522,11 @@ def enrich_meta_candidates(
                 )
             except Exception:
                 detail_page.wait_for_timeout(1000)
-            detail_text = detail_page.locator("body").inner_text(timeout=5000)
+            try:
+                detail_text = detail_page.locator("body").inner_text(timeout=5000)
+            except Exception:
+                missing_detail_urls.append(candidate.url)
+                continue
             if not apply_meta_detail_text(candidate, detail_text, terms):
                 missing_detail_urls.append(candidate.url)
     finally:
@@ -651,14 +667,29 @@ def extract_google_jobs(page: Any, source: SourceConfig, term: str, terms: list[
             limitations=["Google ds:1 payload could not be parsed"],
         )
 
-    payload = json.loads(match.group(1))
-    jobs = payload[0] if payload and isinstance(payload[0], list) else []
+    try:
+        payload = json.loads(match.group(1))
+    except ValueError:
+        payload = []
+    total = payload[2] if len(payload) > 2 and type(payload[2]) is int and payload[2] >= 0 else None
+    if not payload or (not isinstance(payload[0], list) and not (payload[0] is None and total == 0)):
+        return BrowserPageResult(
+            candidates=[],
+            raw_ids=[],
+            visible_results=0,
+            declared_total=total,
+            page_signature=f"{term}:{page_num}:invalid-ds1",
+            limitations=[f"Google search for '{term}' returned an invalid listing payload on page {page_num}"],
+        )
+    jobs = payload[0] or []
     candidates: list[Candidate] = []
     raw_ids: list[str] = []
     for job in jobs:
         if not isinstance(job, list) or len(job) < 10:
             continue
-        job_id = join_text(job[0]) or join_text(job[2]) or "unknown"
+        job_id = join_text(job[0]) or join_text(job[2])
+        if not job_id:
+            continue
         title = join_text(job[1]) or "unknown"
         apply_url = join_text(job[2]) or ""
         url = google_public_job_url(source, job_id, title) or apply_url or source.url
@@ -717,19 +748,36 @@ def extract_google_jobs(page: Any, source: SourceConfig, term: str, terms: list[
             )
             helpers.set_candidate_description(candidate, description)
         candidates.append(candidate)
-    page_signature = ",".join(raw_ids[:10]) if raw_ids else f"{term}:{page_num}:empty"
+    page_signature = ",".join(sorted(set(raw_ids))) if raw_ids else f"{term}:{page_num}:empty"
     return BrowserPageResult(
         candidates=candidates,
         raw_ids=raw_ids,
         visible_results=len(raw_ids),
-        declared_total=None,
+        declared_total=total,
         page_signature=page_signature,
+        limitations=[f"Google search for '{term}' returned malformed job rows on page {page_num}"]
+        if len(raw_ids) < len(jobs) else [],
     )
 
 
 def extract_meta_jobs(page: Any, source: SourceConfig, term: str, terms: list[str], page_num: int) -> BrowserPageResult:
-    links = page.locator('a[href^="/profile/job_details/"]')
+    links = page.locator(META_CARD_SELECTOR)
+    if not links.count():
+        try:
+            page.wait_for_function(
+                """([selector, empty]) => Boolean(document.querySelector(selector))
+                    || (document.body?.innerText || '').includes(empty)""",
+                arg=[META_CARD_SELECTOR, META_EMPTY_MESSAGE],
+                timeout=5000,
+            )
+        except Exception:
+            pass
+        links = page.locator(META_CARD_SELECTOR)
     visible_count = links.count()
+    text = page.locator("body").inner_text(timeout=5000)
+    count_match = re.search(r"^([0-9][0-9,]*) Items?$", text, flags=re.MULTILINE)
+    declared_total = int(count_match[1].replace(",", "")) if count_match else None
+    page_label = META_PAGE_LABEL.search(text)
     raw_ids: list[str] = []
     candidates: list[Candidate] = []
     seen_urls: set[str] = set()
@@ -765,15 +813,18 @@ def extract_meta_jobs(page: Any, source: SourceConfig, term: str, terms: list[st
 
     page_signature = f"{term}:{page_num}:{len(raw_ids)}:{','.join(raw_ids[:10])}" if raw_ids else f"{term}:{page_num}:empty"
     limitations: list[str] = []
-    if not raw_ids:
-        limitations.append(f"Meta browser search for '{term}' showed no visible job cards")
+    if page_label and int(page_label[1]) != page_num:
+        limitations.append(f"Meta browser search for '{term}' yielded an unexpected page marker")
+    if not raw_ids and not (declared_total == 0 and META_EMPTY_MESSAGE in text):
+        limitations.append(f"Meta browser search for '{term}' showed no job cards or confirmed empty state")
     return BrowserPageResult(
         candidates=candidates,
         raw_ids=raw_ids,
         visible_results=len(raw_ids),
-        declared_total=None,
+        declared_total=declared_total,
         page_signature=page_signature,
         limitations=limitations,
+        page_count=int(page_label[2]) if page_label else None,
     )
 
 
@@ -999,20 +1050,51 @@ def dismiss_onetrust_banner(page: Any) -> None:
         pass
 
 
+def meta_show_more_button(page: Any) -> Any:
+    return page.get_by_role("button", name="Show more", exact=True).first
+
+
 def advance_meta_results(page: Any, source: SourceConfig, term: str, page_num: int) -> bool:
-    del source, term, page_num
-    button = page.get_by_role("button", name="Show more").first
+    del source, term
+    # Consent is confined to the browser's temporary, unauthenticated context.
+    dialog = page.locator(META_COOKIE_DIALOG_SELECTOR).first
+    if dialog.count():
+        dialog.get_by_role("button", name="Accept All", exact=True).first.click(timeout=4000)
+        dialog.wait_for(state="hidden", timeout=4000)
+
+    cards = page.locator(META_CARD_SELECTOR)
+    page_label = page.get_by_text(re.compile(rf"^Page {page_num - 1} of \d+$")).first
+    if page_label.count():
+        # The results pager uses week labels. Scope the selector to the pager
+        # because a separate Teams filter has a "Show more" control.
+        button = page_label.locator("xpath=..").locator(META_NEXT_PAGE_SELECTOR).first
+        if not button.count():
+            return False
+        before = cards.evaluate_all("cards => cards.map(card => card.getAttribute('href'))")
+        button.click(timeout=5000)
+        page.wait_for_function(
+            r"""([selector, number, before]) =>
+                (document.body?.innerText || '').includes('Page ' + number + ' of ')
+                && Array.from(document.querySelectorAll(selector)).some(
+                    card => !before.includes(card.getAttribute('href'))
+                )""",
+            arg=[META_CARD_SELECTOR, page_num, before],
+            timeout=8000,
+        )
+        return True
+
+    # Older layouts can still expose a cumulative results control.
+    button = meta_show_more_button(page)
     if not button.count():
         return False
-    before_count = page.locator('a[href^="/profile/job_details/"]').count()
-    button.scroll_into_view_if_needed(timeout=5000)
+    before_count = cards.count()
     button.click(timeout=5000)
-    for _ in range(16):
-        page.wait_for_timeout(500)
-        after_count = page.locator('a[href^="/profile/job_details/"]').count()
-        if after_count > before_count:
-            return True
-    return False
+    page.wait_for_function(
+        "([selector, count]) => document.querySelectorAll(selector).length > count",
+        arg=[META_CARD_SELECTOR, before_count],
+        timeout=8000,
+    )
+    return page.locator(META_CARD_SELECTOR).count() > before_count
 
 
 def advance_asml_results(page: Any, source: SourceConfig, page_num: int) -> bool:
@@ -1059,7 +1141,7 @@ def discover_asml_browser(source: SourceConfig, terms: list[str], timeout_second
     pages_scanned = 0
     declared_total: int | None = None
     timeout_ms = max(timeout_seconds * 1000, DEFAULT_BROWSER_TIMEOUT_MS)
-    max_pages = 30
+    max_pages = 40
 
     try:
         with sync_playwright() as playwright:
@@ -1078,12 +1160,18 @@ def discover_asml_browser(source: SourceConfig, terms: list[str], timeout_second
             while page_num <= max_pages:
                 result = extract_asml_jobs(page, source, terms, page_num)
                 pages_scanned += 1
+                if declared_total == 0 and not result.raw_ids:
+                    break
                 limitations.extend(result.limitations)
-                for raw_id in result.raw_ids:
-                    raw_seen_ids.add(raw_id)
+                if result.raw_ids and raw_seen_ids.issuperset(result.raw_ids):
+                    limitations.append(f"ASML browser page {page_num} repeated previously seen jobs")
+                    break
+                raw_seen_ids.update(result.raw_ids)
                 for candidate in result.candidates:
                     merge_candidate(candidates_by_url, candidate)
-                if result.visible_results == 0:
+                if result.visible_results == 0 or (
+                    declared_total is not None and len(raw_seen_ids) >= declared_total
+                ):
                     break
                 next_page_num = page_num + 1
                 if next_page_num > max_pages:
@@ -1097,35 +1185,15 @@ def discover_asml_browser(source: SourceConfig, terms: list[str], timeout_second
         setup_issue = playwright_browsers_missing_coverage(source, terms, exc)
         if setup_issue is not None:
             return setup_issue
-        return Coverage(
-            source=source.source,
-            source_url=source.url,
-            discovery_mode=source.discovery_mode,
-            cadence_group=source.cadence_group,
-            last_checked=source.last_checked,
-            due_today=False,
-            status="partial",
-            listing_pages_scanned="unknown",
-            search_terms_tried=terms,
-            result_pages_scanned="unknown",
-            direct_job_pages_opened=0,
-            enumerated_jobs=0,
-            matched_jobs=0,
-            limitations=[f"ASML browser discovery failed: {exc}"],
-            candidates=[],
-        )
+        limitations.append(f"ASML browser discovery failed: {exc}")
 
     result_summary = (
         f"all_jobs={pages_scanned}p/{len(raw_seen_ids)}of{declared_total}"
         if declared_total is not None
         else f"all_jobs={pages_scanned}p/{len(raw_seen_ids)}"
     )
-    status = "complete"
     if declared_total is not None and len(raw_seen_ids) < declared_total:
-        status = "partial"
         limitations.append(f"ASML browser enumeration surfaced {len(raw_seen_ids)} of {declared_total} jobs")
-    elif any("page cap" in limitation.lower() for limitation in limitations):
-        status = "partial"
 
     return Coverage(
         source=source.source,
@@ -1134,7 +1202,7 @@ def discover_asml_browser(source: SourceConfig, terms: list[str], timeout_second
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status=status,
+        status="partial" if limitations else "complete",
         listing_pages_scanned=pages_scanned,
         search_terms_tried=terms,
         result_pages_scanned=result_summary,
@@ -1475,6 +1543,7 @@ def discover_thales_browser(source: SourceConfig, terms: list[str], timeout_seco
 
                 term_pages_scanned = 0
                 term_visible_total = 0
+                term_seen_ids: set[str] = set()
                 term_declared_total: int | None = None
                 term_page_signatures: set[str] = set()
 
@@ -1607,10 +1676,9 @@ BROWSER_STRATEGIES = {
     "Google": BrowserStrategy(
         search_url_builder=google_search_url,
         extract_page=extract_google_jobs,
-        override_terms=("cryptography",),
         supports_pagination=True,
         page_size=GOOGLE_RESULTS_PAGE_SIZE,
-        max_pages=MAX_BROWSER_PAGES,
+        max_pages=GOOGLE_MAX_RESULT_PAGES,
     ),
     "Meta": BrowserStrategy(
         search_url_builder=meta_search_url,
@@ -1619,7 +1687,7 @@ BROWSER_STRATEGIES = {
         enrich_candidates=enrich_meta_candidates,
         supports_pagination=True,
         cumulative_results=True,
-        max_pages=10,
+        max_pages=META_MAX_RESULT_PAGES,
     ),
 }
 
@@ -1658,7 +1726,7 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
     result_summaries: list[str] = []
     pages_scanned = 0
     status = "complete"
-    effective_terms = list(strategy.override_terms) if strategy.override_terms else terms
+    attempted_terms: list[str] = []
     direct_job_pages_opened = 0
 
     try:
@@ -1666,62 +1734,100 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
             browser = playwright.chromium.launch(headless=True)
             page = browser.new_page(viewport={"width": 1440, "height": 2200})
             timeout_ms = max(timeout_seconds * 1000, DEFAULT_BROWSER_TIMEOUT_MS)
-            for term in effective_terms:
-                search_url = strategy.search_url_builder(source, term, 1)
-                page.goto(search_url, wait_until="domcontentloaded", timeout=timeout_ms)
-                if strategy.prepare_page:
-                    strategy.prepare_page(page)
-                page.wait_for_timeout(1000)
+            for term in terms:
+                attempted_terms.append(term)
                 term_page_signatures: set[str] = set()
                 term_pages_scanned = 0
                 term_visible_total = 0
+                term_seen_ids: set[str] = set()
                 term_declared_total: int | None = None
                 term_hit_page_cap = False
+                term_count_conflict = False
+                meta_has_more = False
                 page_num = 1
                 while page_num <= strategy.max_pages:
-                    result = strategy.extract_page(page, source, term, terms, page_num)
-                    if not result.page_signature or result.page_signature in term_page_signatures:
+                    try:
+                        if page_num == 1 or strategy.advance_page is None:
+                            search_url = strategy.search_url_builder(source, term, page_num)
+                            page.goto(search_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                            if strategy.prepare_page:
+                                strategy.prepare_page(page)
+                            if source.source != "Google":
+                                page.wait_for_timeout(1000)
+                        elif not strategy.advance_page(page, source, term, page_num):
+                            break
+                        result = strategy.extract_page(page, source, term, terms, page_num)
+                    except Exception as exc:
+                        status = "partial"
+                        limitations.append(
+                            f"{source.source} browser search for '{term}' failed on page {page_num}: {type(exc).__name__}: {exc}"
+                        )
+                        break
+                    for candidate in result.candidates:
+                        merge_candidate(candidates_by_url, candidate)
+                    if not result.page_signature or result.page_signature in term_page_signatures or (
+                        result.raw_ids and term_seen_ids.issuperset(result.raw_ids)
+                    ):
                         status = "partial"
                         limitations.append(f"{source.source} browser search repeated a page before enumeration finished")
                         break
                     term_pages_scanned += 1
                     pages_scanned += 1
-                    if strategy.cumulative_results:
+                    term_seen_ids.update(result.raw_ids)
+                    if source.source in {"Google", "Meta"}:
+                        term_visible_total = len(term_seen_ids)
+                    elif strategy.cumulative_results:
                         term_visible_total = max(term_visible_total, result.visible_results)
                     else:
                         term_visible_total += result.visible_results
-                    if term_declared_total is None and result.declared_total is not None:
-                        term_declared_total = result.declared_total
+                    if result.declared_total is not None:
+                        if source.source == "Google":
+                            term_declared_total = max(term_declared_total or 0, result.declared_total)
+                        elif term_declared_total is None:
+                            term_declared_total = result.declared_total
                     limitations.extend(result.limitations)
                     if result.limitations:
                         status = "partial"
                     for raw_id in result.raw_ids:
                         raw_seen_ids.add(raw_id)
-                    for candidate in result.candidates:
-                        merge_candidate(candidates_by_url, candidate)
                     term_page_signatures.add(result.page_signature)
+                    if source.source == "Meta":
+                        if result.declared_total is not None:
+                            term_declared_total = result.declared_total
+                        term_count_conflict = term_declared_total is not None and term_declared_total < term_visible_total
                     if result.visible_results == 0:
                         break
-                    if term_declared_total is not None and term_visible_total >= term_declared_total:
+                    if source.source == "Meta":
+                        if result.page_count is not None:
+                            meta_has_more = page_num < result.page_count
+                            if not meta_has_more:
+                                break
+                        else:
+                            try:
+                                meta_has_more = bool(meta_show_more_button(page).count())
+                            except Exception as exc:
+                                status = "partial"
+                                limitations.append(
+                                    f"Meta browser search for '{term}' could not inspect Show more on page {page_num}: "
+                                    f"{type(exc).__name__}"
+                                )
+                                break
+                    if (
+                        term_declared_total is not None and term_visible_total >= term_declared_total
+                        and not term_count_conflict and not meta_has_more
+                    ):
                         break
                     if not strategy.supports_pagination:
                         break
-                    if strategy.page_size is not None and not strategy.cumulative_results and result.visible_results < strategy.page_size:
+                    if term_declared_total is None and strategy.page_size is not None and result.visible_results < strategy.page_size:
                         break
                     next_page_num = page_num + 1
                     if next_page_num > strategy.max_pages:
                         term_hit_page_cap = True
                         break
-                    if strategy.advance_page:
-                        if not strategy.advance_page(page, source, term, next_page_num):
-                            break
-                    else:
-                        next_url = strategy.search_url_builder(source, term, next_page_num)
-                        page.goto(next_url, wait_until="domcontentloaded", timeout=timeout_ms)
-                        if strategy.prepare_page:
-                            strategy.prepare_page(page)
-                        page.wait_for_timeout(1000)
                     page_num = next_page_num
+                if term_count_conflict:
+                    term_declared_total = None
                 if term_declared_total is not None:
                     result_summaries.append(f"{term}={term_pages_scanned}p/{term_visible_total}of{term_declared_total}")
                     if term_visible_total < term_declared_total:
@@ -1731,17 +1837,24 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                         )
                 else:
                     result_summaries.append(f"{term}={term_pages_scanned}p/{term_visible_total}")
-                if term_hit_page_cap and (term_declared_total is None or term_visible_total < term_declared_total):
+                if term_count_conflict:
+                    status = "partial"
+                    limitations.append(f"Meta browser search for '{term}' showed more visible jobs than its displayed count")
+                if term_hit_page_cap:
                     status = "partial"
                     limitations.append(f"{source.source} browser search for '{term}' hit the page cap ({strategy.max_pages})")
+                elif meta_has_more:
+                    status = "partial"
+                    limitations.append(f"Meta browser search for '{term}' did not advance through the results pager")
             if strategy.enrich_candidates:
                 enrichment = strategy.enrich_candidates(page, candidates_by_url, terms, timeout_ms)
                 direct_job_pages_opened += enrichment.direct_job_pages_opened
                 if enrichment.limitations:
+                    status = "partial"
                     limitations.extend(enrichment.limitations)
             browser.close()
     except Exception as exc:  # pragma: no cover - defensive output for live runs
-        setup_issue = playwright_browsers_missing_coverage(source, effective_terms, exc)
+        setup_issue = playwright_browsers_missing_coverage(source, terms, exc)
         if setup_issue is not None:
             return setup_issue
         return Coverage(
@@ -1753,7 +1866,7 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
             due_today=False,
             status="partial",
             listing_pages_scanned="unknown",
-            search_terms_tried=effective_terms,
+            search_terms_tried=attempted_terms,
             result_pages_scanned="unknown",
             direct_job_pages_opened=0,
             enumerated_jobs=0,
@@ -1772,7 +1885,7 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
         due_today=False,
         status=status,
         listing_pages_scanned=pages_scanned,
-        search_terms_tried=effective_terms,
+        search_terms_tried=attempted_terms,
         result_pages_scanned=", ".join(result_summaries) if result_summaries else "none",
         direct_job_pages_opened=direct_job_pages_opened,
         enumerated_jobs=len(raw_seen_ids),

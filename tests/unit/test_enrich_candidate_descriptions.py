@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from discover import helpers, http
 from discover.core import Candidate, Coverage, enrich_candidate_descriptions
 
@@ -105,6 +107,66 @@ def test_thales_browser_detail_fallback_excludes_page_token(monkeypatch):
     enrich_candidate_descriptions(coverage, timeout_seconds=5)
 
     assert candidate.description == "Build cryptography systems."
+
+
+
+@pytest.mark.parametrize("role_markup", [
+    '<script type = "application/ld+json">{"@type":"JobPosting",'
+    '"description":"<p>Build and maintain security libraries.</p>"}</script>',
+    '<script>phApp.ddo={"jobDetail":{"hits":1,"data":{"job":'
+    '{"description":"<p>Build and maintain security libraries.</p>"}}}};</script>',
+])
+def test_thales_detail_uses_unstructured_jobposting_and_discards_confirmed_closed_page(monkeypatch, role_markup):
+    from discover.sources.thales import enrich_thales_candidate_details
+
+    board = "https://careers.thalesgroup.com/global/en/search-results"
+    open_job = Candidate("Thales", "Security Engineer", f"{board}/active", board, matched_terms=["security"])
+    uncertain = Candidate("Thales", "Security Engineer", f"{board}/uncertain", board)
+    closed = Candidate("Thales", "Security Engineer", f"{board}/closed", board, matched_terms=["security"])
+    errored = Candidate("Thales", "Security Engineer", f"{board}/error", board, matched_terms=["security"])
+    closure = "<p>The job you are trying to apply for is no longer available.</p>"
+
+    def fetch(url, timeout):
+        if url == open_job.url:
+            return closure + role_markup
+        if url == closed.url:
+            return closure + '<script>phApp.ddo = {"jobDetail":{"status":200,"hits":0,"data":{}}};</script>'
+        if url == uncertain.url:
+            return closure
+        raise TimeoutError("detail unavailable")
+
+    monkeypatch.setattr(http, "fetch_text", fetch)
+    candidates = {c.url: c for c in (open_job, closed, uncertain, errored)}
+    limitations = []
+    opened = enrich_thales_candidate_details(candidates, ["security"], 5, limitations)
+    assert opened == 3
+    assert candidates == {open_job.url: open_job, uncertain.url: uncertain, errored.url: errored}
+    assert open_job.description == "Build and maintain security libraries."
+    assert open_job.matched_terms == ["security"]
+    assert not errored.description
+    assert not uncertain.description
+    assert any("no substantive role detail" in note for note in limitations)
+    assert any("detail page fetch errored" in note for note in limitations)
+
+def test_thales_browser_keeps_uncertain_vacancy_and_marks_coverage_partial(monkeypatch):
+    from dataclasses import asdict
+    from update_source_state import complete_source_ids
+
+    board_url = "https://careers.thalesgroup.com/global/en/search-results"
+    candidate = Candidate("Thales", "Security Engineer", board_url + "/vacancy/123", board_url)
+    coverage = _coverage([candidate])
+    coverage.discovery_mode = "thales_browser"
+    coverage.source_id = "thales"
+    monkeypatch.setattr(
+        http, "fetch_text", lambda *_: "<p>The job you are trying to apply for is no longer available.</p>",
+    )
+
+    enrich_candidate_descriptions(coverage, 5)
+    assert coverage.candidates == [candidate]
+    assert not candidate.description
+    assert coverage.status == "partial"
+    assert coverage.limitations
+    assert complete_source_ids({"sources": [asdict(coverage)]}, {"thales"}) == set()
 
 
 def test_enrich_removes_script_and_style_bodies_before_truncating(monkeypatch):
@@ -411,3 +473,38 @@ def test_workday_fallback_reads_job_posting_and_rejects_loading_shell(monkeypatc
     assert active.description == "Build and maintain security services."
     assert unavailable.description == ""
     assert coverage.limitations == ["JD fetch failed for 1 candidate(s)"]
+
+
+def test_enbw_requires_positive_closure_evidence_and_recovers_both_structured_formats(monkeypatch):
+    from urllib.error import HTTPError
+
+    board = "https://careers.enbw.com/de/de/search-results"
+    notice = "<h2>The job you are trying to apply for has been filled.</h2>"
+    cases = {
+        "native": notice + '<script>phApp.ddo={"jobDetail":{"hits":1,"data":{"job":'
+                         '{"description":"<p>Develop access controls.</p>"}}}};</script>',
+        "jsonld": notice + '<script type = "application/ld+json">{"@type":"JobPosting",'
+                         '"description":"<p>Audit secure services.</p>"}</script>',
+        "uncertain": notice + '<script>phApp.ddo={"jobDetail":{"status":503,"hits":0,"data":{}}};</script>',
+        "closed": notice + '<script>phApp.ddo = {"jobDetail":{"status":200,"hits":0,"data":{}}};</script>',
+    }
+
+    def fetch(url, timeout):
+        key = url.rsplit("/", 1)[-1]
+        if key == "gone":
+            raise HTTPError(url, 410, "Gone", {}, None)
+        return cases[key]
+
+    candidates = [Candidate("EnBW", "Security Engineer", f"{board}/{key}", board) for key in (*cases, "gone")]
+    coverage = _coverage(candidates)
+    coverage.discovery_mode = "enbw_phenom"
+    monkeypatch.setattr(http, "fetch_text", fetch)
+    enrich_candidate_descriptions(coverage, 5)
+    assert coverage.status == "partial"
+    assert coverage.matched_jobs == 3
+    assert [(job.url.rsplit("/", 1)[-1], job.description) for job in coverage.candidates] == [
+        ("native", "Develop access controls."),
+        ("jsonld", "Audit secure services."),
+        ("uncertain", ""),
+    ]
+    assert any("JD fetch failed for 1" in note for note in coverage.limitations)

@@ -22,7 +22,7 @@ from source_config import (
     mutate_source_state,
     write_json_atomic,
 )
-from source_quality import DEFAULT_REVIEW_TIMEOUT_SECONDS, source_slug
+from source_quality import DEFAULT_REVIEW_TIMEOUT_SECONDS, positive_timeout_seconds, source_slug
 from source_evidence import stored_canaries
 
 
@@ -53,13 +53,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--coder-bin", help="Binary to invoke for the coding integration run")
     parser.add_argument(
         "--timeout-seconds",
-        type=int,
+        type=positive_timeout_seconds,
         default=DEFAULT_TIMEOUT_SECONDS,
         help="Network timeout in seconds for discovery and evaluation requests (default: %(default)s)",
     )
     parser.add_argument(
         "--reviewer-timeout-seconds",
-        type=int,
+        type=positive_timeout_seconds,
         default=DEFAULT_REVIEW_TIMEOUT_SECONDS,
         help="Timeout in seconds for the LLM reviewer subprocess (default: %(default)s)",
     )
