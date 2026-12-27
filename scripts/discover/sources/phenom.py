@@ -212,7 +212,7 @@ def phenom_detail_description(html: str) -> str:
     return helpers.visible_text_from_html(html or "")
 
 
-def open_phenom_detail_page(candidate: Candidate, timeout_seconds: int) -> bool:
+def open_phenom_detail_page(candidate: Candidate, terms: list[str], timeout_seconds: int) -> bool:
     """Store the page's description and return whether the page was read as intended and holds any text."""
     try:
         html = http.fetch_text(candidate.url, timeout_seconds)
@@ -226,11 +226,16 @@ def open_phenom_detail_page(candidate: Candidate, timeout_seconds: int) -> bool:
             helpers.set_candidate_description(candidate, helpers.visible_text_from_html(html))
         return False
     helpers.set_candidate_description(candidate, description)
+    # A search can find a job for a term that only its description names, and track match rules read the notes.
+    described_terms = sorted(set(helpers.match_terms(description, terms)) - set(candidate.matched_terms))
+    if described_terms:
+        candidate.notes += "; Job description names " + ", ".join(f"'{term}'" for term in described_terms)
     return bool(description.strip())
 
 
 def enrich_phenom_candidate_details(
     candidates_by_url: dict[str, Candidate],
+    terms: list[str],
     timeout_seconds: int,
     limitations: list[str],
     deadline: float,
@@ -240,12 +245,12 @@ def enrich_phenom_candidate_details(
     for candidate in candidates_by_url.values():
         if time.monotonic() >= deadline:
             unopened += 1
-        elif not open_phenom_detail_page(candidate, timeout_seconds):
+        elif not open_phenom_detail_page(candidate, terms, timeout_seconds):
             failed.append(candidate)
     failed = [
         candidate
         for candidate in failed
-        if time.monotonic() >= deadline or not open_phenom_detail_page(candidate, timeout_seconds)
+        if time.monotonic() >= deadline or not open_phenom_detail_page(candidate, terms, timeout_seconds)
     ]
     if failed:
         limitations.append(f"Phenom detail page errored for {len(failed)} of {len(candidates_by_url)} matched roles")
@@ -643,7 +648,7 @@ def discover_phenom_html(source: SourceConfig, terms: list[str], timeout_seconds
             limitations.append(f"Phenom term searches left out {omitted} matched roles the board listing showed")
     candidates_by_url = matches.candidates(openings)
     direct_job_pages_opened = enrich_phenom_candidate_details(
-        candidates_by_url, timeout_seconds, limitations, deadline
+        candidates_by_url, terms, timeout_seconds, limitations, deadline
     )
 
     board_label = f"whole board ({board.problem})" if board.problem else "whole board"
