@@ -1233,3 +1233,24 @@ def test_phenom_html_other_opening_with_the_same_job_id_does_not_hide_an_omitted
     assert complete_source_ids(artifact, {"bcg-x"}) == set()
     if ids[0]:
         assert source["enumerated_jobs"] == 2
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_phenom_html_empty_detail_page_is_read_again(monkeypatch, tmp_path, recovers):
+    board = FakeBoard(monkeypatch, [LEAD])
+
+    def fetch(url: str, timeout_seconds: int) -> str:
+        page = board.fetch(url, timeout_seconds)
+        if "/job/" not in url:
+            return page
+        return _detail_page("<p>Lead the roadmap.</p>") if recovers and len(board.details) == 2 else ""
+
+    monkeypatch.setattr(http, "fetch_text", fetch)
+
+    artifact = _run_with_track_rule(monkeypatch, tmp_path, "product lead", "product lead", url=SCOPED_SOURCE_URL)
+
+    source = artifact["sources"][0]
+    assert [candidate["description"] for candidate in source["candidates"]] == ["Lead the roadmap." if recovers else ""]
+    assert len(board.details) == 2
+    assert complete_source_ids(artifact, {"bcg-x"}) == ({"bcg-x"} if recovers else set())
+    assert source["limitations"] == ([] if recovers else ["Phenom detail page errored for 1 of 1 matched roles"])

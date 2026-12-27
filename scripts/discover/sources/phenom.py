@@ -35,7 +35,7 @@ Behaviour:
   share an identifier and no identifier contradicts another.
 - Opens matched job detail pages and stores the embedded ``jobDetail``
   description, bounded through ``helpers.set_candidate_description``. Pages that
-  fail are tried once more after the others.
+  fail or hold no text are tried once more after the others.
 - Starts no request later than ``PHENOM_SCAN_SECONDS`` into the scan, which is why
   the shared description step leaves this mode alone. Matched jobs whose page was
   not opened by then have no description, and coverage is partial.
@@ -211,7 +211,7 @@ def phenom_detail_description(html: str) -> str:
 
 
 def open_phenom_detail_page(candidate: Candidate, timeout_seconds: int) -> bool:
-    """Store the page's description and return whether the page was read as intended."""
+    """Store the page's description and return whether the page was read as intended and holds any text."""
     try:
         html = http.fetch_text(candidate.url, timeout_seconds)
     except Exception:
@@ -224,7 +224,7 @@ def open_phenom_detail_page(candidate: Candidate, timeout_seconds: int) -> bool:
             helpers.set_candidate_description(candidate, helpers.visible_text_from_html(html))
         return False
     helpers.set_candidate_description(candidate, description)
-    return True
+    return bool(description.strip())
 
 
 def enrich_phenom_candidate_details(
