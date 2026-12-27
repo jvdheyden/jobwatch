@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from discover import http
+from discover import http, runner
 from discover.constants import JD_DESCRIPTION_CHAR_BUDGET
 from discover.core import SourceConfig, discover_source, enrich_candidate_descriptions
 from discover.sources.phenom import (
@@ -18,7 +18,9 @@ from discover.sources.phenom import (
     discover_phenom_html,
     extract_phenom_search_payload,
 )
+from discover.track_filters import filter_coverage_for_track
 from source_quality import description_status
+from update_source_state import complete_source_ids
 
 
 SCOPED_SOURCE_URL = "https://careers.bcg.com/global/en/search-results?keywords=BCG%20X"
@@ -398,6 +400,172 @@ def test_phenom_html_prefers_the_titled_row_of_a_job(monkeypatch):
     assert _titles(coverage) == ["Product Lead"]
 
 
+def _run_with_track_rule(monkeypatch, tmp_path, keep: str, *terms: str, url: str) -> dict:
+    """Run discovery for a track that keeps only candidates mentioning ``keep``."""
+    track = tmp_path / "tracks" / "demo"
+    track.mkdir(parents=True)
+    rule = {
+        "id": "keep",
+        "source_names": ["BCG X"],
+        "keep_if_any_text_term": [keep],
+        "limitation": "Track rule removed {removed}",
+    }
+    (track / "match_rules.json").write_text(json.dumps({"schema_version": 1, "track": "demo", "rules": [rule]}))
+    source = _source(url)
+    source.source_id = "bcg-x"
+    output = tmp_path / "artifact.json"
+    runner.main(
+        ["--track", "demo", "--today", "2026-12-27", "--output", str(output)],
+        load_track_config_func=lambda track: ([source], list(terms), {}),
+        filter_coverage_func=lambda track, coverage: filter_coverage_for_track(track, coverage, tmp_path / "tracks"),
+    )
+    return json.loads(output.read_text())
+
+
+UNSCOPED_SOURCE_URL = "https://careers.bcg.com/global/en/search-results"
+
+
+def test_phenom_html_untitled_row_adds_its_evidence_to_the_titled_job(monkeypatch, tmp_path):
+    """Only the untitled row says security, and the track keeps only security jobs."""
+    readings = {1: _job("7", "", "Security services"), 2: _job("7", "Engineer", "")}
+    board = FakeBoard(monkeypatch, lambda offset, attempt: _search_page([readings[attempt]], total=1))
+
+    artifact = _run_with_track_rule(
+        monkeypatch, tmp_path, "security", "security", "engineer", url=UNSCOPED_SOURCE_URL
+    )
+
+    candidates = artifact["sources"][0]["candidates"]
+    assert [(candidate["title"], candidate["matched_terms"]) for candidate in candidates] == [
+        ("Engineer", ["engineer", "security"])
+    ]
+    assert board.details == ["https://careers.bcg.com/global/en/job/7/engineer"]
+    assert complete_source_ids(artifact, {"bcg-x"}) == {"bcg-x"}
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [_job("7", "", "Security services"), _job("7", "Consultant", "")],
+        [_job("7", "Consultant", ""), _job("7", "", "Security services")],
+        # The rows share only the sequence number, or name the job id under another key.
+        [{"jobSeqNo": "S7", "title": "", "descriptionTeaser": "Security services"}, {"jobSeqNo": "S7", "jobId": "7", "title": "Consultant"}],
+        [{"jobSeqNo": "S7", "jobId": "7", "title": "Consultant"}, {"jobSeqNo": "S7", "title": None, "descriptionTeaser": "Security services"}],
+        [{"jobSeqNo": "S7", "reqId": "R7", "descriptionTeaser": "Security services"}, {"jobSeqNo": "S7", "jobId": "7", "title": "Consultant"}],
+        [{"reqId": "7", "title": False, "descriptionTeaser": "Security services"}, {"jobSeqNo": "S7", "jobId": 7, "title": "Consultant"}],
+    ],
+    ids=["untitled-first", "titled-first", "sequence-first", "sequence-later", "other-id", "no-sequence"],
+)
+def test_phenom_html_title_and_match_can_come_from_different_rows(monkeypatch, rows):
+    board = FakeBoard(monkeypatch, lambda offset, attempt: _search_page([rows[attempt - 1]], total=1))
+    if rows[0].get("title"):
+        # A titled first row completes the board, so show both rows at once.
+        board.listing = lambda offset, attempt: _search_page(rows, total=1)
+
+    coverage = board.scan("security", url=UNSCOPED_SOURCE_URL)
+
+    assert [(candidate.title, candidate.posting_id) for candidate in coverage.candidates] == [("Consultant", "7")]
+    assert board.details == ["https://careers.bcg.com/global/en/job/7/consultant"]
+    assert coverage.enumerated_jobs == 1
+
+
+@pytest.mark.parametrize("first_title", ["", "Consultant"], ids=["untitled", "same-title"])
+def test_phenom_html_scope_and_term_can_come_from_different_rows(monkeypatch, first_title):
+    rows = [_job("7", first_title, "Join BCG X."), _job("7", "Consultant", "Security services")]
+    board = FakeBoard(monkeypatch, lambda offset, attempt: _search_page([*rows, _other(1)], total=3))
+    board.searches = {"BCG X security": [rows[1]]}
+
+    coverage = board.scan("security")
+
+    assert _titles(coverage) == ["Consultant"]
+    assert "'BCG X security'" in coverage.candidates[0].notes
+
+
+def test_phenom_html_evidence_of_a_term_search_completes_a_board_row(monkeypatch):
+    board = FakeBoard(
+        monkeypatch,
+        lambda offset, attempt: _search_page([_job("7", "", "Security at BCG X."), _other(1)], total=3),
+        {"BCG X security": [_job("7", "Consultant", ""), _other(1)]},
+    )
+
+    coverage = board.scan("security")
+
+    assert _titles(coverage) == ["Consultant"]
+    assert coverage.status == "complete"
+    assert len(board.details) == 1
+
+
+def test_phenom_html_keeps_different_openings_that_share_a_job_id(monkeypatch):
+    jobs = [
+        {**_job("7", "Security Engineer", ""), "jobSeqNo": "S1"},
+        {**_job("7", "Security Analyst", ""), "jobSeqNo": "S2"},
+        {**_job("7", "Cook", ""), "jobSeqNo": "S3"},
+    ]
+    board = FakeBoard(monkeypatch, jobs)
+
+    coverage = board.scan("security", url=UNSCOPED_SOURCE_URL)
+
+    assert _titles(coverage) == ["Security Engineer", "Security Analyst"]
+
+
+@pytest.mark.parametrize("bad_id", [False, True, 0, -1, 7.5, ["x", "y"], {"id": "x"}, None, " "])
+def test_phenom_html_unusable_job_id_leaves_the_link_to_the_requisition_id(monkeypatch, bad_id):
+    board = FakeBoard(monkeypatch, [_job("7", "Security Engineer", "", jobId=bad_id)])
+
+    coverage = board.scan("security", url=UNSCOPED_SOURCE_URL)
+
+    assert coverage.status == "complete"
+    assert [candidate.posting_id for candidate in coverage.candidates] == ["7"]
+    assert board.details == ["https://careers.bcg.com/global/en/job/7/security-engineer"]
+
+
+def test_phenom_html_numeric_job_id_is_usable(monkeypatch):
+    board = FakeBoard(monkeypatch, [_job("x", "Security Engineer", "", jobId=57948)])
+
+    board.scan("security", url=UNSCOPED_SOURCE_URL)
+
+    assert board.details == ["https://careers.bcg.com/global/en/job/57948/security-engineer"]
+
+
+@pytest.mark.parametrize("bad_title", [False, True, 123, ["Engineer"], {"en": "Engineer"}, None, " "])
+def test_phenom_html_unusable_title_is_read_again(monkeypatch, bad_title):
+    readings = {1: _job("7", bad_title, ""), 2: _job("7", "Security Engineer", "")}
+    board = FakeBoard(monkeypatch, lambda offset, attempt: _search_page([readings[attempt]], total=1))
+
+    coverage = board.scan("security", url=UNSCOPED_SOURCE_URL)
+
+    assert board.requests == [("", 0), ("", 0)]
+    assert coverage.status == "complete"
+    assert _titles(coverage) == ["Security Engineer"]
+
+
+def test_phenom_html_lasting_unusable_title_is_partial(monkeypatch):
+    listing = lambda offset, attempt: _search_page([_job("7", False, "")], total=1)
+    board = FakeBoard(monkeypatch, listing, {"security": listing})
+
+    assert board.scan("security", url=UNSCOPED_SOURCE_URL).status == "partial"
+
+
+@pytest.mark.parametrize("bad_sequence", [False, 0, ["S1"]])
+def test_phenom_html_unusable_sequence_number_is_not_an_extra_job(monkeypatch, bad_sequence):
+    repeated = _job("1001", "Consultant 1", "", jobSeqNo=bad_sequence)
+    readings = {1: [_other(1), repeated], 2: [_other(1), _job("7", "Security Engineer", "")]}
+    board = FakeBoard(monkeypatch, lambda offset, attempt: _search_page(readings[attempt], total=2))
+
+    coverage = board.scan("security", url=UNSCOPED_SOURCE_URL)
+
+    assert coverage.status == "complete"
+    assert _titles(coverage) == ["Security Engineer"]
+
+
+@pytest.mark.parametrize("bad_location", [True, False, 5, " "])
+def test_phenom_html_unusable_location_field_does_not_hide_the_other_one(monkeypatch, bad_location):
+    FakeBoard(monkeypatch, [_job("7", "Engineer", "", cityStateCountry=bad_location, location="Berlin, Germany")])
+
+    coverage = discover_source(_source(UNSCOPED_SOURCE_URL), ["berlin"], 5)
+
+    assert [candidate.location for candidate in coverage.candidates] == ["Berlin, Germany"]
+
+
 def test_phenom_html_repeated_jobs_in_a_term_search_do_not_count_twice(monkeypatch):
     """Cisco repeats jobs across pages, which leaves others out of the listing."""
     pages = {0: [_other(1), _other(2)], 2: [_other(2), _other(3)]}
@@ -499,6 +667,30 @@ def test_phenom_html_row_without_sequence_number_is_not_an_extra_job(monkeypatch
 
     assert _titles(coverage) == ["Product Lead"]
     assert coverage.result_pages_scanned.startswith("whole board (incomplete)=2p/2of3")
+
+
+def test_phenom_html_job_named_once_by_id_and_once_by_sequence_is_not_two_jobs(monkeypatch):
+    """Nothing links the two rows of job 1, so they cannot prove that both listed jobs were read."""
+    readings = {
+        1: [{"jobId": "1", "title": "Consultant"}, {"jobId": "1", "title": "Consultant"}],
+        2: [{"jobSeqNo": "S1", "title": "Consultant"}, {"jobSeqNo": "S1", "title": "Consultant"}],
+    }
+    board = FakeBoard(
+        monkeypatch, lambda offset, attempt: _search_page(readings[attempt], total=2), {"BCG X product lead": [LEAD]}
+    )
+
+    assert _titles(board.scan("product lead")) == ["Product Lead"]
+
+
+def test_phenom_html_page_without_a_usable_title_does_not_hide_the_next_one(monkeypatch):
+    pages = {0: [{**_other(1), "title": False}, {**_other(2), "title": None}], 2: [LEAD, _other(3)]}
+    listing = lambda offset, attempt: _search_page(pages.get(offset, []), total=4)
+    board = FakeBoard(monkeypatch, listing, {"BCG X product lead": lambda offset, attempt: _search_page([], total=4)})
+
+    coverage = board.scan("product lead")
+
+    assert _titles(coverage) == ["Product Lead"]
+    assert coverage.status == "partial"
 
 
 def test_phenom_html_combines_two_readings_that_are_each_short(monkeypatch):
