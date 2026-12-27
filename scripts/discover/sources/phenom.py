@@ -31,10 +31,11 @@ Behaviour:
 - Skips the remaining term searches after
   ``PHENOM_MAX_FAILED_SEARCHES_IN_A_ROW`` failures in a row.
 - Opens matched job detail pages and stores the embedded ``jobDetail``
-  description, bounded through ``helpers.set_candidate_description``.
-- Starts no request later than ``PHENOM_SCAN_SECONDS`` into the scan. Matched jobs
-  whose page was not opened by then say so in their description, and coverage is
-  partial.
+  description, bounded through ``helpers.set_candidate_description``. Pages that
+  fail are tried once more after the others.
+- Starts no request later than ``PHENOM_SCAN_SECONDS`` into the scan, which is why
+  the shared description step leaves this mode alone. Matched jobs whose page was
+  not opened by then have no description, and coverage is partial.
 
 Supported source ``filters``: none; encode native Phenom parameters in the
 source URL.
@@ -74,7 +75,6 @@ PHENOM_SEARCH_MARKER = '"eagerLoadRefineSearch":'
 PHENOM_SEARCH_PATH = "/search-results"
 PHENOM_SEARCH_QUERY_KEYS = {"keywords", "from", "s"}
 UNTITLED = "unknown"
-PHENOM_UNOPENED_DESCRIPTION = "Not available: the scan reached its time limit before opening this posting."
 
 
 def extract_phenom_search_payload(html: str) -> dict[str, Any] | None:
@@ -201,36 +201,41 @@ def phenom_detail_description(html: str) -> str:
     return helpers.visible_text_from_html(html or "")
 
 
+def open_phenom_detail_page(candidate: Candidate, timeout_seconds: int) -> bool:
+    try:
+        description = phenom_detail_description(http.fetch_text(candidate.url, timeout_seconds))
+    except Exception:
+        return False
+    helpers.set_candidate_description(candidate, description)
+    return True
+
+
 def enrich_phenom_candidate_details(
     candidates_by_url: dict[str, Candidate],
     timeout_seconds: int,
     limitations: list[str],
     deadline: float,
 ) -> int:
-    direct_job_pages_opened = 0
-    failed = 0
     unopened = 0
+    failed: list[Candidate] = []
     for candidate in candidates_by_url.values():
         if time.monotonic() >= deadline:
             unopened += 1
-            # Left empty, the shared description step would store page navigation instead.
-            helpers.set_candidate_description(candidate, PHENOM_UNOPENED_DESCRIPTION)
-            continue
-        try:
-            description = phenom_detail_description(http.fetch_text(candidate.url, timeout_seconds))
-        except Exception:
-            failed += 1
-            continue
-        direct_job_pages_opened += 1
-        helpers.set_candidate_description(candidate, description)
+        elif not open_phenom_detail_page(candidate, timeout_seconds):
+            failed.append(candidate)
+    failed = [
+        candidate
+        for candidate in failed
+        if time.monotonic() >= deadline or not open_phenom_detail_page(candidate, timeout_seconds)
+    ]
     if failed:
-        limitations.append(f"Phenom detail page errored for {failed} of {len(candidates_by_url)} matched roles")
+        limitations.append(f"Phenom detail page errored for {len(failed)} of {len(candidates_by_url)} matched roles")
     if unopened:
         limitations.append(
             f"Phenom scan limit of {PHENOM_SCAN_SECONDS} seconds left {unopened} of "
             f"{len(candidates_by_url)} matched roles without a description"
         )
-    return direct_job_pages_opened
+    return len(candidates_by_url) - len(failed) - unopened
 
 
 @dataclass

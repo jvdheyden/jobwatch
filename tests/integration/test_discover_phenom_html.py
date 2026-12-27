@@ -18,6 +18,7 @@ from discover.sources.phenom import (
     discover_phenom_html,
     extract_phenom_search_payload,
 )
+from source_quality import description_status
 
 
 SCOPED_SOURCE_URL = "https://careers.bcg.com/global/en/search-results?keywords=BCG%20X"
@@ -595,33 +596,45 @@ def test_phenom_html_describes_every_match_on_slow_and_broad_boards(monkeypatch,
 
 
 def test_phenom_html_reports_matches_left_undescribed_by_the_scan_limit(monkeypatch):
-    now, _ = _slow_site(monkeypatch, _leads(150), 8.5)
+    """One early page fails for good and the clock runs out: neither step may ask for more after the limit."""
+    now, requests = _slow_site(monkeypatch, _leads(150), 8.5, failing=["/job/3/"])
 
     coverage = _scan_and_describe("product lead")
 
-    described = [candidate for candidate in coverage.candidates if candidate.description.startswith("Duties for")]
-    others = [candidate for candidate in coverage.candidates if candidate not in described]
     assert len(coverage.candidates) == 150
-    assert len(described) == coverage.direct_job_pages_opened == 105
-    assert {candidate.description for candidate in others} == {
-        "Not available: the scan reached its time limit before opening this posting."
-    }
+    described = [candidate for candidate in coverage.candidates if candidate.description]
+    assert all(candidate.description == f"Duties for {candidate.url}" for candidate in described)
+    assert len(described) == coverage.direct_job_pages_opened == 104
+    assert {description_status(candidate.description) for candidate in coverage.candidates[105:]} == {"missing"}
     assert coverage.status == "partial"
     assert coverage.limitations == [
-        f"Phenom scan limit of {PHENOM_SCAN_SECONDS} seconds left 45 of 150 matched roles without a description"
+        "Phenom detail page errored for 1 of 150 matched roles",
+        f"Phenom scan limit of {PHENOM_SCAN_SECONDS} seconds left 45 of 150 matched roles without a description",
     ]
-    # The shared step adds no requests of its own.
+    assert len(requests) == 106
     assert now[0] <= PHENOM_SCAN_SECONDS + 8.5
 
 
-def test_phenom_html_shared_step_still_retries_a_failed_detail_page(monkeypatch):
-    _, requests = _slow_site(monkeypatch, _leads(3), 1, failing=["/job/1/"])
+@pytest.mark.parametrize("recovers", [True, False])
+def test_phenom_html_retries_a_failed_detail_page_once_after_the_others(monkeypatch, recovers):
+    failures = ["/job/1/"]
+    _, requests = _slow_site(monkeypatch, _leads(3), 1, failing=failures)
+    fetch = http.fetch_text
+
+    def recover_after_the_last_page(url: str, timeout_seconds: int) -> str:
+        page = fetch(url, timeout_seconds)
+        if recovers and "/job/2/" in url:
+            failures.clear()
+        return page
+
+    monkeypatch.setattr(http, "fetch_text", recover_after_the_last_page)
 
     coverage = _scan_and_describe("product lead")
 
-    assert coverage.status == "partial"
-    assert [bool(candidate.description) for candidate in coverage.candidates] == [True, False, True]
-    assert sum("/job/1/" in url for url in requests) == 2
+    assert [url.split("/job/")[1][0] for url in requests if "/job/" in url] == ["0", "1", "2", "1"]
+    assert [bool(candidate.description) for candidate in coverage.candidates] == [True, recovers, True]
+    assert coverage.status == ("complete" if recovers else "partial")
+    assert coverage.limitations == ([] if recovers else ["Phenom detail page errored for 1 of 3 matched roles"])
 
 
 def test_phenom_html_scan_limit_covers_slow_listings(monkeypatch):
