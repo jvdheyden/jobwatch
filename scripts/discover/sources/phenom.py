@@ -55,6 +55,7 @@ import json
 import re
 import time
 from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse
@@ -218,7 +219,8 @@ def open_phenom_detail_page(candidate: Candidate, timeout_seconds: int) -> bool:
         description = phenom_detail_description(html)
     except Exception:
         # The embedded job is broken, but the page may still show its text.
-        helpers.set_candidate_description(candidate, helpers.visible_text_from_html(html))
+        with suppress(Exception):
+            helpers.set_candidate_description(candidate, helpers.visible_text_from_html(html))
         return False
     helpers.set_candidate_description(candidate, description)
     return True
@@ -297,28 +299,8 @@ def phenom_row_identity(row: object) -> PhenomIds | None:
 
 
 def count_phenom_jobs(identities: set[PhenomIds]) -> int:
-    """Count postings the way ``totalHits`` does, never counting one twice.
-
-    One job id can cover several sequence numbers, each counted on its own. A row
-    without a sequence number is an extra posting only if its job id, or else its
-    requisition id, is new. Each posting counted without that id could be such a
-    row, so it takes one of them off.
-    """
-    named = {ids for ids in identities if ids[0] or ids[1]}
-    sequences = {sequence for sequence, _, _ in named if sequence}
-    sequences_with_job_id = {sequence for sequence, job_id, _ in named if job_id}
-    job_ids = {job_id for sequence, job_id, _ in named if not sequence}
-    job_ids -= {job_id for sequence, job_id, _ in named if sequence}
-    requisition_ids = {requisition_id for *_, requisition_id in identities - named}
-    requisition_ids -= {requisition_id for *_, requisition_id in named}
-    sequences_with_requisition_id = {sequence for sequence, _, requisition_id in named if requisition_id}
-    job_ids_with_requisition_id = {job_id for _, job_id, requisition_id in named if requisition_id}
-    without_requisition_id = len(sequences - sequences_with_requisition_id) + len(job_ids - job_ids_with_requisition_id)
-    return (
-        len(sequences)
-        + max(0, len(job_ids) - len(sequences - sequences_with_job_id))
-        + max(0, len(requisition_ids) - without_requisition_id)
-    )
+    """Return how many postings the rows show at least, as a posting has at most one value of each identifier."""
+    return max((len({value for value in values if value}) for values in zip(*identities)), default=0)
 
 
 def read_phenom_results_page(html: str) -> tuple[list[object], int | None] | None:
@@ -400,12 +382,15 @@ class PhenomMatches:
         if requisition_id:
             # Different jobs can wrongly share a sequence number, but not with different requisition ids.
             linked = {row for row in linked if row[2] in ("", requisition_id)}
-            linked |= self.rows_by_requisition[requisition_id]
+            # Nor is a row with another sequence number the same posting.
+            linked |= {row for row in self.rows_by_requisition[requisition_id] if not sequence or row[0] in ("", sequence)}
         job_ids = {row[1] for row in linked if row[1]}
         if len(job_ids) == 1:
             return job_ids.pop()
         requisition_ids = {row[2] for row in linked if row[2]}
-        return requisition_id or (requisition_ids.pop() if len(requisition_ids) == 1 else sequence)
+        if not requisition_id and len(requisition_ids) == 1:
+            return self.posting_id((sequence, "", requisition_ids.pop()))
+        return requisition_id or sequence
 
     def candidates(self) -> dict[str, Candidate]:
         jobs: dict[str, dict[str, PhenomEvidence]] = {}
@@ -494,7 +479,7 @@ def read_phenom_listing(
             if None in page_identities:
                 unusable_rows = True
                 page_identities.remove(None)
-            repeated = page_ids <= pass_ids
+            repeated = bool(page_ids) and page_ids <= pass_ids and page_identities <= pass_identities
             pass_ids |= page_ids
             pass_identities |= page_identities
             identities |= page_identities

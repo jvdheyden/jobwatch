@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from discover import http, runner
+from discover import helpers, http, runner
 from discover.constants import JD_DESCRIPTION_CHAR_BUDGET
 from discover.core import SourceConfig, discover_source, enrich_candidate_descriptions
 from discover.sources.phenom import (
@@ -494,6 +494,19 @@ def test_phenom_html_evidence_of_a_term_search_completes_a_board_row(monkeypatch
     assert len(board.details) == 1
 
 
+def test_phenom_html_term_search_may_name_the_job_id_that_the_board_left_out(monkeypatch):
+    board = FakeBoard(
+        monkeypatch,
+        lambda offset, attempt: _search_page([{"reqId": "R7", "title": "Security Lead"}, _other(1)], total=3),
+        {"security": [{"jobSeqNo": "S7", "jobId": "7", "reqId": "R7", "title": "Security Lead"}]},
+    )
+
+    coverage = board.scan("security", url=UNSCOPED_SOURCE_URL)
+
+    assert coverage.status == "complete"
+    assert board.details == ["https://careers.bcg.com/global/en/job/7/security-lead"]
+
+
 def test_phenom_html_keeps_different_openings_that_share_a_job_id(monkeypatch):
     jobs = [
         {**_job("7", "Security Engineer", ""), "jobSeqNo": "S1"},
@@ -516,15 +529,16 @@ def test_phenom_html_keeps_different_openings_that_share_a_job_id(monkeypatch):
     ],
     ids=["scope", "location-term", "teaser"],
 )
-def test_phenom_html_location_comes_from_the_opening_that_matched(monkeypatch, tmp_path, scope, terms, london, munich, keep):
+@pytest.mark.parametrize("swapped", [False, True])
+def test_phenom_html_location_comes_from_the_opening_that_matched(
+    monkeypatch, tmp_path, scope, terms, london, munich, keep, swapped
+):
     """One job id covers two openings, and only the one in Munich matches."""
-    FakeBoard(
-        monkeypatch,
-        [
-            _job("7", *london, jobSeqNo="S1", location="London, United Kingdom"),
-            _job("7", *munich, jobSeqNo="S2", location="Munich, Germany"),
-        ],
-    )
+    rows = [
+        _job("7", *london, jobSeqNo="S1", location="London, United Kingdom"),
+        _job("7", *munich, jobSeqNo="S2", location="Munich, Germany"),
+    ]
+    FakeBoard(monkeypatch, rows[::-1] if swapped else rows)
 
     artifact = _run_with_track_rule(monkeypatch, tmp_path, keep, *terms, url=UNSCOPED_SOURCE_URL + scope)
 
@@ -541,8 +555,21 @@ def test_phenom_html_location_comes_from_the_opening_that_matched(monkeypatch, t
         # Rows of one posting use the job id that any of them has.
         ([("S7", "7", "R7"), ("S7", False, "R7"), (None, False, "R7"), ("S7", None, None)], ["7"] * 4),
         ([("S7", None, "R7"), ("S7", None, None)], ["R7", "R7"]),
+        ([("S7", None, None), ("S7", None, "R7"), (None, "7", "R7")], ["7"] * 3),
+        # Another posting with the same requisition id or sequence number does not lend its job id.
+        ([("S0", False, "R"), ("S1", "1", "R")], ["R", "1"]),
+        ([("X", "1", "R1"), ("X", False, "R2")], ["1", "R2"]),
     ],
-    ids=["shared-sequence", "shared-sequence-bad-id", "shared-sequence-no-requisition", "one-posting", "no-job-id"],
+    ids=[
+        "shared-sequence",
+        "shared-sequence-bad-id",
+        "shared-sequence-no-requisition",
+        "one-posting",
+        "no-job-id",
+        "linked-over-two-rows",
+        "shared-requisition",
+        "one-usable-id-in-shared-sequence",
+    ],
 )
 def test_phenom_html_rows_only_borrow_the_id_of_their_own_posting(monkeypatch, rows, links):
     board = FakeBoard(
@@ -558,6 +585,33 @@ def test_phenom_html_rows_only_borrow_the_id_of_their_own_posting(monkeypatch, r
     assert [url.split("/job/")[1] for url in board.details] == [
         f"{link}/security-{index}" for index, link in enumerate(links)
     ]
+
+
+def test_phenom_html_shared_requisition_id_does_not_split_a_job_from_its_evidence(monkeypatch, tmp_path):
+    """Two openings share a requisition id, and the first reading misses the title and job id of one."""
+    cook = _job("8", "Cook", "", reqId="R")
+    readings = {
+        1: [_job("7", "", "Security services", jobId=False, reqId="R"), cook],
+        2: [_job("7", "Engineer", "", reqId="R"), cook],
+    }
+    board = FakeBoard(monkeypatch, lambda offset, attempt: _search_page(readings[attempt], total=2))
+
+    artifact = _run_with_track_rule(
+        monkeypatch, tmp_path, "security", "security", "engineer", url=UNSCOPED_SOURCE_URL
+    )
+
+    assert [candidate["title"] for candidate in artifact["sources"][0]["candidates"]] == ["Engineer"]
+    assert board.details == ["https://careers.bcg.com/global/en/job/7/engineer"]
+
+
+def test_phenom_html_matched_row_without_an_id_has_no_link_to_offer(monkeypatch):
+    listing = lambda offset, attempt: _search_page([{"title": "Security Lead"}, _other(1)], total=2)
+    board = FakeBoard(monkeypatch, listing, {"security": listing})
+
+    coverage = board.scan("security", url=UNSCOPED_SOURCE_URL)
+
+    assert coverage.status == "partial"
+    assert coverage.candidates == []
 
 
 @pytest.mark.parametrize("bad_id", [False, True, 0, -1, 7.5, ["x", "y"], {"id": "x"}, None, " "])
@@ -756,6 +810,39 @@ def test_phenom_html_board_that_never_sends_some_ids_can_be_complete(monkeypatch
     assert _titles(coverage) == ["Product Lead"]
 
 
+def test_phenom_html_rows_that_lack_different_ids_are_still_counted(monkeypatch):
+    rows = [{"jobSeqNo": "S0", "reqId": "R0"}, {"jobId": "1", "reqId": "R1"}, {"jobSeqNo": "S2", "jobId": "2", "reqId": "R2"}]
+    board = FakeBoard(monkeypatch, [{**row, "title": f"Consultant {index}"} for index, row in enumerate(rows)])
+
+    assert board.scan("product lead").status == "complete"
+    assert board.requests == [("", 0)]
+
+
+def test_phenom_html_rows_of_two_jobs_never_count_as_three(monkeypatch):
+    """Both jobs have the sequence number X, and one shows its requisition id R0 and job id 0 in separate rows."""
+    rows = [{"reqId": "R0"}, {"jobId": "1", "reqId": "R1"}, {"jobSeqNo": "X", "reqId": "R1"}, {"jobSeqNo": "X", "jobId": "0"}]
+    listing = lambda offset, attempt: _search_page([{**row, "title": "Consultant"} for row in rows], total=3)
+    board = FakeBoard(monkeypatch, listing, {"BCG X product lead": [LEAD]})
+
+    assert _titles(board.scan("product lead")) == ["Product Lead"]
+
+
+@pytest.mark.parametrize(
+    "second_page",
+    [[{"title": "Consultant"}, {"title": "Cook"}], [_other(1), _other(2)]],
+    ids=["no-ids", "titles-now-usable"],
+)
+def test_phenom_html_page_that_only_looks_repeated_does_not_hide_the_next_one(monkeypatch, second_page):
+    pages = {0: [{**_other(1), "title": None}, {**_other(2), "title": None}], 2: second_page, 4: [LEAD, _other(3)]}
+    listing = lambda offset, attempt: _search_page(pages.get(offset, []), total=6)
+    board = FakeBoard(monkeypatch, listing, {"BCG X product lead": lambda offset, attempt: _search_page([], total=6)})
+
+    coverage = board.scan("product lead")
+
+    assert _titles(coverage) == ["Product Lead"]
+    assert coverage.status == "partial"
+
+
 def test_phenom_html_page_without_a_usable_title_does_not_hide_the_next_one(monkeypatch):
     pages = {0: [{**_other(1), "title": False}, {**_other(2), "title": None}], 2: [LEAD, _other(3)]}
     listing = lambda offset, attempt: _search_page(pages.get(offset, []), total=4)
@@ -834,6 +921,24 @@ def test_phenom_html_keeps_the_page_text_when_the_embedded_job_is_broken(monkeyp
 
     assert coverage.status == "partial"
     assert coverage.candidates[0].description == "Real duties"
+
+
+def test_phenom_html_unreadable_detail_page_costs_only_its_own_description(monkeypatch):
+    pages = {"/job/7/": "phApp.ddo = {bad};", "/job/8/": _detail_page("<p>Detail.</p>")}
+    jobs = [LEAD, _job("8", "Product Lead II", "Own it at BCG X.")]
+    monkeypatch.setattr(
+        http, "fetch_text", lambda url, timeout: next((page for part, page in pages.items() if part in url), _search_page(jobs))
+    )
+
+    def fail(html):
+        raise AssertionError("unknown declaration")
+
+    monkeypatch.setattr(helpers, "visible_text_from_html", fail)
+
+    coverage = _scan_and_describe("product lead")
+
+    assert coverage.status == "partial"
+    assert [candidate.description for candidate in coverage.candidates] == ["", "Detail."]
 
 
 def _slow_site(monkeypatch, listing, seconds_per_request: float, *, failing=()):
