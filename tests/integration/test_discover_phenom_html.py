@@ -1179,3 +1179,57 @@ def test_phenom_url_builders_reuse_source_locale_path_and_query():
         == "https://careers.bcg.com/global/en/job/59145/bcg-x-global-product-marketing-manager"
     )
     assert build_phenom_job_url("https://jobs.example.com/de/de/search-results", "7", "") == "https://jobs.example.com/de/de/job/7"
+
+
+@pytest.mark.parametrize("swapped", [False, True])
+@pytest.mark.parametrize(
+    "shared",
+    [
+        {},
+        {"reqId": "R"},
+        {"jobSeqNo": "S"},
+        # Neither row says which opening a row with only the job id belongs to.
+        {"more_rows": [{"jobId": "7", "title": "Engineer", "location": "Unknown"}]},
+    ],
+    ids=["own-ids", "shared-requisition", "shared-sequence", "row-of-either-opening"],
+)
+def test_phenom_html_scope_and_term_of_different_openings_do_not_add_up(monkeypatch, tmp_path, shared, swapped):
+    """Both openings have job id 7: one has the term, the other the scope, and neither has both."""
+    more_rows = shared.get("more_rows", [])
+    ids = {key: value for key, value in shared.items() if key != "more_rows"}
+    rows = [
+        _job("7", "Engineer", "Security services", **{"jobSeqNo": "S1", "reqId": "R1", **ids}),
+        _job("7", "Engineer", "Payroll", location="Munich, Germany", **{"jobSeqNo": "S2", "reqId": "R2", **ids}),
+        *more_rows,
+    ]
+    FakeBoard(monkeypatch, lambda offset, attempt: _search_page(rows[::-1] if swapped else rows, total=2))
+
+    artifact = _run_with_track_rule(
+        monkeypatch, tmp_path, "security", "security", url=UNSCOPED_SOURCE_URL + "?keywords=Germany"
+    )
+
+    assert artifact["sources"][0]["candidates"] == []
+    assert artifact["sources"][0]["status"] == "complete"
+
+
+@pytest.mark.parametrize("ids", [("S1", "S2"), (None, None)], ids=["other-sequence", "only-another-title"])
+def test_phenom_html_other_opening_with_the_same_job_id_does_not_hide_an_omitted_match(monkeypatch, tmp_path, ids):
+    """The short board shows two openings with job id 7, and the term search returns only one of them."""
+    engineer, analyst = (
+        {"jobId": "7", "jobSeqNo": sequence, "reqId": sequence and f"R-{sequence}", "title": title}
+        for sequence, title in zip(ids, ["Security Engineer", "Security Analyst"])
+    )
+    FakeBoard(
+        monkeypatch,
+        lambda offset, attempt: _search_page([engineer, analyst, engineer], total=3),
+        {"security": [analyst]},
+    )
+
+    artifact = _run_with_track_rule(monkeypatch, tmp_path, "security", "security", url=UNSCOPED_SOURCE_URL)
+
+    source = artifact["sources"][0]
+    assert [candidate["title"] for candidate in source["candidates"]] == ["Security Engineer", "Security Analyst"]
+    assert source["limitations"] == ["Phenom term searches left out 1 matched roles the board listing showed"]
+    assert complete_source_ids(artifact, {"bcg-x"}) == set()
+    if ids[0]:
+        assert source["enumerated_jobs"] == 2
