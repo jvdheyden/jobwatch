@@ -14,7 +14,9 @@ always matched locally.
 Workday's bot protection may refuse requests with HTTP 429. The scan waits as
 long as the answer asks and tries the page again, then goes on with other pages.
 Failed pages are retried once after the rest of the scan and reported when still
-missing. A run of failures pauses the scan; it ends when a pause did not help or
+missing. A retry that shows fewer jobs than the answer it replaces does not end the
+listing: the later pages are read, and the gap is reported until it is accounted for.
+A run of failures pauses the scan; it ends when a pause did not help or
 the wait budget is used up. A listing whose answers stay unusable rests until that
 final retry, while the others go on. Term searches take turns page by page, so an
 early end still leaves every term's best-ranked results.
@@ -225,9 +227,12 @@ class WorkdayListing:
     total: int = 0
     pages: int = 0
     pending: list[int] = field(default_factory=lambda: [0])
+    queued: set[int] = field(default_factory=set)
     failed: list[int] = field(default_factory=list)
     retried: set[int] = field(default_factory=set)
-    rejected: dict[int, tuple[int, bool]] = field(default_factory=dict)
+    # What rejected answers showed: rows per offset, and the highest total they reported.
+    rejected: dict[int, int] = field(default_factory=dict)
+    rejected_total: int = 0
     unusable_in_a_row: int = 0
     ids: set[str] = field(default_factory=set)
     page_signatures: set[str] = field(default_factory=set)
@@ -242,31 +247,41 @@ class WorkdayListing:
 
     @property
     def incomplete(self) -> bool:
-        return bool(self.failed or self.pending) or len(self.ids) < self.total
+        return bool(self.failed or self.pending) or len(self.ids) < self.expected
+
+    @property
+    def expected(self) -> int:
+        """Jobs to account for. A retry can report fewer than the answer it replaces, which proves nothing."""
+        return max(self.total, self.rejected_total)
 
     @property
     def has_next_page(self) -> bool:
         """Whether to go on now; after a run of unusable pages the rest waits for the final retry."""
         return bool(self.pending) and self.unusable_in_a_row < WORKDAY_MAX_CONSECUTIVE_FAILURES
 
-    def mark_unusable(self, offset: int, error: str) -> None:
+    def reject(self, offset: int, error: str, rows: int, total: int) -> None:
+        """Leave an unusable page for a retry, and keep what it showed about the size of the listing."""
         self.unusable_in_a_row += 1
         self.mark_failed(offset, error)
+        self.rejected[offset] = max(rows, self.rejected.get(offset, 0))
+        self.rejected_total = max(total, self.rejected_total)
 
     def mark_failed(self, offset: int, error: str) -> None:
         self.failed.append(offset)
         self.error = error
 
-    def queue_pages_after(self, offset: int, total: int, full_page: bool) -> None:
-        """Queue every later page once the total is known, or just the next one after a full page without a total."""
+    def queue_pages_after(self, offset: int, total: int, rows: int) -> None:
+        """Queue every later page an answer reported, or else the next one after a full page."""
         if self.total:
             return
         self.total = total
-        next_offset = offset + WORKDAY_RESULTS_PAGE_SIZE
-        if total:
-            self.pending.extend(range(next_offset, total, WORKDAY_RESULTS_PAGE_SIZE))
-        elif full_page:
-            self.pending.append(next_offset)
+        offsets = list(range(offset + WORKDAY_RESULTS_PAGE_SIZE, self.expected, WORKDAY_RESULTS_PAGE_SIZE))
+        if not total and max(rows, self.rejected.get(offset, 0)) >= WORKDAY_RESULTS_PAGE_SIZE:
+            offsets.append(offset + WORKDAY_RESULTS_PAGE_SIZE)
+        for later in offsets:
+            if later not in self.queued:
+                self.queued.add(later)
+                self.pending.append(later)
 
 
 class WorkdayBoardScan:
@@ -320,7 +335,7 @@ class WorkdayBoardScan:
             self._request_page(listing, offset)
             if offset in listing.failed and offset in listing.rejected:
                 # The page stays failed, but the jobs it did show must not hide the pages after it.
-                listing.queue_pages_after(offset, *listing.rejected[offset])
+                listing.queue_pages_after(offset, 0, 0)
 
     def _request_page(self, listing: WorkdayListing, offset: int) -> None:
         listing.requested = True
@@ -384,44 +399,52 @@ class WorkdayBoardScan:
     def _read_page(self, listing: WorkdayListing, offset: int, response: object) -> None:
         answer = response if isinstance(response, dict) else {}
         postings, reported_total = answer.get("jobPostings"), answer.get("total")
+        total_is_valid = reported_total is None or (type(reported_total) is int and reported_total >= 0)
+        rows = len(postings) if isinstance(postings, list) else 0
+        # A total below the rows this very page shows is wrong, so it cannot mark the end of the list.
+        claimed_total = reported_total or 0 if total_is_valid else 0
+        if claimed_total < offset + rows:
+            claimed_total = 0
         if not isinstance(postings, list):
-            listing.mark_unusable(offset, "malformed listing response")
+            listing.reject(offset, "malformed listing response", rows, claimed_total)
             return
         readable = [posting for posting in postings if is_readable_workday_posting(posting)]
         has_new_jobs = any(workday_posting_id(posting) not in self.postings for posting in readable)
         for posting in readable:
             self._keep_posting(posting, listing.query)
         # Reject an unusable page before it changes the listing, so that a retry starts clean.
-        total_is_valid = reported_total is None or (type(reported_total) is int and reported_total >= 0)
-        full_page = len(postings) == WORKDAY_RESULTS_PAGE_SIZE
         if not all(is_complete_workday_posting(posting) for posting in postings):
-            listing.mark_unusable(offset, "page with unreadable job postings")
+            listing.reject(offset, "page with unreadable job postings", rows, claimed_total)
             if has_new_jobs:
                 # The listing still brings jobs, so go on with its next pages.
                 listing.unusable_in_a_row = 0
-            listing.rejected[offset] = (reported_total or 0 if total_is_valid else 0, full_page)
             return
         if not total_is_valid:
-            listing.mark_unusable(offset, "malformed listing response")
+            listing.reject(offset, "malformed listing response", rows, 0)
             return
         # Workday only reports the total on the first page.
-        total = listing.total or reported_total or 0
-        if not postings and offset < total:
-            listing.mark_unusable(offset, "empty page before the reported total")
+        total = listing.total or claimed_total
+        if not postings and offset < max(total, listing.expected):
+            listing.reject(offset, "empty page before the reported total", rows, total)
             return
-        if not postings and offset in listing.rejected:
+        if not postings and listing.rejected.get(offset):
             # The rejected answer held jobs, so this is not the end of the list.
-            listing.mark_unusable(offset, "page came back empty on retry")
+            listing.reject(offset, "page came back empty on retry", rows, total)
             return
         listing.valid_responses += 1
         listing.unusable_in_a_row = 0
         listing.total_missing = listing.total_missing or (reported_total is None and not total)
         if not postings:
             return
-        listing.queue_pages_after(offset, total, full_page)
+        listing.queue_pages_after(offset, total, rows)
         signature = ",".join(workday_posting_id(posting) for posting in postings)
         page_ids = {workday_posting_id(posting) for posting in postings}
-        nothing_new = not total and full_page and page_ids <= listing.ids
+        nothing_new = (
+            not total
+            and rows == WORKDAY_RESULTS_PAGE_SIZE
+            and offset + rows >= listing.expected
+            and page_ids <= listing.ids
+        )
         if signature in listing.page_signatures or nothing_new:
             # The host ignores the offset, so further pages would repeat too.
             listing.pending.clear()
@@ -433,6 +456,9 @@ class WorkdayBoardScan:
         listing.pages += 1
         self.pages += 1
         listing.ids |= page_ids
+        if rows < listing.rejected.get(offset, 0) and offset + listing.rejected[offset] > listing.expected:
+            # The rejected answer held more jobs, and the total cannot tell whether they were found elsewhere.
+            listing.mark_failed(offset, "page came back shorter on retry")
 
     def _keep_posting(self, posting: dict, query: str) -> None:
         """Keep each differing row of a job, since any of them can hold the matching text."""
@@ -448,7 +474,7 @@ def scan_workday_board(scan: WorkdayBoardScan, terms: list[str]) -> list[Workday
     if board.failed:
         scan.retry_failed(board)
     max_board_pages = min(WORKDAY_MAX_BOARD_PAGES, WORKDAY_BOARD_PAGES_PER_TERM * len(terms))
-    list_board = bool(board.ids) and 0 < board.total <= max_board_pages * WORKDAY_RESULTS_PAGE_SIZE
+    list_board = bool(board.ids) and board.total > 0 and board.expected <= max_board_pages * WORKDAY_RESULTS_PAGE_SIZE
     listings = [board] if list_board else [WorkdayListing(query=term) for term in terms]
     while any(listing.has_next_page for listing in listings) and not scan.stopped:
         for listing in listings:
@@ -486,9 +512,9 @@ def workday_listing_limitations(listings: list[WorkdayListing], stop_reason: str
     if unconfirmed:
         limitations.append(f"Workday reported no total for: {summarize_workday_terms(unconfirmed)}")
     short = [
-        f"'{listing.label}' {len(listing.ids)} of {listing.total} jobs"
+        f"'{listing.label}' {len(listing.ids)} of {listing.expected} jobs"
         for listing in listings
-        if len(listing.ids) < listing.total
+        if len(listing.ids) < listing.expected
     ]
     if short:
         limitations.append(f"Workday search enumerated only part of the results: {summarize_workday_terms(short)}")
@@ -602,7 +628,7 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
         status=("partial" if covered else "failed") if limitations else "complete",
         listing_pages_scanned=scan.pages,
         search_terms_tried=tried_terms,
-        result_pages_scanned=", ".join(f"{listing.label}={listing.pages}p/{listing.total}" for listing in listings) or "none",
+        result_pages_scanned=", ".join(f"{listing.label}={listing.pages}p/{listing.expected}" for listing in listings) or "none",
         direct_job_pages_opened=direct_job_pages_opened,
         enumerated_jobs=len(postings),
         matched_jobs=len(candidates_by_url),

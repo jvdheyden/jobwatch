@@ -1021,3 +1021,147 @@ def test_page_with_an_invalid_total_is_partial_and_keeps_its_matches(monkeypatch
     assert coverage.status == "partial"
     error = "page with unreadable job postings" if None in rows else "malformed listing response"
     assert coverage.limitations == [f"Errored terms: security engineer ({error})"]
+
+
+# What a first page can say before its retry contradicts it: 19 jobs without a match, and no word of the later pages.
+SHORT_RETRY = {"total": 0, "jobPostings": _jobs(*range(19))}
+
+
+@pytest.mark.parametrize(
+    ("first", "retry"),
+    [
+        ({"total": 60, "jobPostings": [*_jobs(*range(19)), {}]}, SHORT_RETRY),
+        ({"total": 60, "jobPostings": []}, SHORT_RETRY),
+        ({"total": 60, "jobPostings": []}, {"total": 0, "jobPostings": []}),
+        ({"total": 60, "jobPostings": None}, SHORT_RETRY),
+        ({"total": 60, "jobPostings": None}, {"total": 0, "jobPostings": []}),
+        ({"total": "60", "jobPostings": _jobs(*range(20))}, SHORT_RETRY),
+        ({"total": 0, "jobPostings": [*_jobs(*range(19)), {}]}, SHORT_RETRY),
+        ({"total": 60, "jobPostings": [*_jobs(*range(19)), {}]}, {"total": 19, "jobPostings": _jobs(*range(19))}),
+        ({"total": 60, "jobPostings": [*_jobs(*range(19)), {}]}, {"total": None, "jobPostings": _jobs(*range(19))}),
+        ({"total": 0, "jobPostings": [*_jobs(*range(19)), {}]}, {"total": None, "jobPostings": _jobs(*range(19))}),
+        ({"total": 60, "jobPostings": [*_jobs(*range(19)), {}]}, {"total": 0, "jobPostings": [None]}),
+    ],
+    ids=[
+        "bad_row", "empty", "empty_twice", "no_job_list", "no_job_list_then_empty", "text_total", "full_page_without_total",
+        "smaller_total", "missing_total", "full_page_then_missing_total", "second_bad_row",
+    ],
+)
+def test_retry_that_shows_less_does_not_hide_the_pages_after_it(monkeypatch, first, retry):
+    later = {20: [MATCH, *_jobs(*range(21, 40))], 40: _jobs(*range(40, 60))}
+
+    def answer(term, offset, attempt):
+        if offset:
+            return {"jobPostings": later.get(offset, [])}
+        return first if attempt == 1 else retry
+
+    coverage, requests, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert [offset for _, offset in requests] in ([0, 0, 20, 40], [0, 0, 20, 40, 60])
+    assert coverage.status == "partial"
+    assert not _advances_last_checked(coverage)
+
+
+def test_total_of_a_rejected_page_still_counts_when_a_later_page_is_short(monkeypatch):
+    pages = {0: _jobs(*range(20)), 20: _jobs(*range(20, 39)), 40: [*_jobs(*range(40, 59)), MATCH]}
+
+    def answer(term, offset, attempt):
+        if not offset and attempt == 1:
+            return {"total": 60, "jobPostings": [None, *pages[0][1:]]}
+        return {"jobPostings": pages.get(offset, [])}
+
+    coverage, _, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.status == "partial"
+    assert coverage.limitations == [
+        "Workday search enumerated only part of the results: 'security engineer' 59 of 60 jobs"
+    ]
+
+
+def test_pages_that_account_for_a_rejected_total_complete_the_search(monkeypatch):
+    jobs = [*_jobs(*range(59)), MATCH]
+
+    def answer(term, offset, attempt):
+        if not offset and attempt == 1:
+            return {"total": 60, "jobPostings": [None, *jobs[1:20]]}
+        return {"jobPostings": jobs[offset : offset + 20]}
+
+    coverage, requests, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert [offset for _, offset in requests] == [0, 0, 20, 40, 60]
+    assert coverage.status == "complete"
+
+
+def test_reordered_page_after_a_rejected_total_does_not_hide_later_pages(monkeypatch):
+    pages = {0: _jobs(*range(20)), 20: _jobs(*reversed(range(20))), 40: [*_jobs(*range(40, 59)), MATCH]}
+
+    def answer(term, offset, attempt):
+        if not offset and attempt == 1:
+            return {"total": 60, "jobPostings": [None, *pages[0][1:]]}
+        return {"jobPostings": pages.get(offset, [])}
+
+    coverage, _, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.status == "partial"
+
+
+@pytest.mark.parametrize("bad_answer", [{"error": "x"}, {"total": None, "jobPostings": None}], ids=["error", "null_total"])
+def test_page_that_answers_properly_after_one_without_a_job_list_can_be_the_end(monkeypatch, bad_answer):
+    def answer(term, offset, attempt):
+        return bad_answer if attempt == 1 else {"jobPostings": []}
+
+    coverage, requests, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert [offset for _, offset in requests] == [0, 0]
+    assert coverage.status == "complete"
+
+
+def test_large_total_of_a_rejected_board_page_does_not_list_the_board_whole(monkeypatch):
+    """The board first claims 2000 jobs, then 19; listing it whole would take 100 requests."""
+    requests: list[tuple[str, int]] = []
+
+    def post(url, payload, timeout_seconds, headers=None, **kwargs):
+        key = (payload["searchText"], payload["offset"])
+        requests.append(key)
+        if key[0]:
+            return {"total": 1, "jobPostings": [MATCH]}
+        if requests.count(key) == 1:
+            return {"total": 2000, "jobPostings": [*_jobs(*range(19)), None]}
+        return {"total": 19, "jobPostings": _jobs(*range(19))}
+
+    monkeypatch.setattr(http, "post_json", post)
+    monkeypatch.setattr(http, "fetch_json", lambda *a, **k: DETAIL)
+
+    coverage = discover_source(SOURCE, ["security engineer"], 5)
+
+    assert requests == [("", 0), ("", 0), ("security engineer", 0)]
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.status == "complete"
+
+
+def test_total_below_the_rows_of_its_own_page_does_not_end_the_listing(monkeypatch):
+    jobs = [*_jobs(*range(59)), MATCH]
+
+    def answer(term, offset, attempt):
+        if offset == 20 and attempt == 1:
+            return {"jobPostings": None}
+        return {"total": 20 if offset == 20 else 0, "jobPostings": jobs[offset : offset + 20]}
+
+    coverage, _, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.enumerated_jobs == 60
+
+
+def test_empty_answer_without_a_total_is_partial_and_not_a_crash(monkeypatch):
+    coverage, requests, _ = _discover_terms(
+        monkeypatch, lambda term, offset, attempt: {"total": None, "jobPostings": []}, ["security engineer"]
+    )
+
+    assert requests == [("security engineer", 0)]
+    assert coverage.status == "partial"
+    assert coverage.limitations == ["Workday reported no total for: security engineer"]
