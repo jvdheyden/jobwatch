@@ -169,6 +169,10 @@ def enrich_candidate_descriptions(
     recorded separately so coverage truncation stays visible.
     """
 
+    if coverage.discovery_mode == "phenom_html":
+        # The provider opens these pages itself, within one time limit for its whole scan.
+        return
+
     import time
 
     from discover import helpers, http
