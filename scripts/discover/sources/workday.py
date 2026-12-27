@@ -291,7 +291,8 @@ class WorkdayBoardScan:
         self.endpoint = endpoint
         self.source_url = source_url
         self.timeout_seconds = timeout_seconds
-        self.postings: dict[str, list[tuple[dict, str]]] = {}
+        self.postings: dict[str, list[dict]] = {}
+        self.searches: dict[str, set[str]] = {}
         self.pages = 0
         self.consecutive_failures = 0
         self.paused_since_success = False
@@ -465,8 +466,10 @@ class WorkdayBoardScan:
     def _keep_posting(self, posting: dict, query: str) -> None:
         """Keep each differing row of a job, since any of them can hold the matching text."""
         rows = self.postings.setdefault(workday_posting_id(posting), [])
-        if all(posting != row for row, _ in rows):
-            rows.append((posting, query))
+        if posting not in rows:
+            rows.append(posting)
+        if query:
+            self.searches.setdefault(workday_posting_id(posting), set()).add(query)
 
 
 def scan_workday_board(scan: WorkdayBoardScan, terms: list[str]) -> list[WorkdayListing]:
@@ -523,23 +526,25 @@ def workday_listing_limitations(listings: list[WorkdayListing], stop_reason: str
     return limitations
 
 
-def merge_corrected_workday_rows(
-    postings: dict[str, list[tuple[dict, str]]],
-) -> dict[str, list[tuple[dict, str]]]:
+def merge_corrected_workday_rows(postings: dict[str, list[dict]]) -> dict[str, list[dict]]:
     """Drop a row without a path that a complete row repeats in full, and fill in a title another row of the job has."""
-    complete = [row for row, _ in chain.from_iterable(postings.values()) if is_complete_workday_posting(row)]
+    complete = [row for row in chain.from_iterable(postings.values()) if is_complete_workday_posting(row)]
     titles = {workday_text(row, "externalPath"): row["title"] for row in complete}
-    merged: dict[str, list[tuple[dict, str]]] = {}
+    merged: dict[str, list[dict]] = {}
     for posting_id, rows in postings.items():
-        for row, query in rows:
+        for row in rows:
             if not workday_text(row, "externalPath"):
                 known = {key: value for key, value in row.items() if value and key != "externalPath"}
                 if any(known.items() <= other.items() for other in complete):
                     continue
             elif not workday_text(row, "title"):
                 row = row | {"title": titles.get(posting_id)}
-            merged.setdefault(posting_id, []).append((row, query))
+            merged.setdefault(posting_id, []).append(row)
     return merged
+
+
+def quote_workday_terms(terms: list[str]) -> str:
+    return ", ".join(f"'{term}'" for term in terms)
 
 
 def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
@@ -559,7 +564,7 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
     postings = merge_corrected_workday_rows(scan.postings)
     candidates_by_url: dict[str, Candidate] = {}
     external_paths_by_url: dict[str, str] = {}
-    for posting, query in chain.from_iterable(postings.values()):
+    for posting in chain.from_iterable(postings.values()):
         external_path = workday_text(posting, "externalPath")
         title = workday_text(posting, "title") or "unknown"
         absolute_url = build_workday_job_url(source.url, external_path)
@@ -586,11 +591,14 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
                 source_url=source.url,
                 location=location,
                 matched_terms=matched_terms,
-                notes="Enumerated through Workday jobs API" + (f" for '{query}'" if query else ""),
             ),
         )
         if external_path and absolute_url not in external_paths_by_url:
             external_paths_by_url[absolute_url] = external_path
+
+    # Track match rules read the notes and not the matched terms, so the notes name what each job showed.
+    for candidate in candidates_by_url.values():
+        candidate.notes = f"Enumerated through Workday jobs API for {quote_workday_terms(candidate.matched_terms)}"
 
     direct_job_pages_opened = 0
     for candidate_url, external_path in external_paths_by_url.items():
@@ -609,12 +617,22 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
             continue
         sections = extract_workday_detail_sections(job_description_html)
         detail_parts = build_workday_detail_note_parts(sections)
-        if detail_parts:
-            candidate.notes = "; ".join(part for part in [candidate.notes, *detail_parts] if part)
-        helpers.set_candidate_description(candidate, helpers.visible_text_from_html(job_description_html))
+        description = helpers.visible_text_from_html(job_description_html)
+        described_terms = sorted(set(helpers.match_terms(description, terms)) - set(candidate.matched_terms))
+        if described_terms:
+            detail_parts.insert(0, f"Vacancy text names {quote_workday_terms(described_terms)}")
+        candidate.notes = "; ".join([candidate.notes, *detail_parts])
+        helpers.set_candidate_description(candidate, description)
         job_id = posting_info.get("jobReqId")
         if isinstance(job_id, str):
             candidate.posting_id = job_id
+
+    for candidate_url, external_path in external_paths_by_url.items():
+        candidate = candidates_by_url[candidate_url]
+        searches = sorted(scan.searches.get(external_path, set()) - set(candidate.matched_terms))
+        if searches and not candidate.description:
+            # Workday also searches the vacancy text, which is unread here and could name these terms.
+            candidate.notes += f"; Vacancy text not read, returned by the searches for {quote_workday_terms(searches)}"
 
     covered = bool(candidates_by_url) or any(listing.valid_responses for listing in listings)
     # A whole-board listing covers every term, since terms are matched locally.

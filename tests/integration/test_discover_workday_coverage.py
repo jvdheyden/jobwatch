@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from email.message import Message
 from pathlib import Path
 from urllib.error import HTTPError
 
 import pytest
 
-from discover import http
+from discover import http, runner
 from discover.core import SourceConfig, discover_source
 from discover.sources import workday
+from discover.track_filters import filter_coverage_for_track
 from update_source_state import complete_source_ids
 
 
@@ -1338,3 +1339,93 @@ def test_page_that_repeats_past_a_low_total_is_partial(monkeypatch, reorder):
     coverage, _, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
 
     assert coverage.status == "partial"
+
+
+def _describe(text: str) -> Callable[..., dict]:
+    return lambda *a, **k: {"jobPostingInfo": {"jobDescription": text}}
+
+
+def _run_with_track_rule(
+    monkeypatch, tmp_path, post, terms: list[str], keep: list[str], *, detail=_describe("Join the team.")
+) -> dict:
+    """Run discovery for a track that keeps only candidates whose text mentions one of ``keep``."""
+    rule = {"id": "keep", "source_ids": ["example"], "keep_if_any_text_term": keep}
+    (tmp_path / "demo").mkdir()
+    (tmp_path / "demo" / "match_rules.json").write_text(
+        json.dumps({"schema_version": 1, "track": "demo", "rules": [rule]})
+    )
+    monkeypatch.setattr(http, "post_json", post)
+    monkeypatch.setattr(http, "fetch_json", detail)
+    output = tmp_path / "artifact.json"
+    runner.main(
+        ["--track", "demo", "--today", "2026-12-27", "--output", str(output)],
+        load_track_config_func=lambda track: ([replace(SOURCE, source_id="example")], terms, {}),
+        filter_coverage_func=lambda track, coverage: filter_coverage_for_track(track, coverage, tmp_path),
+    )
+    return json.loads(output.read_text())
+
+
+@pytest.mark.parametrize("terms", [["engineering"], ["privacy", "engineering"]], ids=["one_term", "later_term"])
+def test_match_in_the_bullet_fields_reaches_the_track_rules(monkeypatch, tmp_path, terms):
+    """Only the bullet fields say engineering, and a track rule reads none of them."""
+    answer = json.loads((FIXTURES / "response.json").read_text())
+
+    artifact = _run_with_track_rule(monkeypatch, tmp_path, lambda *a, **k: answer, terms, ["engineering"])
+
+    assert [job["url"] for job in artifact["sources"][0]["candidates"]] == [f"{SOURCE.url}/job/123"]
+    assert complete_source_ids(artifact, {"example"}) == {"example"}
+
+
+@pytest.mark.parametrize("keep", ["san diego", "team leader"])
+def test_track_rules_see_every_matching_term_of_a_job_on_a_large_board(monkeypatch, tmp_path, keep):
+    """The unfiltered first page and both term searches return the same row, and only its bullet names the place."""
+    board = FakeBoard(200)
+    board.jobs[0] = {"title": "Full Time Team Leader", "externalPath": "/job/leader", "bulletFields": ["San Diego"]}
+
+    artifact = _run_with_track_rule(monkeypatch, tmp_path, board.post, ["team leader", "san diego"], [keep])
+
+    assert {query for query, _ in board.requests} == {"", "team leader", "san diego"}
+    candidates = artifact["sources"][0]["candidates"]
+    assert [(job["title"], job["matched_terms"]) for job in candidates] == [
+        ("Full Time Team Leader", ["san diego", "team leader"])
+    ]
+
+
+def test_track_rules_do_not_keep_a_job_for_a_term_it_does_not_show(monkeypatch, tmp_path):
+    """Every search returns the whole board, so being returned for a term says nothing about the job."""
+    board = FakeBoard(200)
+
+    artifact = _run_with_track_rule(
+        monkeypatch, tmp_path, board.post, ["cryptography", "security engineer"], ["cryptography"]
+    )
+
+    assert artifact["sources"][0]["candidates"] == []
+
+
+def test_track_rules_see_a_term_that_only_the_vacancy_text_names(monkeypatch, tmp_path):
+    """Workday also searches the vacancy text, so a search can find a job for a term its listing row does not show."""
+    board = FakeBoard(100)
+
+    artifact = _run_with_track_rule(
+        monkeypatch, tmp_path, board.post, TERMS, ["cryptography"], detail=_describe("<p>Build cryptography tools.</p>")
+    )
+
+    candidates = artifact["sources"][0]["candidates"]
+    assert [(job["title"], job["matched_terms"]) for job in candidates] == [
+        ("Security Engineer, Platform", ["security engineer"])
+    ]
+    assert "privacy" not in candidates[0]["notes"]
+
+
+@pytest.mark.parametrize(("size", "kept"), [(200, ["Security Engineer, Platform"]), (100, [])], ids=["searched", "listed"])
+def test_search_that_returned_a_job_counts_while_its_vacancy_text_is_refused(monkeypatch, tmp_path, size, kept):
+    """Only the refused vacancy text could tell why the search returned the job. A listed board has no searches."""
+    refused = lambda *a, **k: (_ for _ in ()).throw(_refusal())
+    monkeypatch.setattr(http, "fetch_text", refused)
+
+    artifact = _run_with_track_rule(
+        monkeypatch, tmp_path, FakeBoard(size).post, ["cryptography", "security engineer"], ["cryptography"], detail=refused
+    )
+
+    assert [job["title"] for job in artifact["sources"][0]["candidates"]] == kept
+    assert complete_source_ids(artifact, {"example"}) == set()
