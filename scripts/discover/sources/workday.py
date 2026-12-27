@@ -20,6 +20,9 @@ A run of failures pauses the scan; it ends when a pause did not help or
 the wait budget is used up. A listing whose answers stay unusable rests until that
 final retry, while the others go on. Term searches take turns page by page, so an
 early end still leaves every term's best-ranked results.
+These waits and stops cover the listing searches only. The pages of the jobs that were
+matched are still requested, so that a refused search does not also cost their
+descriptions.
 """
 
 from __future__ import annotations
