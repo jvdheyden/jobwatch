@@ -1243,14 +1243,15 @@ def test_phenom_html_empty_detail_page_is_read_again(monkeypatch, tmp_path, reco
         page = board.fetch(url, timeout_seconds)
         if "/job/" not in url:
             return page
-        return _detail_page("<p>Lead the roadmap.</p>") if recovers and len(board.details) == 2 else ""
+        return _detail_page("<p>Lead security.</p>") if recovers and len(board.details) == 2 else ""
 
     monkeypatch.setattr(http, "fetch_text", fetch)
 
-    artifact = _run_with_track_rule(monkeypatch, tmp_path, "product lead", "product lead", url=SCOPED_SOURCE_URL)
+    keep = "security" if recovers else "product lead"
+    artifact = _run_with_track_rule(monkeypatch, tmp_path, keep, "product lead", "security", url=SCOPED_SOURCE_URL)
 
     source = artifact["sources"][0]
-    assert [candidate["description"] for candidate in source["candidates"]] == ["Lead the roadmap." if recovers else ""]
+    assert [candidate["description"] for candidate in source["candidates"]] == ["Lead security." if recovers else ""]
     assert len(board.details) == 2
     assert complete_source_ids(artifact, {"bcg-x"}) == ({"bcg-x"} if recovers else set())
     assert source["limitations"] == ([] if recovers else ["Phenom detail page errored for 1 of 1 matched roles"])
@@ -1273,3 +1274,38 @@ def test_phenom_html_track_rules_see_a_term_that_only_the_description_names(monk
         ("Product Lead", ["product lead"])
     ]
     assert "founder" not in candidates[0]["notes"]
+
+
+def test_phenom_html_detail_page_whose_embedded_description_is_only_markup_shows_its_text(monkeypatch):
+    board = FakeBoard(monkeypatch, [LEAD])
+    page = "<h1>Product Lead</h1>" + _detail_page("<p>&nbsp;</p>")
+    monkeypatch.setattr(http, "fetch_text", lambda url, timeout: page if "/job/" in url else board.fetch(url, timeout))
+
+    coverage = board.scan("product lead")
+
+    assert coverage.status == "complete"
+    assert "Product Lead" in coverage.candidates[0].description
+
+
+def test_phenom_html_job_that_never_shows_a_title_is_still_a_lead(monkeypatch):
+    """The term search returns it untitled as well, which can be the job the board showed."""
+    untitled = {**LEAD, "title": ""}
+    listing = lambda offset, attempt: _search_page([untitled], total=1)
+    board = FakeBoard(monkeypatch, listing, {"BCG X roadmap": listing})
+
+    coverage = board.scan("roadmap")
+
+    assert [(candidate.title, candidate.posting_id) for candidate in coverage.candidates] == [("unknown", "7")]
+    assert coverage.status == "partial"
+
+
+def test_phenom_html_untitled_search_result_is_not_an_omitted_match(monkeypatch):
+    board = FakeBoard(
+        monkeypatch,
+        lambda offset, attempt: _search_page([LEAD, _other(1), _other(1)], total=3),
+        {"BCG X product lead": lambda offset, attempt: _search_page([{**LEAD, "title": ""}], total=1)},
+    )
+
+    coverage = board.scan("product lead")
+
+    assert not any("left out" in limitation for limitation in coverage.limitations)

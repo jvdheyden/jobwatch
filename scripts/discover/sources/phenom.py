@@ -35,7 +35,8 @@ Behaviour:
   share an identifier and no identifier contradicts another.
 - Opens matched job detail pages and stores the embedded ``jobDetail``
   description, bounded through ``helpers.set_candidate_description``. Pages that
-  fail or hold no text are tried once more after the others.
+  fail or hold no text are tried once more after the others. Configured terms that
+  only the description names are added to the notes, which track match rules read.
 - Starts to fetch no page later than ``PHENOM_SCAN_SECONDS`` into the scan, which is
   why the shared description step leaves this mode alone. A fetch that started in
   time can end later, as the HTTP helper tries a page up to three times. Matched
@@ -206,10 +207,8 @@ def phenom_detail_description(html: str) -> str:
     job = None
     if isinstance(ddo, dict):
         job = ((ddo.get("jobDetail") or {}).get("data") or {}).get("job")
-    description = helpers.join_text(job.get("description")) if isinstance(job, dict) else ""
-    if description.strip():
-        return helpers.strip_html_fragment(description)
-    return helpers.visible_text_from_html(html or "")
+    description = helpers.strip_html_fragment(helpers.join_text(job.get("description"))) if isinstance(job, dict) else ""
+    return description or helpers.visible_text_from_html(html or "")
 
 
 def open_phenom_detail_page(candidate: Candidate, terms: list[str], timeout_seconds: int) -> bool:
@@ -357,11 +356,6 @@ class PhenomOpenings:
             if len(shown) == 1 and "" not in shown:
                 return shown.pop()
         return ids[0]
-
-    def count(self) -> int:
-        """Return how many openings the rows show. An ambiguous row can show one that is counted already."""
-        settled = {opening for ids, opening in self.opening.items() if ids not in self.ambiguous}
-        return max(len(settled), count_phenom_jobs(set(self.opening)))
 
     def missing(self, rows: set[PhenomRow], found: set[PhenomRow]) -> int:
         """Return how many of the openings in ``rows`` are not in ``found``. Titles tell apart what the ids do not."""
@@ -666,7 +660,7 @@ def discover_phenom_html(source: SourceConfig, terms: list[str], timeout_seconds
             [board.summary(board_label), *(search.summary(search.keywords) for search in searches)]
         ),
         direct_job_pages_opened=direct_job_pages_opened,
-        enumerated_jobs=openings.count(),
+        enumerated_jobs=count_phenom_jobs(set(matches.rows)),
         matched_jobs=len(candidates_by_url),
         limitations=limitations,
         candidates=list(candidates_by_url.values()),
