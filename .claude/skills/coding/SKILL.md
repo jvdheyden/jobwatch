@@ -110,11 +110,11 @@ Progress tracking rules:
 - Implement each non-trivial feature or fix in a dedicated worktree and branch based on the latest upstream master.
 - After implementation and verification, commit, push, and open a PR. Include the rationale, implementation summary, verification results, and remaining limitations in the PR description.
 - After pushing the changes, perform the following steps in order: 
-1. Verify that the remote PR head matches the local commit. 
-2. Delegate an independent review to a fresh-context subagent (fork_turns="none"), explicitly selecting the strongest available model with very high reasoning effort. 
-3. Explicitly instruct the reviewer to use the reviewing skill, review the published PR head, publish its findings and verdict on GitHub, and return the published review URL and reviewed SHA. 
-4. Independently verify through GitHub that the review was published against the current PR head. 
-5. Address justified blockers and repeat the review cycle after pushing revisions, subject to the existing revision limit. Stop after approval, three revision rounds, or when further progress requires human input.
+  1. Verify that the remote PR head matches the local commit. 
+  2. Delegate an independent review to a fresh-context subagent (fork_turns="none"), explicitly selecting the strongest available model with very high reasoning effort. 
+  3. Explicitly instruct the reviewer to use the reviewing skill, review the published PR head, publish its findings and verdict on GitHub, and return the published review URL and reviewed SHA. 
+  4. Independently verify through GitHub that the review was published against the current PR head. 
+  5. Address justified blockers and repeat the review cycle after pushing revisions, subject to the existing revision limit. Stop after approval, three revision rounds, or when further progress requires human input.
 - When addressing an existing PR, fetch its remote branch and create a dedicated worktree, reusing an existing one if available.
 - After completing the review cycle, verify that all changes have been published before safely removing the worktree and local branch. Preserve valuable local data.
 - Retain the remote branch until the PR is merged.
