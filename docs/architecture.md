@@ -161,9 +161,13 @@ When a fresh, validated review input has zero queued candidates, the runner
 writes the run-bound receipt and, when needed, an initial digest from the
 discovery coverage. A valid same-day digest stays in place. When a prepared
 review needs an agent, it runs `find-jobs` and `rank-jobs` in the same session and writes [review
-decisions](scheduled_review_decisions.md). Python adds listing evidence and
-source coverage and stages any digest and receipt for commit. Manual runs through
-`run_track.sh` use the same policy.
+decisions](scheduled_review_decisions.md). The agent can check the decisions
+with the read-only `check-decisions` command and correct a format error once
+in the same session. After the agent succeeds, the runner independently
+validates and assembles the decisions, even if the agent skipped the check.
+Python joins listing evidence and source coverage, stages the artifacts, then
+validates them at commit before installing a digest or recording acknowledgments.
+Manual runs through `run_track.sh` use the same policy.
 
 ```mermaid
 sequenceDiagram
@@ -187,6 +191,7 @@ sequenceDiagram
   else Prepared review needs an agent
     Track->>Agent: invoke with track instructions and prepared review
     Agent->>Agent: find-jobs and rank-jobs
+    Agent->>Agent: check decisions and correct once if needed
     Agent-->>Track: run-bound decisions JSON
     Track->>Track: validate decisions and stage receipt and any draft
   else Discovery fallback

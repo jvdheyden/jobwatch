@@ -31,7 +31,7 @@ def workflow(tmp_path, repo_root, run_cmd):
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    root = tmp_path / 'root'
+    root = tmp_path / 'repo with spaces'
     shutil.copytree(repo_root / 'scripts', root / 'scripts', ignore=shutil.ignore_patterns('__pycache__', 'local'))
     (root / '.venv').symlink_to(repo_root / '.venv', target_is_directory=True)
     track = root / 'tracks/demo'
@@ -75,19 +75,28 @@ def latest_prepared_review(root):
 @pytest.mark.parametrize('provider', ['codex', 'claude', 'gemini'])
 def test_track_runs_real_postprocessing_and_delivery(workflow, provider):
     root, board, run = workflow
-    result, log = run(provider=provider)
+    board['descriptions']['/jobs/1'] = 'Build cryptography libraries in Rust. Two office days per week.'
+    result, log = run(provider=provider, behavior='correct_format')
     assert result.returncode == 0, log
+    assert 'Synthetic agent corrected decisions and passed the check.' in log
     assert (root / 'agent-invocations.txt').read_text().splitlines() == ['2030-01-15']
     assert len(list((root / 'artifacts/reviews/demo').glob('*.decisions.json'))) == 1
+    assert len(list((root / 'artifacts/reviews/demo').glob('*.receipt.json'))) == 1
     discovery = read(root, 'artifacts/discovery/demo/2030-01-15.json')
     assert [c['title'] for c in discovery['sources'][0]['candidates']] == ['Cryptography Engineer 1', 'Cryptography Engineer 2']
     assert discovery['sources'][0]['candidates'][0]['description']
     assert len(read(root, 'tracks/demo/seen_jobs.json')['jobs']) == 2
     assert read(root, 'tracks/demo/source_state.json')['sources']['local']['last_checked'] == '2030-01-15'
     assert len(read(root, 'shared/ranked_jobs/demo.json')['jobs']) == 2
-    assert read(root, 'artifacts/digests/demo/latest.json') == read(root, 'artifacts/digests/demo/2030-01-15.json')
+    published = read(root, 'artifacts/digests/demo/2030-01-15.json')
+    assert read(root, 'artifacts/digests/demo/latest.json') == published
+    [initial] = published['runs']
+    first, second = initial['top_matches']
+    assert first['remote'] == 'hybrid'
+    assert first['fit_score'] == second['fit_score'] == 8.4
     digest = (root / 'tracks/demo/digests/2030-01-15.md').read_text()
     assert 'Cryptography Engineer 2' in digest
+    assert 'Work arrangement evidence: Two office days per week.' in digest
     assert (root / 'graph/pages/Demo Job Digest 2030-01-15.md').read_text() == digest
     assert 'Demo Job Digest 2030-01-15' in (root / 'graph/journals/2030_01_15.md').read_text()
 
@@ -170,6 +179,7 @@ def test_no_sources_due_and_empty_delivery_retry_skip_the_agent(workflow):
 @pytest.mark.parametrize('behavior', [
     'malformed', 'invalid_schema', 'missing', 'failure', 'timeout', 'wrong_run', 'unknown_id', 'inject_history',
     'duplicate_top_matches', 'duplicate_batch_key',
+    'bad_format_unchecked', 'bad_format_unresolved',
 ])
 def test_unsuccessful_agent_output_cannot_advance_state_or_deliver(workflow, behavior):
     root, board, run = workflow
@@ -178,15 +188,23 @@ def test_unsuccessful_agent_output_cannot_advance_state_or_deliver(workflow, beh
     if behavior == 'timeout':
         assert (root / 'agent-child-started').exists(), log
         assert result.returncode == 124, log
+    elif behavior == 'bad_format_unchecked':
+        assert "top_matches[0]: unexpected 'evidence'" in log
+    elif behavior == 'bad_format_unresolved':
+        assert 'Synthetic agent checked once more and found an unresolved error.' in log
+        assert 'top_matches[1].remote_override: expected an object' in log
+    assert (root / 'agent-invocations.txt').read_text().splitlines() == ['2030-01-15']
     assert not (root / 'tracks/demo/source_state.json').exists(), log
     assert not (root / 'tracks/demo/seen_jobs.json').exists()
     assert not (root / 'tracks/demo/candidate_review_history.json').exists()
+    assert not (root / 'shared/ranked_jobs/demo.json').exists()
     assert not (root / 'artifacts/digests/demo/2030-01-15.json').exists()
     assert not (root / 'graph/pages').exists()
     assert not list((root / 'artifacts/reviews/demo').glob('*.receipt.json'))
     assert not list((root / 'artifacts/reviews/demo').glob('*.digest.json'))
     result, log = run(deliver=False)
     assert result.returncode == 0, log
+    assert (root / 'agent-invocations.txt').read_text().splitlines() == ['2030-01-15', '2030-01-15']
     assert [c['title'] for c in review_input(root)['sources'][0]['candidates']] == [
         'Cryptography Engineer 1', 'Cryptography Engineer 2',
     ]

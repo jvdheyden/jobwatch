@@ -163,35 +163,36 @@ def prepare(root: Path, track: str, date: str, discovery_path: Path, *, after: P
     return run_id, sha256(review_path.read_bytes()).hexdigest()
 
 
-def receipt_ids(batch: dict, field: str, available: dict) -> set[str]:
+def receipt_ids(batch: dict, field: str, available: dict, label: str) -> set[str]:
     ids = batch.get(field, [])
     if not isinstance(ids, list) or any(not isinstance(cid, str) or cid not in available for cid in ids):
-        raise ValueError(f"Invalid or unknown candidate ID in {field}")
+        raise ValueError(f"{label}.{field}: expected an array of candidate IDs from this source")
     if len(ids) != len(set(ids)):
-        raise ValueError(f"Duplicate candidate ID in {field}")
+        raise ValueError(f"{label}.{field}: duplicate candidate ID")
     return set(ids)
 
 
 def review_batch_members(review: dict, batches: list):
     sources = {source["source_id"]: source for source in review["sources"]}
-    for batch in batches:
+    for index, batch in enumerate(batches):
+        label = f"batches[{index}]"
         if (not isinstance(batch, dict) or not isinstance(batch.get("source_id"), str)
                 or type(batch.get("complete")) is not bool
                 or set(batch) - {"source_id", "complete", "reviewed", "deferred"}):
-            raise ValueError("Invalid candidate review batch fields")
+            raise ValueError(f"{label}: expected a source_id string, complete boolean and optional reviewed/deferred arrays")
         source = sources.pop(batch["source_id"], None)
         if source is None:
-            raise ValueError("Unknown or duplicate source in the review receipt")
+            raise ValueError(f"{label}.source_id: expected a unique source ID from this review")
         available = {candidate["candidate_id"]: candidate for candidate in source["candidates"]}
-        deferred = receipt_ids(batch, "deferred", available)
+        deferred = receipt_ids(batch, "deferred", available, label)
         if batch["complete"]:
             if "reviewed" in batch:
-                raise ValueError("Complete batches must omit the reviewed list")
+                raise ValueError(f"{label}: omit reviewed when complete is true")
             reviewed = available.keys() - deferred
         else:
-            reviewed = receipt_ids(batch, "reviewed", available)
+            reviewed = receipt_ids(batch, "reviewed", available, label)
             if deferred & reviewed:
-                raise ValueError("A candidate cannot be both reviewed and deferred")
+                raise ValueError(f"{label}: reviewed and deferred must contain distinct IDs")
 
         yield batch["source_id"], available, reviewed, deferred
 
@@ -279,9 +280,25 @@ def decision_object(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
-def decision_fields(value: dict, field: str, required: set[str], optional=()) -> None:
-    if not isinstance(value, dict) or required - value.keys() or value.keys() - (required | set(optional)):
-        raise ValueError(f"Invalid fields in {field}")
+def decision_fields(value, field: str, required: set[str], optional=(), *, hint="") -> None:
+    optional = set(optional)
+    if isinstance(value, dict):
+        missing = required - value.keys()
+        extra = value.keys() - (required | optional)
+        if not (missing or extra):
+            return
+        problems = []
+        if missing:
+            problems.append(f"missing {', '.join(sorted(missing))}")
+        if extra:
+            problems.append(f"unexpected {', '.join(map(repr, sorted(extra)))}")
+        problem = ". ".join(problems)
+    else:
+        problem = "expected an object"
+    expected = f"Required keys: {', '.join(sorted(required))}."
+    if optional:
+        expected += f" Optional keys: {', '.join(sorted(optional))}."
+    raise ValueError(f"{field}: {problem}. {expected}{hint}")
 
 
 def decision_array(value, field: str) -> list:
@@ -303,14 +320,15 @@ def decision_lines(value, field: str) -> list[str]:
 def expand_decision_batches(review: dict, batches: list) -> list:
     sources = {source["source_id"]: source for source in review["sources"]}
     expanded = []
-    for batch in batches:
-        decision_fields(batch, "decision batch", {"source_id", "complete"}, {"reviewed", "deferred", "defer_all"})
+    for index, batch in enumerate(batches):
+        label = f"batches[{index}]"
+        decision_fields(batch, label, {"source_id", "complete"}, {"reviewed", "deferred", "defer_all"})
         if "defer_all" in batch:
             source_id = batch["source_id"]
             if (not isinstance(source_id, str) or source_id not in sources
                     or batch["defer_all"] is not True or batch["complete"] is not False
                     or {"reviewed", "deferred"} & batch.keys()):
-                raise ValueError("defer_all requires a known source, complete false, and no ID lists")
+                raise ValueError(f"{label}: defer_all requires a known source_id, complete false and no ID lists")
             batch = {
                 "source_id": source_id, "complete": False,
                 "deferred": [candidate["candidate_id"] for candidate in sources[source_id]["candidates"]],
@@ -323,7 +341,7 @@ def optional_evidence(value):
     return None if isinstance(value, str) and not value.strip() else value
 
 
-def assemble_role(category: str, judgment: dict, source: dict, candidate: dict) -> dict:
+def assemble_role(category: str, label: str, judgment: dict, source: dict, candidate: dict) -> dict:
     role = {
         "company": candidate["employer"],
         "title": candidate_label(candidate),
@@ -341,17 +359,18 @@ def assemble_role(category: str, judgment: dict, source: dict, candidate: dict) 
                     source_url=optional_evidence(candidate.get("source_url")) or optional_evidence(source.get("source_url")))
         for key in RANKING_DETAILS:
             if key in judgment:
-                decision_text(judgment[key], key)
+                decision_text(judgment[key], f"{label}.{key}")
             role[key] = optional_evidence(candidate.get(key)) or judgment.get(key)
         for key in ("why_match", "concerns"):
-            role[key] = decision_lines(role.get(key, []), key)
+            role[key] = decision_lines(role.get(key, []), f"{label}.{key}")
         if "remote_override" in judgment:
             override = judgment["remote_override"]
-            decision_fields(override, "remote_override", {"value", "evidence"})
-            value = decision_text(override["value"], "remote_override.value")
+            field = f"{label}.remote_override"
+            decision_fields(override, field, {"value", "evidence"})
+            value = decision_text(override["value"], f"{field}.value")
             if value not in {"remote", "hybrid", "on-site", "unknown"}:
-                raise ValueError("Invalid remote_override.value")
-            evidence = decision_text(override["evidence"], "remote_override.evidence")
+                raise ValueError(f"{field}.value must be remote, hybrid, on-site or unknown")
+            evidence = decision_text(override["evidence"], f"{field}.evidence")
             role["remote"] = value
             role["concerns"].append(f"Work arrangement evidence: {evidence}")
     return role
@@ -407,12 +426,13 @@ def assemble_decisions(review: dict, decisions: dict, artifact: str) -> tuple[di
         reportable.update({cid: (sources[source_id], available[cid]) for cid in reviewed})
 
     observations = {}
-    for observation in decision_array(decisions.get("source_observations", []), "source_observations"):
-        decision_fields(observation, "source observation", {"source_id", "limitations"})
+    for index, observation in enumerate(decision_array(decisions.get("source_observations", []), "source_observations")):
+        label = f"source_observations[{index}]"
+        decision_fields(observation, label, {"source_id", "limitations"})
         source_id = observation["source_id"]
         if not isinstance(source_id, str) or source_id not in sources or source_id in observations:
-            raise ValueError("Unknown or duplicate source in source_observations")
-        observations[source_id] = decision_lines(observation["limitations"], "source observation limitations")
+            raise ValueError(f"{label}.source_id: expected a unique source ID from this review")
+        observations[source_id] = decision_lines(observation["limitations"], f"{label}.limitations")
 
     run = {
         "generated_at": review["generated_at"],
@@ -427,12 +447,14 @@ def assemble_decisions(review: dict, decisions: dict, artifact: str) -> tuple[di
         run[key] = decision_lines(decisions.get(key, []), key)
     for category, (required, optional) in ROLE_FIELDS.items():
         roles = []
-        for judgment in decision_array(decisions.get(category, []), category):
-            decision_fields(judgment, category, required, optional)
-            candidate_id = decision_text(judgment["candidate_id"], "candidate_id")
+        for index, judgment in enumerate(decision_array(decisions.get(category, []), category)):
+            label = f"{category}[{index}]"
+            hint = " Use remote_override.value and remote_override.evidence for work arrangement corrections."
+            decision_fields(judgment, label, required, optional, hint=hint if category == "top_matches" else "")
+            candidate_id = decision_text(judgment["candidate_id"], f"{label}.candidate_id")
             if candidate_id != judgment["candidate_id"] or candidate_id not in reportable:
-                raise ValueError(f"Unknown, unreviewed or duplicate candidate ID in {category}")
-            roles.append(assemble_role(category, judgment, *reportable.pop(candidate_id)))
+                raise ValueError(f"{label}.candidate_id: expected a unique, reviewed candidate ID from this review")
+            roles.append(assemble_role(category, label, judgment, *reportable.pop(candidate_id)))
         run[category] = roles
     return run, batches
 
@@ -449,9 +471,9 @@ def unchanged_daily_digest(root: Path, review: dict) -> dict | None:
     return valid_existing_digest(current_bytes, track, date)
 
 
-def assemble(root: Path, track: str, date: str, run_id: str, expected_fingerprint: str) -> None:
+def validate_decisions(root: Path, track: str, date: str, run_id: str, expected_fingerprint: str) -> tuple[dict, dict]:
     review = load_prepared_review(root, track, date, run_id, expected_fingerprint)
-    review_path, receipt_path = review_paths(root, track, run_id)
+    review_path, _ = review_paths(root, track, run_id)
     decisions = json.loads(review_path.with_suffix(".decisions.json").read_text(), object_pairs_hook=decision_object)
     run, batches = assemble_decisions(review, decisions, str(review_path.relative_to(root)))
     existing = unchanged_daily_digest(root, review)
@@ -465,7 +487,13 @@ def assemble(root: Path, track: str, date: str, run_id: str, expected_fingerprin
     normalize_digest_payload(draft, expected_track=track, expected_date=date)
     receipt = {"run_id": run_id, "digest_unchanged": unchanged, "batches": batches}
     acknowledged_candidates(review, receipt)
-    if not unchanged:
+    return draft, receipt
+
+
+def assemble(root: Path, track: str, date: str, run_id: str, expected_fingerprint: str) -> None:
+    draft, receipt = validate_decisions(root, track, date, run_id, expected_fingerprint)
+    review_path, receipt_path = review_paths(root, track, run_id)
+    if not receipt["digest_unchanged"]:
         write_json_atomic(review_path.with_suffix(".digest.json"), draft)
     write_json_atomic(receipt_path, receipt)
 
@@ -566,7 +594,7 @@ def main() -> int:
     prepare_parser = commands.add_parser("prepare")
     prepare_parser.add_argument("--discovery", type=Path, required=True)
     prepare_parser.add_argument("--after", type=Path)
-    for name in ("commit", "assemble", "write-empty"):
+    for name in ("commit", "assemble", "check-decisions", "write-empty"):
         command = commands.add_parser(name)
         command.add_argument("--run-id", required=True)
         command.add_argument("--fingerprint", required=True)
@@ -581,6 +609,9 @@ def main() -> int:
                 return 3
         elif args.command == "assemble":
             assemble(args.root, args.track, args.date, args.run_id, args.fingerprint)
+        elif args.command == "check-decisions":
+            validate_decisions(args.root, args.track, args.date, args.run_id, args.fingerprint)
+            print("Decisions are valid.")
         else:
             commit(args.root, args.track, args.date, args.run_id, args.fingerprint)
     except (OSError, ValueError, AttributeError, TypeError, KeyError, OverflowError, RecursionError) as exc:
