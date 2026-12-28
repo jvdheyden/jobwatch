@@ -109,7 +109,7 @@ Progress tracking rules:
 
 - Implement each non-trivial feature or fix in a dedicated worktree and branch based on the latest upstream master.
 - After implementation and verification, commit, push, and open a PR. Include the rationale, implementation summary, verification results, and remaining limitations in the PR description.
-- Delegate an independent review to a fresh-context subagent (`fork_turns="none"`), explicitly selecting the strongest available model with high reasoning effort. Instruct the reviewer to use the reviewing skill and it to publish its findings and verdict on the PR.
+- Delegate an independent review to a fresh-context subagent (`fork_turns="none"`), explicitly selecting the strongest available model with very high reasoning effort. Instruct the reviewer to use the reviewing skill and it to publish its findings and verdict on the PR.
 - Address justified blocking findings, push revisions to the existing PR, and delegate another review. Stop after approval, three revision rounds, or when further progress requires human input.
 - When addressing an existing PR, fetch its remote branch and create a dedicated worktree, reusing an existing one if available.
 - After completing the review cycle, verify that all changes have been published before safely removing the worktree and local branch. Preserve valuable local data.
