@@ -88,7 +88,14 @@ if review_path:
     elif behavior == 'inject_history':
         decisions['runs'] = [{'kind': 'initial', 'top_matches': []}]
     output = artifact.with_suffix('.decisions.json')
-    output.write_text('{not JSON' if behavior == 'malformed' else json.dumps(decisions, separators=(',', ':')) + '\n')
+    raw = json.dumps(decisions, separators=(',', ':'))
+    if behavior == 'malformed':
+        raw = '{not JSON'
+    elif behavior == 'duplicate_top_matches':
+        raw = raw[:-1] + ',"top_matches":[]}'
+    elif behavior == 'duplicate_batch_key':
+        raw = raw.replace('"complete":true', '"complete":false,"complete":true', 1)
+    output.write_text(raw + '\n')
     raise SystemExit(0)
 
 daily_digest.parent.mkdir(parents=True, exist_ok=True)

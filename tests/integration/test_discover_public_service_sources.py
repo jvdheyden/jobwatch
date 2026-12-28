@@ -513,7 +513,8 @@ def test_discover_knds_jobboard_follows_listing_and_rejects_navigation(monkeypat
     assert candidate.matched_terms == ["IT Security"]
 
 
-def test_discover_bwi_jobboard_extracts_vacancy_detail_and_rejects_navigation(monkeypatch):
+@pytest.mark.parametrize("detail_gap", [None, "timeout", "missing_marker"])
+def test_discover_bwi_jobboard_extracts_vacancy_detail_and_rejects_navigation(monkeypatch, detail_gap):
     source = discover_jobs.SourceConfig(
         source="BWI",
         url="https://www.bwi.de/karriere/stellenangebote",
@@ -570,6 +571,10 @@ def test_discover_bwi_jobboard_extracts_vacancy_detail_and_rejects_navigation(mo
         if url == relevant_url:
             return relevant_html
         if url == unrelated_url:
+            if detail_gap == "timeout":
+                raise TimeoutError("BWI detail timed out")
+            if detail_gap == "missing_marker":
+                return "<html><body>Vacancy unavailable</body></html>"
             return unrelated_html
         raise AssertionError(f"unexpected URL: {url}")
 
@@ -581,11 +586,17 @@ def test_discover_bwi_jobboard_extracts_vacancy_detail_and_rejects_navigation(mo
         5,
     )
 
-    assert coverage.status == "complete"
+    assert coverage.status == ("partial" if detail_gap else "complete")
     assert coverage.enumerated_jobs == 2
-    assert coverage.direct_job_pages_opened == 2
+    assert coverage.direct_job_pages_opened == (1 if detail_gap == "timeout" else 2)
+    if detail_gap:
+        [limitation] = coverage.limitations
+        assert unrelated_url in limitation
+    else:
+        assert coverage.limitations == []
     assert coverage.matched_jobs == 1
     candidate = coverage.candidates[0]
+    assert candidate.url == relevant_url
     assert candidate.title == "Security Architect - Schwerpunkt Zero Trust (m/w/d)"
     assert candidate.location == "Bonn, Leipzig oder München"
     assert candidate.matched_terms == ["IT-Sicherheit", "Security Architect"]
