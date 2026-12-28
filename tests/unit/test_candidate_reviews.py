@@ -468,6 +468,34 @@ def test_check_and_assemble_reject_malformed_decisions_without_writes(
     assert description not in checked.stderr
 
 
+@pytest.mark.parametrize(("invalid", "diagnostic"), [
+    ("unicode", "Digest draft contains invalid Unicode text"),
+    ("key", "unexpected <non-field key>"),
+    ("duplicate_key", "Duplicate JSON key in decisions: <non-field key>"),
+])
+def test_invalid_text_fails_validation_without_echoing_posting_body(tmp_path, repo_root, run_cmd, invalid, diagnostic):
+    description = "Private posting details that should not appear in the diagnostic."
+    review, fingerprint = prepare_review(tmp_path, [posting(description=description)])
+    decisions = decisions_for(review)
+    if invalid == "unicode":
+        decisions["executive_summary"] = "One malformed character: \ud800"
+    elif invalid == "key":
+        decisions[description] = True
+    raw = json.dumps(decisions)
+    if invalid == "duplicate_key":
+        key = json.dumps(description)
+        raw = raw[:-1] + f", {key}: true, {key}: false}}"
+    path, _ = review_paths(tmp_path, "demo", review["run_id"])
+    path.with_suffix(".decisions.json").write_text(raw)
+    before = workspace_snapshot(tmp_path)
+    for command in ("check-decisions", "assemble"):
+        result = decision_cli(run_cmd, repo_root, tmp_path, command, review, fingerprint)
+        assert result.returncode == 1
+        assert diagnostic in result.stderr
+        assert description not in result.stderr
+        assert workspace_snapshot(tmp_path) == before
+
+
 def test_assembly_joins_rankings_and_preserves_partial_review_and_source_failure(tmp_path):
     examples = [
         posting(f"{BOARD}?req=first", title="First Engineer", alternate_url="  ", team_or_domain="Platforms"),

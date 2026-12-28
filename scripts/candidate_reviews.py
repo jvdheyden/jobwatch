@@ -271,11 +271,16 @@ ROLE_FIELDS = {
 }
 
 
+def decision_key_label(key: str) -> str:
+    # A misplaced text value can contain a posting excerpt.
+    return repr(key) if len(key) <= 64 and key.isidentifier() else "<non-field key>"
+
+
 def decision_object(pairs: list[tuple[str, object]]) -> dict:
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError(f"Duplicate JSON key in decisions: {key!r}")
+            raise ValueError(f"Duplicate JSON key in decisions: {decision_key_label(key)}")
         result[key] = value
     return result
 
@@ -291,7 +296,8 @@ def decision_fields(value, field: str, required: set[str], optional=(), *, hint=
         if missing:
             problems.append(f"missing {', '.join(sorted(missing))}")
         if extra:
-            problems.append(f"unexpected {', '.join(map(repr, sorted(extra)))}")
+            unexpected = sorted({decision_key_label(key) for key in extra})
+            problems.append(f"unexpected {', '.join(unexpected)}")
         problem = ". ".join(problems)
     else:
         problem = "expected an object"
@@ -485,6 +491,12 @@ def validate_decisions(root: Path, track: str, date: str, run_id: str, expected_
     }
     # Even on acknowledgment-only attempts, validate every supplied judgment.
     normalize_digest_payload(draft, expected_track=track, expected_date=date)
+    if not unchanged:
+        # Staging writes UTF-8. Escaped unpaired surrogates can pass JSON parsing.
+        try:
+            json.dumps(draft, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("Digest draft contains invalid Unicode text") from exc
     receipt = {"run_id": run_id, "digest_unchanged": unchanged, "batches": batches}
     acknowledged_candidates(review, receipt)
     return draft, receipt

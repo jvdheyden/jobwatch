@@ -538,7 +538,7 @@ Use unique JSON keys. Replace example IDs and text with IDs and evidence from th
   Complete: {"source_id":"lab","complete":true}
   Partial: {"source_id":"board","complete":false,"reviewed":["c_b"],"deferred":["c_c"]}
   All unusable: {"source_id":"archive","complete":false,"defer_all":true}
-Complete covers all queued IDs except an optional deferred array. Omit reviewed for a complete batch. In partial batches, list only reviewed IDs and IDs explicitly deferred for unusable descriptions, with no overlap. Use defer_all with complete false and no ID lists, only after inspecting every queued description and finding all unusable. "inspected" is never a key. Omit unattempted batches and untouched IDs. Rejected and previously reported roles still count as reviewed.
+Use complete true only when every queued ID was reviewed or explicitly deferred. Omit reviewed and list any deferred IDs in deferred. In partial batches, list only reviewed IDs and IDs explicitly deferred for unusable descriptions, with no overlap. Use defer_all with complete false and no ID lists, only after inspecting every queued description and finding all unusable. "inspected" is never a key. Omit unattempted batches and untouched IDs. Rejected and previously reported roles still count as reviewed.
 
 Top match with an optional work arrangement correction:
 {"candidate_id":"c_a","fit_score":8,"recommendation":"watch","why_match":["Relevant systems work."],"remote_override":{"value":"hybrid","evidence":"Two office days per week."}}
