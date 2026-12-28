@@ -3,8 +3,8 @@ from dataclasses import asdict
 
 import pytest
 
-from candidate_reviews import commit, prepare, review_paths
-from digest_json import digest_artifact_path
+from candidate_reviews import assemble, commit, history_path, prepare, review_paths
+from digest_json import digest_artifact_path, render_digest_markdown
 from discover import http
 from discover.core import SourceConfig
 from discover.sources.eightfold import discover_infineon_api
@@ -21,12 +21,22 @@ def posting(url=f"{BOARD}?req=123", **changes):
             "description": "Build secure libraries.", "description_truncated": False, "url": url, **changes}
 
 
-def prepare_review(root, candidates):
+def source(source_id, candidates, **changes):
+    return {
+        "source_id": source_id, "source": source_id.title(), "source_url": BOARD,
+        "due_today": True, "discovery_mode": "html", "status": "complete",
+        "listing_pages_scanned": 2, "search_terms_tried": ["security"],
+        "result_pages_scanned": "2 result pages", "direct_job_pages_opened": len(candidates),
+        "limitations": [], "matched_jobs": len(candidates), "candidates": candidates, **changes,
+    }
+
+
+def prepare_review(root, candidates, *additional_sources):
     discovery = root / "discovery.json"
     write_json_atomic(discovery, {
         "schema_version": 1, "track": "demo", "today": DATE, "mode": "discover",
-        "sources": [{"source_id": "example", "source_url": BOARD, "discovery_mode": "html",
-                     "matched_jobs": len(candidates), "candidates": candidates}],
+        "generated_at": f"{DATE}T08:30:00+00:00",
+        "sources": [source("example", candidates), *additional_sources],
     })
     run_id, fingerprint = prepare(root, "demo", DATE, discovery)
     path, _ = review_paths(root, "demo", run_id)
@@ -322,3 +332,290 @@ def test_empty_review_does_not_overwrite_a_concurrently_created_digest(tmp_path)
         commit(tmp_path, "demo", DATE, run_id, fingerprint)
     assert json.loads(path.read_text()) == new_digest
     assert not (tmp_path / "tracks/demo/candidate_review_history.json").exists()
+
+
+def decisions_for(review, **changes):
+    return {
+        "schema_version": 1, "run_id": review["run_id"],
+        "batches": [{"source_id": "example", "complete": True}],
+        "executive_summary": "Review finished with no new recommendations.",
+        "top_matches": [], "other_new_roles": [], **changes,
+    }
+
+
+def stage_decisions(root, review, fingerprint, decisions):
+    path, receipt = review_paths(root, "demo", review["run_id"])
+    path.with_suffix(".decisions.json").write_text(json.dumps(decisions, separators=(",", ":")))
+    assemble(root, "demo", DATE, review["run_id"], fingerprint)
+    return path.with_suffix(".digest.json"), receipt
+
+
+def top_match(candidate_id, **changes):
+    return {
+        "candidate_id": candidate_id, "fit_score": 8.5, "recommendation": "apply_now",
+        "why_match": ["Direct experience with the work."], **changes,
+    }
+
+
+def test_assembly_joins_rankings_and_preserves_partial_review_and_source_failure(tmp_path):
+    examples = [
+        posting(f"{BOARD}?req=first", title="First Engineer", alternate_url="  ", team_or_domain="Platforms"),
+        posting(f"{BOARD}?req=second", title="Second Engineer"),
+        posting(BOARD, title="Ambiguous Engineer"),
+    ]
+    board = source("board", [
+        posting(f"{BOARD}?req=filtered", title="Filtered Role"),
+        posting(f"{BOARD}?req=deferred", title="Missing JD", description=""),
+        posting(f"{BOARD}?req=untouched", title="Untouched Role"),
+    ], status="partial", limitations=["Page three unavailable."])
+    offline = source("offline", [], status="failed", limitations=["Connection failed."])
+    unattempted = source("unattempted", [posting(f"{BOARD}?req=unattempted", title="Other Role")])
+    review, fingerprint = prepare_review(tmp_path, examples, board, offline, unattempted)
+    first, second, ambiguous = [c["candidate_id"] for c in queued(review)]
+    filtered, deferred, untouched = [c["candidate_id"] for c in review["sources"][1]["candidates"]]
+    batches = [
+        {"source_id": "example", "complete": True},
+        {"source_id": "board", "complete": False, "reviewed": [filtered], "deferred": [deferred]},
+    ]
+    decisions = decisions_for(
+        review, batches=batches, executive_summary="Three new roles worth a closer look.",
+        recommended_actions=["Read the postings."],
+        top_matches=[
+            top_match(ambiguous, fit_score=9, concerns=["Travel is unclear."]),
+            top_match(first, team_or_domain="Inferred", posted_date=DATE),
+        ],
+        other_new_roles=[{"candidate_id": second, "fit_score": 6, "recommendation": "watch",
+                          "short_note": "Related work with a broader remit."}],
+        filtered_roles=[{"candidate_id": filtered, "reason_filtered_out": "Outside the desired role family."}],
+        source_observations=[{"source_id": "board", "limitations": [
+            "Search-quality observation: Configured terms may miss platform roles.",
+        ]}],
+    )
+    draft_path, receipt_path = stage_decisions(tmp_path, review, fingerprint, decisions)
+    daily = digest_artifact_path("demo", DATE, tmp_path)
+    history = history_path(tmp_path, "demo")
+    assert not daily.exists()
+    assert not history.exists()
+    assert json.loads(receipt_path.read_text()) == {
+        "run_id": review["run_id"], "digest_unchanged": False, "batches": batches,
+    }
+    commit(tmp_path, "demo", DATE, review["run_id"], fingerprint)
+    digest = json.loads(daily.read_text())
+    assert digest == json.loads(draft_path.read_text())
+    [run] = digest["runs"]
+    assert run["kind"] == "initial"
+    assert run["generated_at"] == f"{DATE}T08:30:00+00:00"
+    assert run["discovery_artifacts"] == [f'artifacts/reviews/demo/{review["run_id"]}.json']
+    assert [r["title"] for r in run["top_matches"]] == ["Ambiguous Engineer", "First Engineer"]
+    assert run["top_matches"][1] == {
+        "company": "Example Co", "title": "First Engineer", "listing_url": f"{BOARD}?req=first",
+        "alternate_url": None, "location": "Berlin", "remote": "hybrid", "source": "Example", "source_url": BOARD,
+        "fit_score": 8.5, "recommendation": "apply_now", "why_match": ["Direct experience with the work."],
+        "concerns": [], "team_or_domain": "Platforms", "posted_date": DATE, "updated_date": None,
+    }
+    assert run["other_new_roles"][0]["short_note"] == "Related work with a broader remit."
+    assert run["filtered_roles"][0]["reason_filtered_out"] == "Outside the desired role family."
+
+    coverage = run["source_notes"]
+    assert [(n["source"], n["status"]) for n in coverage] == [
+        ("Example", "complete"), ("Board", "partial"), ("Offline", "failed"), ("Unattempted", "complete"),
+    ]
+    assert coverage[1]["result_pages_summary"] == "2 result pages"
+    assert coverage[1]["search_terms_tried"] == ["security"]
+    assert coverage[1]["note"] == (
+        "3 matches. 0 previously reviewed. 0 previously deferred. 1 reviewed this run. "
+        "1 newly deferred. 1 left untouched."
+    )
+    assert coverage[1]["limitations"] == [
+        "Page three unavailable.", "Search-quality observation: Configured terms may miss platform roles.",
+        "Deferred for unusable descriptions: Missing JD.", "Left unreviewed: Untouched Role.",
+        "Missing descriptions: Missing JD.",
+    ]
+    assert coverage[2]["limitations"] == ["Connection failed."]
+    assert coverage[3]["limitations"] == ["Left unreviewed: Other Role."]
+    markdown = render_digest_markdown(digest)
+    assert "Three new roles worth a closer look." in markdown
+    assert "Connection failed." in markdown
+    assert "1 left untouched." in markdown
+    assert {cid: entry["status"] for cid, entry in json.loads(history.read_text())["candidates"].items()} == {
+        first: "reviewed", second: "reviewed", filtered: "reviewed", deferred: "deferred",
+    }
+    next_review, _ = prepare_review(tmp_path, examples, board, offline, unattempted)
+    assert next_review["review_counts"] == {"queued": 3, "skipped": 3, "deferred": 1}
+    assert [c["candidate_id"] for c in next_review["sources"][1]["candidates"]] == [untouched]
+
+
+@pytest.mark.parametrize("fully_deferred", [False, True])
+def test_large_source_uses_one_batch_and_no_role_rows(tmp_path, fully_deferred):
+    candidates = [
+        posting(f"{BOARD}?req={i}", title=f"Engineer {i}", description="" if fully_deferred else "Build libraries.")
+        for i in range(100)
+    ]
+    review, fingerprint = prepare_review(tmp_path, candidates)
+    batch = {"source_id": "example", "complete": not fully_deferred}
+    if fully_deferred:
+        batch["defer_all"] = True
+    decisions = decisions_for(review, batches=[batch])
+    _, receipt_path = stage_decisions(tmp_path, review, fingerprint, decisions)
+    path, _ = review_paths(tmp_path, "demo", review["run_id"])
+    assert path.with_suffix(".decisions.json").stat().st_size < 300
+    receipt = json.loads(receipt_path.read_text())
+    if fully_deferred:
+        assert receipt["batches"] == [{
+            "source_id": "example", "complete": False, "deferred": [c["candidate_id"] for c in queued(review)],
+        }]
+    else:
+        assert receipt["batches"] == [batch]
+    commit(tmp_path, "demo", DATE, review["run_id"], fingerprint)
+    next_review, _ = prepare_review(tmp_path, candidates)
+    assert next_review["review_counts"] == {
+        "queued": 0, "skipped": 0 if fully_deferred else 100, "deferred": 100 if fully_deferred else 0,
+    }
+
+
+@pytest.mark.parametrize("invalid", [
+    "missing_required", "version", "run_id", "wrong_array", "history", "commit_flag", "artifact_path",
+    "unknown_id", "duplicate_id", "cross_source", "deferred_role", "unattempted_role",
+    "invalid_score", "invalid_recommendation", "wrong_bullets", "copied_metadata", "duplicate_observation",
+    "overlapping_acknowledgments", "complete_with_reviewed", "ambiguous_deferral", "duplicate_batch",
+])
+def test_invalid_decisions_cannot_stage_outputs(tmp_path, invalid):
+    review, fingerprint = prepare_review(tmp_path, [posting()], source("other", [posting()]))
+    cid = queued(review)[0]["candidate_id"]
+    other = review["sources"][1]["candidates"][0]["candidate_id"]
+    decision = decisions_for(review, top_matches=[top_match(cid)])
+    batch = decision["batches"][0]
+    match = decision["top_matches"][0]
+    if invalid == "missing_required":
+        del decision["other_new_roles"]
+    elif invalid == "version":
+        decision["schema_version"] = True
+    elif invalid == "run_id":
+        decision["run_id"] = "previous-attempt"
+    elif invalid == "wrong_array":
+        decision["top_matches"] = {}
+    elif invalid == "history":
+        decision["runs"] = []
+    elif invalid == "commit_flag":
+        decision["digest_unchanged"] = True
+    elif invalid == "artifact_path":
+        decision["discovery_artifacts"] = ["other.json"]
+    elif invalid == "unknown_id":
+        match["candidate_id"] = "c_unknown"
+    elif invalid == "duplicate_id":
+        decision["filtered_roles"] = [{"candidate_id": cid, "reason_filtered_out": "Duplicate classification"}]
+    elif invalid == "cross_source":
+        batch["deferred"] = [other]
+    elif invalid == "deferred_role":
+        batch["deferred"] = [cid]
+    elif invalid == "unattempted_role":
+        match["candidate_id"] = other
+    elif invalid == "invalid_score":
+        match["fit_score"] = "8.5"
+    elif invalid == "invalid_recommendation":
+        match["recommendation"] = "maybe"
+    elif invalid == "wrong_bullets":
+        match["concerns"] = "Not an array"
+    elif invalid == "copied_metadata":
+        match["company"] = "Invented"
+    elif invalid == "duplicate_observation":
+        decision["source_observations"] = [{"source_id": "example", "limitations": ["Observation"]}] * 2
+    elif invalid == "overlapping_acknowledgments":
+        batch.update(complete=False, reviewed=[cid], deferred=[cid])
+    elif invalid == "complete_with_reviewed":
+        batch["reviewed"] = [cid]
+    elif invalid == "ambiguous_deferral":
+        batch.update(complete=False, defer_all=True, deferred=[cid])
+    elif invalid == "duplicate_batch":
+        decision["batches"].append(batch.copy())
+
+    with pytest.raises(ValueError):
+        stage_decisions(tmp_path, review, fingerprint, decision)
+    path, receipt_path = review_paths(tmp_path, "demo", review["run_id"])
+    assert not receipt_path.exists()
+    assert not path.with_suffix(".digest.json").exists()
+    assert not digest_artifact_path("demo", DATE, tmp_path).exists()
+    assert not history_path(tmp_path, "demo").exists()
+
+
+def test_filtered_examples_alone_commit_without_changing_valid_digest(tmp_path):
+    daily = digest_artifact_path("demo", DATE, tmp_path)
+    write_json_atomic(daily, {
+        "schema_version": 1, "track": "demo", "date": DATE,
+        "runs": [{"kind": "initial", "generated_at": f"{DATE}T00:00:00Z", "legacy_field": "keep"}],
+    })
+    original = daily.read_bytes()
+    review, fingerprint = prepare_review(tmp_path, [posting()])
+    cid = queued(review)[0]["candidate_id"]
+    draft, receipt = stage_decisions(tmp_path, review, fingerprint, decisions_for(
+        review, filtered_roles=[{"candidate_id": cid, "reason_filtered_out": "Outside scope"}],
+    ))
+    assert not draft.exists()
+    assert json.loads(receipt.read_text())["digest_unchanged"] is True
+    commit(tmp_path, "demo", DATE, review["run_id"], fingerprint)
+    assert daily.read_bytes() == original
+    assert json.loads(history_path(tmp_path, "demo").read_text())["candidates"][cid]["status"] == "reviewed"
+
+
+@pytest.mark.parametrize("change", ["input", "criteria", "digest_before_assemble", "digest_before_commit", "receipt", "draft"])
+def test_changed_inputs_and_tampered_staged_outputs_do_not_advance_history(tmp_path, change):
+    daily = digest_artifact_path("demo", DATE, tmp_path)
+    original_run = {"kind": "initial", "generated_at": f"{DATE}T00:00:00Z", "legacy_field": "keep"}
+    existing = {"schema_version": 1, "track": "demo", "date": DATE, "runs": [original_run]}
+    write_json_atomic(daily, existing)
+    review, fingerprint = prepare_review(tmp_path, [posting()])
+    decisions = decisions_for(review, top_matches=[top_match(queued(review)[0]["candidate_id"])])
+    run_id = review["run_id"]
+    if change == "input":
+        path, _ = review_paths(tmp_path, "demo", run_id)
+        write_json_atomic(path, {**review, "sources": []})
+    elif change == "digest_before_assemble":
+        existing["runs"][0]["legacy_field"] = "edited elsewhere"
+        write_json_atomic(daily, existing)
+    before = daily.read_bytes()
+    if change in {"input", "digest_before_assemble"}:
+        with pytest.raises(ValueError, match="changed"):
+            stage_decisions(tmp_path, review, fingerprint, decisions)
+    else:
+        draft, receipt = stage_decisions(tmp_path, review, fingerprint, decisions)
+        assert json.loads(draft.read_text())["runs"][0] == original_run
+        if change == "criteria":
+            prefs = tmp_path / "tracks/demo/prefs.md"
+            prefs.parent.mkdir(parents=True)
+            prefs.write_text("New criteria")
+        elif change == "digest_before_commit":
+            existing["runs"][0]["legacy_field"] = "edited elsewhere"
+            write_json_atomic(daily, existing)
+            before = daily.read_bytes()
+        elif change == "receipt":
+            payload = json.loads(receipt.read_text())
+            payload["batches"][0]["reviewed"] = ["wrong"]
+            write_json_atomic(receipt, payload)
+        else:
+            payload = json.loads(draft.read_text())
+            payload["runs"][0]["legacy_field"] = "rewritten"
+            write_json_atomic(draft, payload)
+        with pytest.raises(ValueError):
+            commit(tmp_path, "demo", DATE, run_id, fingerprint)
+    assert daily.read_bytes() == before
+    assert not history_path(tmp_path, "demo").exists()
+
+
+def test_staged_same_day_update_can_be_committed_twice(tmp_path):
+    daily = digest_artifact_path("demo", DATE, tmp_path)
+    original_run = {"kind": "initial", "generated_at": f"{DATE}T00:00:00Z", "legacy_field": "keep"}
+    write_json_atomic(daily, {"schema_version": 1, "track": "demo", "date": DATE, "runs": [original_run]})
+    review, fingerprint = prepare_review(tmp_path, [posting()])
+    stage_decisions(tmp_path, review, fingerprint, decisions_for(
+        review, top_matches=[top_match(queued(review)[0]["candidate_id"])],
+    ))
+    commit(tmp_path, "demo", DATE, review["run_id"], fingerprint)
+    initial, update = json.loads(daily.read_text())["runs"]
+    assert initial == original_run
+    assert update["kind"] == "update"
+    assert [r["title"] for r in update["top_matches"]] == ["Engineer"]
+    installed = daily.read_bytes()
+    history = history_path(tmp_path, "demo").read_bytes()
+    commit(tmp_path, "demo", DATE, review["run_id"], fingerprint)
+    assert daily.read_bytes() == installed
+    assert history_path(tmp_path, "demo").read_bytes() == history

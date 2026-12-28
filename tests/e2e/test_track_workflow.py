@@ -77,6 +77,8 @@ def test_track_runs_real_postprocessing_and_delivery(workflow, provider):
     root, board, run = workflow
     result, log = run(provider=provider)
     assert result.returncode == 0, log
+    assert (root / 'agent-invocations.txt').read_text().splitlines() == ['2030-01-15']
+    assert len(list((root / 'artifacts/reviews/demo').glob('*.decisions.json'))) == 1
     discovery = read(root, 'artifacts/discovery/demo/2030-01-15.json')
     assert [c['title'] for c in discovery['sources'][0]['candidates']] == ['Cryptography Engineer 1', 'Cryptography Engineer 2']
     assert discovery['sources'][0]['candidates'][0]['description']
@@ -127,6 +129,7 @@ def test_empty_run_renders_and_delivers_empty_digest(workflow):
     assert initial['discovery_artifacts'] == ['artifacts/discovery/demo/2030-01-15.json']
     assert read(root, 'tracks/demo/seen_jobs.json')['jobs'] == []
     assert not (root / 'agent-invocations.txt').exists()
+    assert not list((root / 'artifacts/reviews/demo').glob('*.decisions.json'))
     assert not (root / 'tracks/demo/candidate_review_history.json').exists()
     [receipt_path] = (root / 'artifacts/reviews/demo').glob('*.receipt.json')
     receipt = json.loads(receipt_path.read_text())
@@ -165,7 +168,7 @@ def test_no_sources_due_and_empty_delivery_retry_skip_the_agent(workflow):
 
 
 @pytest.mark.parametrize('behavior', [
-    'malformed', 'invalid_schema', 'missing', 'failure', 'timeout', 'stale_receipt', 'unknown_id', 'missing_receipt',
+    'malformed', 'invalid_schema', 'missing', 'failure', 'timeout', 'wrong_run', 'unknown_id', 'inject_history',
 ])
 def test_unsuccessful_agent_output_cannot_advance_state_or_deliver(workflow, behavior):
     root, board, run = workflow
@@ -275,8 +278,7 @@ def test_delivery_failure_preserves_local_results_and_retry_is_idempotent(workfl
     assert len(read(root, 'tracks/demo/seen_jobs.json')['jobs']) == 2
 
 
-@pytest.mark.parametrize('behavior', ['replace_history', 'rewrite_history'])
-def test_same_day_draft_cannot_replace_previously_reported_roles(workflow, behavior):
+def test_same_day_decisions_cannot_replace_previously_reported_roles(workflow):
     root, board, run = workflow
     board['jobs'] = [1]
     result, log = run(deliver=False)
@@ -287,7 +289,7 @@ def test_same_day_draft_cannot_replace_previously_reported_roles(workflow, behav
     original_history = history.read_bytes()
 
     board['jobs'].append(2)
-    result, log = run(behavior=behavior, deliver=False)
+    result, log = run(behavior='inject_history', deliver=False)
     assert result.returncode != 0, log
     assert digest.read_bytes() == original_digest
     assert history.read_bytes() == original_history

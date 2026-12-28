@@ -58,6 +58,7 @@ flowchart LR
   subgraph TrackRun["Track-run pipeline (scripts/)"]
     RunTrack[run_track.sh]:::script
     Discover[discover_jobs.py]:::script
+    Review[candidate_reviews.py]:::script
     Agent[(agent: claude, codex, or gemini<br/>uses find-jobs / rank-jobs)]:::agent
     UpdState[update_source_state.py]:::script
     Render[render_digest.py]:::script
@@ -85,6 +86,8 @@ flowchart LR
 
   subgraph Artifacts["On-disk artifacts"]
     DiscArt[(artifacts/discovery/&lt;track&gt;/&lt;date&gt;.json)]:::artifact
+    ReviewInput[(Prepared review input)]:::artifact
+    Decisions[(Scheduled review decisions)]:::artifact
     StructDigest[(artifacts/digests/&lt;track&gt;/&lt;date&gt;.json)]:::artifact
     MdDigest[(tracks/&lt;track&gt;/digests/&lt;date&gt;.md)]:::artifact
     SrcConfig[(tracks/&lt;track&gt;/sources.json)]:::artifact
@@ -101,8 +104,15 @@ flowchart LR
   RunTrack --> Discover
   Discover -.writes.-> DiscArt
   RunTrack --> Agent
-  Agent -.reads.-> DiscArt
-  Agent -.writes.-> StructDigest
+  RunTrack --> Review
+  Review -.reads.-> DiscArt
+  Review -.prepares.-> ReviewInput
+  Agent -.reads.-> ReviewInput
+  Agent -.writes.-> Decisions
+  Review -.validates.-> Decisions
+  Review -.installs.-> StructDigest
+  Agent -.reads in fallback.-> DiscArt
+  Agent -.writes in fallback.-> StructDigest
   RunTrack --> UpdState
   UpdState -.writes.-> SrcState
   RunTrack --> Render
@@ -149,8 +159,10 @@ The sequence diagram shows what happens for a single scheduled run.
 Before discovery, `run_track.sh` resolves and logs the [scheduled agent's model policy](machine_setup.md#agent-model-selection).
 When a fresh, validated review input has zero queued candidates, the runner
 writes the run-bound receipt and, when needed, an initial digest from the
-discovery coverage. A valid same-day digest stays in place. Otherwise the agent
-runs `find-jobs` and `rank-jobs` in the same session. Manual runs through
+discovery coverage. A valid same-day digest stays in place. When a prepared
+review needs an agent, it runs `find-jobs` and `rank-jobs` in the same session and writes [review
+decisions](scheduled_review_decisions.md). Python adds listing evidence and
+source coverage and stages any digest and receipt for commit. Manual runs through
 `run_track.sh` use the same policy.
 
 ```mermaid
@@ -172,12 +184,19 @@ sequenceDiagram
   Track->>Track: prepare review artifact from discovery and track review history
   alt Fresh review input with an empty queue
     Track->>Track: write empty receipt and create an initial digest if needed
-  else Candidate review or discovery fallback
+  else Prepared review needs an agent
+    Track->>Agent: invoke with track instructions and prepared review
+    Agent->>Agent: find-jobs and rank-jobs
+    Agent-->>Track: run-bound decisions JSON
+    Track->>Track: validate decisions and stage receipt and any draft
+  else Discovery fallback
     Track->>Agent: invoke with track instructions and available discovery evidence
     Agent->>Agent: find-jobs and rank-jobs
-    Agent-->>Track: structured digest and review receipt when applicable
+    Agent-->>Track: structured digest
   end
-  Track->>Track: validate digest and receipt, then record acknowledgments
+  opt Prepared review
+    Track->>Track: commit digest and record acknowledgments
+  end
   Track->>Post: render_digest.py (markdown)
   Track->>Post: update_source_state.py
   Track->>Post: update_seen_jobs.py
@@ -250,9 +269,9 @@ flowchart LR
 | `tracks/T/source_state.json` | Last successful source checks, canaries, review history, verification and integration queue state | Discovery cadence; updated by scripts for complete sources |
 | `tracks/T/seen_jobs.json` | Previously reported jobs | `find-jobs` deduplication; updated from the digest by scripts |
 
-`tracks/T/sources.md` is generated from `sources.json`; it is not another source of truth. Discovery writes `artifacts/discovery/T/YYYY-MM-DD.json`; the agent produces `artifacts/digests/T/YYYY-MM-DD.json`. The runner renders `tracks/T/digests/YYYY-MM-DD.md` and updates `tracks/T/ranked_overview.md` and `shared/ranked_jobs/T.json`.
+`tracks/T/sources.md` is generated from `sources.json`; it is not another source of truth. Discovery writes `artifacts/discovery/T/YYYY-MM-DD.json`. The daily structured digest lives at `artifacts/digests/T/YYYY-MM-DD.json`. The runner renders `tracks/T/digests/YYYY-MM-DD.md` and updates `tracks/T/ranked_overview.md` and `shared/ranked_jobs/T.json`.
 
-For scheduled runs with a fresh discovery snapshot, the runner supplies `artifacts/reviews/T/<run-id>.json` to the agent. It retains source coverage and match counts while supplying listing bodies for new candidates and candidates with changed posting evidence or fit criteria. The agent writes a run-specific receipt and drafts any new or updated digest alongside it. After validating both outputs, the runner installs the digest and records reviewed and deferred versions in `tracks/T/candidate_review_history.json`. `seen_jobs.json` continues to control repeat reporting. Fallback runs use the existing discovery workflow and leave review history untouched.
+For scheduled runs with a fresh discovery snapshot, the runner supplies `artifacts/reviews/T/<run-id>.json` to the agent. It retains source coverage and match counts while supplying listing bodies for new candidates and candidates with changed posting evidence or fit criteria. The agent writes candidate judgments and batch acknowledgments to `<run-id>.decisions.json`. The runner validates that file against the prepared input and assembles the run-specific receipt and any new or updated digest. The commit step installs the digest and records reviewed and deferred versions in `tracks/T/candidate_review_history.json`. `seen_jobs.json` continues to control repeat reporting. When no review is prepared, the agent writes the daily digest directly and the runner leaves review history untouched.
 
 **Recall boundary:** A restrictive retrieval term, native filter, or match rule can exclude a job *before* `find-jobs` sees it. A successful scrape therefore proves execution of the configured search, not that the configuration covers every desired role. See [Retrieval maintenance and coverage](#retrieval-maintenance-and-coverage) for the separate audit and reconciliation workflow.
 

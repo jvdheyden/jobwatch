@@ -524,16 +524,17 @@ if [[ $DISCOVERY_STATUS -eq 0 && ! -f "$DISCOVERY_TIMEOUT_FLAG" ]]; then
       --discovery "$DISCOVERY_ARTIFACT" --after "$PROMPT_FILE")"; then
     read -r REVIEW_RUN_ID REVIEW_FINGERPRINT <<< "$REVIEW_PREPARATION"
     REVIEW_PATH="artifacts/reviews/$TRACK/$REVIEW_RUN_ID.json"
-    REVIEW_RECEIPT="artifacts/reviews/$TRACK/$REVIEW_RUN_ID.receipt.json"
-    REVIEW_DIGEST="artifacts/reviews/$TRACK/$REVIEW_RUN_ID.digest.json"
+    REVIEW_DECISIONS="artifacts/reviews/$TRACK/$REVIEW_RUN_ID.decisions.json"
     log "Wrote candidate review artifact to $REVIEW_PATH"
     DISCOVERY_PROMPT_BLOCK=$(cat <<EOF
-Use ./$REVIEW_PATH as the sole discovery input for this attempt, including source coverage and original match counts. It contains only queued listing bodies. Report review limitations and use review_counts for queued, skipped, and deferred totals. Use this input in place of any discovery artifact paths listed in the track instructions. Do not open the full discovery snapshot or rerun discovery.
-Use seen_jobs.json as usual to exclude previously reported roles, even if their evidence changed and they are queued again.
-Besides the structured digest, write a JSON receipt to ./$REVIEW_RECEIPT with this structure:
-{"run_id":"$REVIEW_RUN_ID","digest_unchanged":false,"batches":[{"source_id":"example","complete":true}]}
-Use source_id from the artifact. A complete batch covers every queued candidate for that source except IDs in the optional deferred array. For a partial batch set complete to false and put only the candidate IDs actually reviewed in the reviewed array. Use deferred for IDs whose descriptions were inspected and found unusable. Omit unattempted batches and leave any unreviewed IDs out. A review can result in zero reportable roles. Use an empty batches array when there are no acknowledgments.
-Read the existing digest at ./artifacts/digests/$TRACK/$TODAY.json if present. On a same-day rerun with a valid existing digest and no newly reportable roles, skip writing a digest and set digest_unchanged to true. Otherwise write the complete structured digest for today to ./$REVIEW_DIGEST and set digest_unchanged to false. Use that output path in place of the digest output path in the track instructions. The runner installs the validated digest and records review history. Keep the receipt out of the digest.
+Use ./$REVIEW_PATH as the sole discovery input for this attempt, including source coverage and original match counts. It contains only queued listing bodies. Use it in place of any discovery artifact paths in the track instructions. Do not open the full discovery snapshot or rerun discovery.
+Keep the track and skills' evidence, admission, deduplication, source audit and ranking rules. Use seen_jobs.json as usual and read ./artifacts/digests/$TRACK/$TODAY.json if present to avoid repeat reporting, even for roles with changed evidence. If that digest is invalid, continue using the prepared review and seen_jobs.json.
+For this invocation, override the track and skills' output instructions. Write only the following JSON object directly to ./$REVIEW_DECISIONS, with no assembly script:
+{"schema_version":1,"run_id":"$REVIEW_RUN_ID","batches":[],"executive_summary":"...","top_matches":[],"other_new_roles":[]}
+Include all six fields. A complete batch is {"source_id":"...","complete":true} and covers every queued candidate except IDs in an optional deferred array. A partial batch uses complete:false and lists only actually reviewed IDs in reviewed and inspected, unusable IDs in deferred. Use defer_all:true with complete:false and no ID lists only when every queued description in that source was inspected and found unusable. Omit unattempted batches and leave untouched candidates out of the ID lists. Rejected and previously reported roles still count as reviewed.
+Use candidate_id for every role. Keep both ranked arrays strongest first. Top matches use fit_score, recommendation, why_match and optional concerns (arrays of strings for reasons and concerns). Other roles use fit_score, recommendation and short_note. Scores are 1–10 or null when genuinely unknown; recommendations are apply_now, watch, or skip. Top matches may include evidence-based team_or_domain, posted_date or updated_date when missing from the input.
+Optional fields: recommended_actions and notes_for_next_run (string arrays), filtered_roles (rows with candidate_id and reason_filtered_out), and source_observations (rows with source_id and limitations as a string array). Put source-specific audit findings there, retaining the Search-quality observation: prefix where applicable. Role rows may refer only to reviewed candidates and each candidate may appear at most once.
+The runner joins these decisions to the evidence and handles coverage, the receipt and same-day history. Include only newly reportable roles in the ranked arrays. Leave both ranked arrays empty and give a clear summary when there are no new roles. Omit copied listing metadata, coverage tables and prior runs.
 EOF
 )
   else
@@ -705,6 +706,11 @@ if [[ $EMPTY_REVIEW_READY -eq 0 ]]; then
 fi
 
 if [[ -n "$REVIEW_RUN_ID" ]]; then
+  if [[ $EMPTY_REVIEW_READY -eq 0 ]]; then
+    "$PYTHON_BIN" "$ROOT/scripts/candidate_reviews.py" --root "$ROOT" --track "$TRACK" --date "$TODAY" \
+      assemble --run-id "$REVIEW_RUN_ID" --fingerprint "$REVIEW_FINGERPRINT"
+    log "Assembled candidate review artifacts from decisions"
+  fi
   "$PYTHON_BIN" "$ROOT/scripts/candidate_reviews.py" --root "$ROOT" --track "$TRACK" --date "$TODAY" \
     commit --run-id "$REVIEW_RUN_ID" --fingerprint "$REVIEW_FINGERPRINT"
   log "Validated candidate review receipt and recorded acknowledgments"
