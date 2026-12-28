@@ -251,7 +251,7 @@ def discover_bwi_jobboard(source: SourceConfig, terms: list[str], timeout_second
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="complete",
+        status="partial" if limitations else "complete",
         listing_pages_scanned=1,
         search_terms_tried=terms,
         result_pages_scanned=f"bwi_job_details={opened_pages}",

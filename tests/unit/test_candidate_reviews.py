@@ -4,10 +4,12 @@ from dataclasses import asdict
 import pytest
 
 from candidate_reviews import assemble, commit, history_path, prepare, review_paths
+from digest_email import render_digest_email
 from digest_json import digest_artifact_path, render_digest_markdown
 from discover import http
 from discover.core import SourceConfig
 from discover.sources.eightfold import discover_infineon_api
+from discover.sources.lever import discover_lever_json
 from discover.sources.thales import discover_thales_html
 from source_config import write_json_atomic
 
@@ -387,7 +389,7 @@ def test_assembly_joins_rankings_and_preserves_partial_review_and_source_failure
         other_new_roles=[{"candidate_id": second, "fit_score": 6, "recommendation": "watch",
                           "short_note": "Related work with a broader remit."}],
         filtered_roles=[{"candidate_id": filtered, "reason_filtered_out": "Outside the desired role family."}],
-        source_observations=[{"source_id": "board", "limitations": [
+        source_observations=[{"source_id": "unattempted", "limitations": [
             "Search-quality observation: Configured terms may miss platform roles.",
         ]}],
     )
@@ -427,22 +429,76 @@ def test_assembly_joins_rankings_and_preserves_partial_review_and_source_failure
         "1 newly deferred. 1 left untouched."
     )
     assert coverage[1]["limitations"] == [
-        "Page three unavailable.", "Search-quality observation: Configured terms may miss platform roles.",
+        "Page three unavailable.",
         "Deferred for unusable descriptions: Missing JD.", "Left unreviewed: Untouched Role.",
         "Missing descriptions: Missing JD.",
     ]
     assert coverage[2]["limitations"] == ["Connection failed."]
-    assert coverage[3]["limitations"] == ["Left unreviewed: Other Role."]
+    assert coverage[3]["limitations"] == [
+        "Search-quality observation: Configured terms may miss platform roles.",
+        "Left unreviewed: Other Role.",
+    ]
     markdown = render_digest_markdown(digest)
     assert "Three new roles worth a closer look." in markdown
     assert "Connection failed." in markdown
     assert "1 left untouched." in markdown
+    assert "2 complete, 1 partial, 1 failed." in render_digest_email(digest).body
     assert {cid: entry["status"] for cid, entry in json.loads(history.read_text())["candidates"].items()} == {
         first: "reviewed", second: "reviewed", filtered: "reviewed", deferred: "deferred",
     }
     next_review, _ = prepare_review(tmp_path, examples, board, offline, unattempted)
     assert next_review["review_counts"] == {"queued": 3, "skipped": 3, "deferred": 1}
     assert [c["candidate_id"] for c in next_review["sources"][1]["candidates"]] == [untouched]
+
+
+def test_untitled_lever_deferral_preserves_ranked_job_and_history(tmp_path, monkeypatch):
+    board = SourceConfig("Lever Board", "https://jobs.lever.co/example", "lever_json", None, "every_run")
+    ranked_url = f"{board.url}/ranked"
+    untitled_url = f"{board.url}/untitled"
+    # Real Lever discovery can match the team even when the title is null.
+    monkeypatch.setattr(http, "fetch_json", lambda *_: [
+        {"id": "ranked", "text": "Security Engineer", "hostedUrl": ranked_url,
+         "descriptionPlain": "Build security libraries."},
+        {"id": "untitled", "text": None, "hostedUrl": untitled_url, "categories": {"team": "Security"}},
+    ])
+    coverage = discover_lever_json(board, ["security"], 5)
+    candidates = [asdict(candidate) for candidate in coverage.candidates]
+    review, fingerprint = prepare_review(tmp_path, candidates)
+    ranked, deferred = [c["candidate_id"] for c in queued(review)]
+    decisions = decisions_for(
+        review, top_matches=[top_match(ranked)],
+        batches=[{"source_id": "example", "complete": True, "deferred": [deferred]}],
+    )
+    stage_decisions(tmp_path, review, fingerprint, decisions)
+    commit(tmp_path, "demo", DATE, review["run_id"], fingerprint)
+    digest = json.loads(digest_artifact_path("demo", DATE, tmp_path).read_text())
+    [run] = digest["runs"]
+    assert [role["title"] for role in run["top_matches"]] == ["Security Engineer"]
+    assert run["source_notes"][0]["limitations"] == [
+        f"Deferred for unusable descriptions: {untitled_url}.",
+        f"Missing descriptions: {untitled_url}.",
+    ]
+    next_review, _ = prepare_review(tmp_path, candidates)
+    assert next_review["review_counts"] == {"queued": 0, "skipped": 1, "deferred": 1}
+
+
+@pytest.mark.parametrize(("value", "evidence"), [
+    ("on-site", "On-site only. No remote work is possible."),
+    ("unknown", "Remote meetings are mentioned, but the posting gives no work arrangement."),
+])
+def test_work_arrangement_override_reaches_markdown_and_email(tmp_path, value, evidence):
+    review, fingerprint = prepare_review(tmp_path, [posting(remote="remote", description=evidence)])
+    cid = queued(review)[0]["candidate_id"]
+    draft, _ = stage_decisions(tmp_path, review, fingerprint, decisions_for(
+        review, top_matches=[top_match(cid, remote_override={"value": value, "evidence": evidence})],
+    ))
+    digest = json.loads(draft.read_text())
+    [role] = digest["runs"][0]["top_matches"]
+    assert role["remote"] == value
+    markdown = render_digest_markdown(digest)
+    assert f"Remote: {value}" in markdown
+    assert evidence in markdown
+    assert f"Remote: {value}" in render_digest_email(digest).body
 
 
 @pytest.mark.parametrize("fully_deferred", [False, True])
@@ -477,6 +533,7 @@ def test_large_source_uses_one_batch_and_no_role_rows(tmp_path, fully_deferred):
     "missing_required", "version", "run_id", "wrong_array", "history", "commit_flag", "artifact_path",
     "unknown_id", "duplicate_id", "cross_source", "deferred_role", "unattempted_role",
     "invalid_score", "invalid_recommendation", "wrong_bullets", "copied_metadata", "duplicate_observation",
+    "unsupported_remote_override", "missing_remote_evidence",
     "overlapping_acknowledgments", "complete_with_reviewed", "ambiguous_deferral", "duplicate_batch",
 ])
 def test_invalid_decisions_cannot_stage_outputs(tmp_path, invalid):
@@ -518,6 +575,10 @@ def test_invalid_decisions_cannot_stage_outputs(tmp_path, invalid):
         match["concerns"] = "Not an array"
     elif invalid == "copied_metadata":
         match["company"] = "Invented"
+    elif invalid == "unsupported_remote_override":
+        match["remote_override"] = {"value": "maybe remote", "evidence": "Discuss travel."}
+    elif invalid == "missing_remote_evidence":
+        match["remote_override"] = {"value": "on-site", "evidence": " "}
     elif invalid == "duplicate_observation":
         decision["source_observations"] = [{"source_id": "example", "limitations": ["Observation"]}] * 2
     elif invalid == "overlapping_acknowledgments":

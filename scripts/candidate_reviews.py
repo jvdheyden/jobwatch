@@ -264,10 +264,19 @@ DECISION_OPTIONAL = {"recommended_actions", "notes_for_next_run", "filtered_role
 RANKING_FIELDS = {"candidate_id", "fit_score", "recommendation"}
 RANKING_DETAILS = ("team_or_domain", "posted_date", "updated_date")
 ROLE_FIELDS = {
-    "top_matches": (RANKING_FIELDS | {"why_match"}, {"concerns", *RANKING_DETAILS}),
+    "top_matches": (RANKING_FIELDS | {"why_match"}, {"concerns", "remote_override", *RANKING_DETAILS}),
     "other_new_roles": (RANKING_FIELDS | {"short_note"}, set()),
     "filtered_roles": ({"candidate_id", "reason_filtered_out"}, set()),
 }
+
+
+def decision_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key in decisions: {key!r}")
+        result[key] = value
+    return result
 
 
 def decision_fields(value: dict, field: str, required: set[str], optional=()) -> None:
@@ -319,7 +328,7 @@ def assemble_role(category: str, judgment: dict, source: dict, candidate: dict) 
         "company": candidate["employer"],
         "title": candidate["title"],
         "listing_url": optional_evidence(candidate.get("url")),
-        **{key: value for key, value in judgment.items() if key != "candidate_id"},
+        **{key: value for key, value in judgment.items() if key not in {"candidate_id", "remote_override"}},
     }
     if category != "filtered_roles":
         role.update(
@@ -336,6 +345,15 @@ def assemble_role(category: str, judgment: dict, source: dict, candidate: dict) 
             role[key] = optional_evidence(candidate.get(key)) or judgment.get(key)
         for key in ("why_match", "concerns"):
             role[key] = decision_lines(role.get(key, []), key)
+        if "remote_override" in judgment:
+            override = judgment["remote_override"]
+            decision_fields(override, "remote_override", {"value", "evidence"})
+            value = decision_text(override["value"], "remote_override.value")
+            if value not in {"remote", "hybrid", "on-site", "unknown"}:
+                raise ValueError("Invalid remote_override.value")
+            evidence = decision_text(override["evidence"], "remote_override.evidence")
+            role["remote"] = value
+            role["concerns"].append(f"Work arrangement evidence: {evidence}")
     return role
 
 
@@ -345,6 +363,12 @@ def source_coverage(source: dict, note: str) -> dict:
         "result_pages_summary": source.get("result_pages_scanned"),
         "note": note,
     }
+
+
+def candidate_label(candidate: dict) -> str:
+    title = (candidate.get("title") or "").strip()
+    url = (candidate.get("url") or "").strip()
+    return title or url or candidate["candidate_id"]
 
 
 def review_source_note(source: dict, reviewed: set, deferred: set, observations: list[str]) -> dict:
@@ -363,7 +387,7 @@ def review_source_note(source: dict, reviewed: set, deferred: set, observations:
         ("Missing descriptions", [c for c in source["candidates"] if not (c.get("description") or "").strip()]),
     ):
         if candidates:
-            limitations.append(f"{label}: {', '.join(c['title'] for c in candidates)}.")
+            limitations.append(f"{label}: {', '.join(candidate_label(c) for c in candidates)}.")
     return {**coverage, "limitations": limitations}
 
 
@@ -428,7 +452,7 @@ def unchanged_daily_digest(root: Path, review: dict) -> dict | None:
 def assemble(root: Path, track: str, date: str, run_id: str, expected_fingerprint: str) -> None:
     review = load_prepared_review(root, track, date, run_id, expected_fingerprint)
     review_path, receipt_path = review_paths(root, track, run_id)
-    decisions = read_json_payload(review_path.with_suffix(".decisions.json"))
+    decisions = json.loads(review_path.with_suffix(".decisions.json").read_text(), object_pairs_hook=decision_object)
     run, batches = assemble_decisions(review, decisions, str(review_path.relative_to(root)))
     existing = unchanged_daily_digest(root, review)
     unchanged = existing is not None and not (run["top_matches"] or run["other_new_roles"])

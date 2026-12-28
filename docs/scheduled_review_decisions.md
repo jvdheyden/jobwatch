@@ -27,6 +27,13 @@ arrays of non-empty strings. They may also supply `team_or_domain`,
 evidence and missing from the input. Other roles require a non-empty
 `short_note`.
 
+When posting evidence warrants correcting a top match's work arrangement,
+include `remote_override` with `value` set to `remote`, `hybrid`, `on-site`,
+or `unknown`, and a non-empty `evidence` string quoting or summarizing the
+relevant posting text. Use `unknown` when the evidence calls the reported
+arrangement into question and the correct one is unclear. The digest shows
+the replacement value and records the evidence under concerns.
+
 ## Batches
 
 Each batch includes exactly one prepared `source_id` and a boolean
@@ -55,8 +62,9 @@ Each batch includes exactly one prepared `source_id` and a boolean
   source-specific audit findings here, including the `Search-quality observation:`
   prefix where applicable. These findings extend the source's coverage notes.
 
-The runner rejects extra fields, listing metadata supplied by the agent, and
-invalid references. Python takes listing and coverage fields from the prepared
-input. It stages a receipt and any digest draft. A valid same-day digest gets
+The runner rejects duplicate JSON keys at every level, extra fields, copied
+listing metadata, and invalid references. Python takes listing and coverage
+fields from the prepared input and applies any supported work arrangement
+correction. It stages a receipt and any digest draft. A valid same-day digest gets
 an update only when a ranked array contains a new role. Commit validates the
 staged artifacts and checks for conflicts before recording acknowledgments.

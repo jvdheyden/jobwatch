@@ -169,6 +169,7 @@ def test_no_sources_due_and_empty_delivery_retry_skip_the_agent(workflow):
 
 @pytest.mark.parametrize('behavior', [
     'malformed', 'invalid_schema', 'missing', 'failure', 'timeout', 'wrong_run', 'unknown_id', 'inject_history',
+    'duplicate_top_matches', 'duplicate_batch_key',
 ])
 def test_unsuccessful_agent_output_cannot_advance_state_or_deliver(workflow, behavior):
     root, board, run = workflow
@@ -182,6 +183,8 @@ def test_unsuccessful_agent_output_cannot_advance_state_or_deliver(workflow, beh
     assert not (root / 'tracks/demo/candidate_review_history.json').exists()
     assert not (root / 'artifacts/digests/demo/2030-01-15.json').exists()
     assert not (root / 'graph/pages').exists()
+    assert not list((root / 'artifacts/reviews/demo').glob('*.receipt.json'))
+    assert not list((root / 'artifacts/reviews/demo').glob('*.digest.json'))
     result, log = run(deliver=False)
     assert result.returncode == 0, log
     assert [c['title'] for c in review_input(root)['sources'][0]['candidates']] == [
