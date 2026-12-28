@@ -122,7 +122,7 @@ def source_coverage(root: Path, track: str, today: date, review: dict) -> str:
             not_due.append(label)
             continue
 
-        rule = rules.get(source_id)
+        rule = rules.get(source_id) or rules.get(source.source)
         terms = normalize_terms(track_terms, rule)
         if rule and rule.mode == "override":
             term_config = f"override with {compact(terms)}"

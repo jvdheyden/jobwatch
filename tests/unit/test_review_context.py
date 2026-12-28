@@ -56,7 +56,7 @@ def test_context_composes_canonical_inputs_without_candidate_bodies(tmp_path, re
             configured("failed", search_terms={"mode": "override", "terms": ["Operations"]}),
             configured("static", discovery_mode="leastauthority_careers",
                        search_terms={"mode": "override", "terms": []}),
-            configured("unclear"),
+            configured("unclear", name="failed"),
             configured("missing"),
             configured("monthly", cadence_group="every_month"),
         ],
@@ -106,9 +106,10 @@ def test_context_composes_canonical_inputs_without_candidate_bodies(tmp_path, re
     assert "Unknown Posting" not in context
     assert 'override with ["Operations"]' in context and "Board unavailable." in context
     assert "Reported status: failed. Matches: 0." in context
-    static_section = context.split("### Static")[1].split("### Unclear")[0]
+    static_section, unclear_section = context.split("### Static")[1].split("### failed (`unclear`)")
     assert "override with []" in static_section and "terms tried=[]" in static_section
     assert "Missing coverage" not in static_section and "No terms reported" not in static_section
+    assert 'override with ["Operations"]' in unclear_section.split("### Missing")[0]
     assert context.count("No terms reported. Check whether") == 1
     assert "Due source missing from the prepared artifact" in context
     assert "no corresponding decision source ID" in context

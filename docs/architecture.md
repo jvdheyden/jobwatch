@@ -166,8 +166,11 @@ review fingerprint and builds a brief from the track instructions, CV,
 preferences, selected sections of both canonical skills, and discovery coverage.
 It resolves configured terms, native filters, and due sources using the discovery
 helpers. The runner sends the brief over stdin from a private temporary prompt
-file and removes the file on exit. If preparation fails, the runner uses the
-original file-reading prompt for the same queue.
+file and removes the file on exit. Codex uses an ephemeral session, Claude uses
+its existing no-persistence mode, and the runner removes the Gemini recording
+by its invocation-specific session ID. Gemini error reports also use temporary
+storage. If preparation fails, the runner uses the original file-reading prompt
+for the same queue.
 
 In one session, `find-jobs` checks admission, duplicates, and retrieval quality,
 then `rank-jobs` scores the admitted roles. The agent reads candidate bodies in
@@ -243,7 +246,10 @@ same review and decisions paths before launching the agents.
 
 For the December 25 and 28, 2026 queues, use Sol at medium effort and measure
 requests, uncached input, cached input, output tokens, and estimated cost with the
-local token tracker. Compare validation failures, Apply recommendations,
+local token tracker. Use the same CLI session flags in both variants. If the
+tracker reads Codex session files, capture them in isolated temporary CLI state
+for both variants and remove them after collecting the metrics. Compare
+validation failures, Apply recommendations,
 duplicates, deferrals, untouched candidates, and source coverage before
 attributing savings to the prepared context.
 
