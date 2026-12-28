@@ -7,7 +7,7 @@ from difflib import SequenceMatcher
 from itertools import combinations
 import json
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, parse_qsl, urlsplit
 
 from candidate_reviews import normalized_posting_url, valid_existing_digest
 from digest_json import digest_artifact_path
@@ -19,9 +19,14 @@ MAX_SECTION_BYTES = 8 * 1024
 MAX_MATCHES = 3
 CLOSE_TITLE_RATIO = 0.85
 UNKNOWN_TEXT = {"", "unknown", "unknown company", "unknown employer", "unknown title",
-                "untitled", "n a", "na", "none", "unspecified", "not available"}
+                "untitled", "n a", "na", "none", "unspecified", "not available",
+                "hiring post", "hn employer"}
 BOARD_PATHS = {"career", "careers", "job", "jobs", "vacancies", "openings",
                "open-positions", "job-search", "search-jobs"}
+HOSTED_BOARD_DOMAINS = {"jobs.lever.co", "jobs.ashbyhq.com", "boards.greenhouse.io",
+                        "job-boards.greenhouse.io"}
+POSTING_QUERY_KEYS = {"gh_jid", "id", "job", "job_id", "jobid", "posting_id", "postingid",
+                      "req", "req_id", "requisition_id", "requisitionid"}
 
 
 def lookup_text(value: str | None) -> str:
@@ -97,6 +102,20 @@ def load_reported_roles(root: Path, track: str, review_date: str):
     return status, roles, boards
 
 
+def shared_board_url(parsed: SplitResult) -> bool:
+    tail = parsed.path.rsplit("/", 1)[-1].lower()
+    if not parsed.query and (not tail or tail in BOARD_PATHS):
+        return True
+
+    # These hosted boards use a tenant slug in the first path segment. A
+    # cross-source link may reach that board even when it isn't in source_url.
+    host = parsed.hostname or ""
+    hosted_board = host in HOSTED_BOARD_DOMAINS or (host.startswith("jobs.") and host.endswith(".lever.co"))
+    return (hosted_board and parsed.path.count("/") == 1
+            and not any(key.lower() in POSTING_QUERY_KEYS and value.strip()
+                        for key, value in parse_qsl(parsed.query)))
+
+
 class Posting:
     def __init__(self, company, title, location, url, alternate_url, boards):
         self.company = lookup_text(company)
@@ -107,9 +126,7 @@ class Posting:
         for key, fragment in self.links:
             if not key or key in boards:
                 continue
-            parsed = urlsplit(key)
-            tail = parsed.path.rsplit("/", 1)[-1].lower()
-            if not parsed.query and (not tail or tail in BOARD_PATHS):
+            if shared_board_url(urlsplit(key)):
                 continue
             self.specific_links[key].add(fragment)
 

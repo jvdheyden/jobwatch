@@ -155,6 +155,39 @@ def test_groups_same_queue_aliases_and_preserves_ambiguity(tmp_path):
     assert result["candidates_checked"] == 8
 
 
+@pytest.mark.parametrize("board", [
+    "https://jobs.lever.co/acme",
+    "https://jobs.eu.lever.co/acme?department=engineering",
+    "https://jobs.ashbyhq.com/acme",
+    "https://job-boards.greenhouse.io/acme",
+])
+def test_hosted_board_links_are_shared_even_when_found_on_another_source(tmp_path, board):
+    detail = "https://boards.greenhouse.io/acme?gh_jid=14"
+    save_seen(tmp_path, seen("Chemist", board), seen("Writer", detail))
+    result = data(checks(tmp_path, {
+        "source_url": "https://forum.example/hiring",
+        "candidates": [
+            candidate("a", "Architect", board),
+            candidate("b", "Ecologist", board),
+            candidate("c", "Writer", detail + "&utm_campaign=forum"),
+        ],
+    }))
+    assert set(result["prior_matches"]) == {"c"}
+    assert result["prior_matches"]["c"]["matches"][0]["reason"] == "posting_url"
+    assert result["same_queue_aliases"] == []
+
+
+def test_placeholder_hiring_metadata_cannot_supply_a_text_match(tmp_path):
+    base = "https://forum.example/item?id="
+    save_seen(tmp_path, seen("Hiring post", base + "1"), seen("Engineer", base + "7", company="HN employer"))
+    result = data(checks(tmp_path, {"candidates": [
+        candidate("a", "Hiring post", base + "2"),
+        candidate("b", "Engineer", base + "8", employer="HN employer"),
+    ]}))
+    assert result["candidates_checked"] == 2
+    assert result["prior_matches"] == {}
+
+
 def test_ranks_and_caps_matches_in_stable_order(tmp_path):
     base = "https://acme.example/job/"
     jobs = [seen("Platform Engineer", base + url, reported=day) for url, day in
