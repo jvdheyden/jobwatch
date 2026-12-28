@@ -1,5 +1,6 @@
 import json
 from dataclasses import asdict
+import sys
 
 import pytest
 
@@ -359,6 +360,114 @@ def top_match(candidate_id, **changes):
     }
 
 
+def decision_cli(run_cmd, repo_root, root, command, review, fingerprint):
+    return run_cmd(
+        sys.executable, "-B", str(repo_root / "scripts/candidate_reviews.py"),
+        "--root", ".", "--track", "demo", "--date", DATE, command,
+        "--run-id", review["run_id"], "--fingerprint", fingerprint, cwd=root,
+    )
+
+
+def workspace_snapshot(root):
+    return {
+        path.relative_to(root): (path.read_bytes(), path.stat().st_mtime_ns) if path.is_file() else None
+        for path in root.rglob("*")
+    }
+
+
+def test_documented_example_checks_and_assembles_without_optional_arrays(tmp_path, repo_root, run_cmd):
+    evidence = "Two office days per week."
+    board = source("board", [
+        posting(f"{BOARD}?req=board", title="Adjacent Role"),
+        posting(f"{BOARD}?req=deferred", title="Missing Board Description", description=""),
+        posting(f"{BOARD}?req=untouched", title="Untouched Role"),
+    ], status="partial", limitations=["Page unavailable."])
+    archive = source("archive", [posting(title="Missing Archive Description", description="")])
+    review, fingerprint = prepare_review(tmp_path, [posting(remote="remote", description=evidence)], board, archive)
+    [top] = [candidate["candidate_id"] for candidate in queued(review)]
+    other, deferred, untouched = [candidate["candidate_id"] for candidate in review["sources"][1]["candidates"]]
+    archive_id = review["sources"][2]["candidates"][0]["candidate_id"]
+    contract = (repo_root / "docs/scheduled_review_decisions.md").read_text()
+    example = contract.split("```json\n", 1)[1].split("```", 1)[0]
+    for placeholder, actual in (
+        ("example-run", review["run_id"]), ("lab", "example"),
+        ("c_a", top), ("c_b", other), ("c_c", deferred),
+    ):
+        example = example.replace(json.dumps(placeholder), json.dumps(actual))
+    path, receipt = review_paths(tmp_path, "demo", review["run_id"])
+    path.with_suffix(".decisions.json").write_text(example)
+    before = workspace_snapshot(tmp_path)
+    result = decision_cli(run_cmd, repo_root, tmp_path, "check-decisions", review, fingerprint)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "Decisions are valid.\n"
+    assert workspace_snapshot(tmp_path) == before
+
+    assemble(tmp_path, "demo", DATE, review["run_id"], fingerprint)
+    assert json.loads(receipt.read_text())["batches"] == [
+        {"source_id": "example", "complete": True},
+        {"source_id": "board", "complete": False, "reviewed": [other], "deferred": [deferred]},
+        {"source_id": "archive", "complete": False, "deferred": [archive_id]},
+    ]
+    commit(tmp_path, "demo", DATE, review["run_id"], fingerprint)
+    digest = json.loads(digest_artifact_path("demo", DATE, tmp_path).read_text())
+    rendered = render_digest_markdown(digest)
+    assert "Remote: hybrid" in rendered
+    assert f"Work arrangement evidence: {evidence}" in rendered
+    [run] = digest["runs"]
+    assert [row["title"] for row in run["other_new_roles"]] == ["Adjacent Role"]
+    _, board_note, archive_note = run["source_notes"]
+    assert board_note["status"] == "partial"
+    assert "1 reviewed this run. 1 newly deferred. 1 left untouched." in board_note["note"]
+    assert board_note["limitations"] == [
+        "Page unavailable.", "Deferred for unusable descriptions: Missing Board Description.",
+        "Left unreviewed: Untouched Role.", "Missing descriptions: Missing Board Description.",
+    ]
+    assert archive_note["limitations"] == [
+        "Deferred for unusable descriptions: Missing Archive Description.",
+        "Missing descriptions: Missing Archive Description.",
+    ]
+    assert untouched not in json.loads(history_path(tmp_path, "demo").read_text())["candidates"]
+
+
+@pytest.mark.parametrize(("batch_extra", "top_extra", "other_extra", "diagnostic"), [
+    ({}, {"remote_override": "hybrid", "evidence": "Quote"}, {}, ("top_matches[0]", "unexpected", "evidence",
+                                                               "remote_override.value", "remote_override.evidence")),
+    ({}, {"remote_override_evidence": "Quote"}, {"why_match": ["Extra"]},
+     ("top_matches[0]", "unexpected", "remote_override_evidence", "remote_override.evidence")),
+    ({}, {"remote_override": "hybrid"}, {}, ("top_matches[0].remote_override", "expected an object", "evidence", "value")),
+    ({}, {"remote_override": {"value": "hybrid"}}, {}, ("top_matches[0].remote_override", "missing evidence")),
+    ({"inspected": []}, {}, {}, ("batches[0]", "unexpected", "inspected", "complete", "reviewed", "deferred")),
+    ({}, {}, {"team_or_domain": "Extra", "concerns": ["Extra"]},
+     ("other_new_roles[0]", "unexpected", "team_or_domain", "concerns", "candidate_id, fit_score, recommendation, short_note")),
+])
+def test_check_and_assemble_reject_malformed_decisions_without_writes(
+    tmp_path, repo_root, run_cmd, batch_extra, top_extra, other_extra, diagnostic,
+):
+    description = "Private posting body"
+    review, fingerprint = prepare_review(tmp_path, [
+        posting(description=description), posting(f"{BOARD}?req=other"),
+    ])
+    top, other = [candidate["candidate_id"] for candidate in queued(review)]
+    decisions = decisions_for(
+        review, batches=[{"source_id": "example", "complete": True, **batch_extra}],
+        top_matches=[top_match(top, **top_extra)],
+        other_new_roles=[{"candidate_id": other, "fit_score": 6, "recommendation": "watch",
+                          "short_note": "Adjacent role.", **other_extra}],
+    )
+    path, _ = review_paths(tmp_path, "demo", review["run_id"])
+    path.with_suffix(".decisions.json").write_text(json.dumps(decisions))
+    before = workspace_snapshot(tmp_path)
+    checked = decision_cli(run_cmd, repo_root, tmp_path, "check-decisions", review, fingerprint)
+    assert workspace_snapshot(tmp_path) == before
+    assembled = decision_cli(run_cmd, repo_root, tmp_path, "assemble", review, fingerprint)
+    assert workspace_snapshot(tmp_path) == before
+    assert checked.returncode == assembled.returncode == 1
+    assert not checked.stdout
+    assert checked.stderr == assembled.stderr
+    assert all(fragment in checked.stderr for fragment in diagnostic), checked.stderr
+    assert description not in checked.stderr
+
+
 def test_assembly_joins_rankings_and_preserves_partial_review_and_source_failure(tmp_path):
     examples = [
         posting(f"{BOARD}?req=first", title="First Engineer", alternate_url="  ", team_or_domain="Platforms"),
@@ -634,7 +743,7 @@ def test_invalid_decisions_cannot_stage_outputs(tmp_path, invalid):
     assert not history_path(tmp_path, "demo").exists()
 
 
-def test_filtered_examples_alone_commit_without_changing_valid_digest(tmp_path):
+def test_filtered_examples_alone_commit_without_changing_valid_digest(tmp_path, repo_root, run_cmd):
     daily = digest_artifact_path("demo", DATE, tmp_path)
     write_json_atomic(daily, {
         "schema_version": 1, "track": "demo", "date": DATE,
@@ -643,9 +752,32 @@ def test_filtered_examples_alone_commit_without_changing_valid_digest(tmp_path):
     original = daily.read_bytes()
     review, fingerprint = prepare_review(tmp_path, [posting()])
     cid = queued(review)[0]["candidate_id"]
-    draft, receipt = stage_decisions(tmp_path, review, fingerprint, decisions_for(
+    decisions = decisions_for(
         review, filtered_roles=[{"candidate_id": cid, "reason_filtered_out": "Outside scope"}],
-    ))
+    )
+    path, receipt = review_paths(tmp_path, "demo", review["run_id"])
+    decision_path = path.with_suffix(".decisions.json")
+    decision_path.write_text(json.dumps(decisions))
+    before = workspace_snapshot(tmp_path)
+    checked = decision_cli(run_cmd, repo_root, tmp_path, "check-decisions", review, fingerprint)
+    assert checked.returncode == 0, checked.stderr
+    assert workspace_snapshot(tmp_path) == before
+
+    # Changing a checked file still fails both validators, even when only
+    # acknowledgments would be committed.
+    decisions["filtered_roles"][0]["reason_filtered_out"] = []
+    decision_path.write_text(json.dumps(decisions))
+    before = workspace_snapshot(tmp_path)
+    checked = decision_cli(run_cmd, repo_root, tmp_path, "check-decisions", review, fingerprint)
+    assert checked.returncode == 1
+    assert "filtered_roles[0].reason_filtered_out" in checked.stderr
+    assert workspace_snapshot(tmp_path) == before
+    with pytest.raises(ValueError, match="reason_filtered_out"):
+        assemble(tmp_path, "demo", DATE, review["run_id"], fingerprint)
+    assert workspace_snapshot(tmp_path) == before
+
+    decisions["filtered_roles"][0]["reason_filtered_out"] = "Outside scope"
+    draft, receipt = stage_decisions(tmp_path, review, fingerprint, decisions)
     assert not draft.exists()
     assert json.loads(receipt.read_text())["digest_unchanged"] is True
     commit(tmp_path, "demo", DATE, review["run_id"], fingerprint)
@@ -654,7 +786,7 @@ def test_filtered_examples_alone_commit_without_changing_valid_digest(tmp_path):
 
 
 @pytest.mark.parametrize("change", ["input", "criteria", "digest_before_assemble", "digest_before_commit", "receipt", "draft"])
-def test_changed_inputs_and_tampered_staged_outputs_do_not_advance_history(tmp_path, change):
+def test_changed_inputs_and_tampered_staged_outputs_do_not_advance_history(tmp_path, repo_root, run_cmd, change):
     daily = digest_artifact_path("demo", DATE, tmp_path)
     original_run = {"kind": "initial", "generated_at": f"{DATE}T00:00:00Z", "legacy_field": "keep"}
     existing = {"schema_version": 1, "track": "demo", "date": DATE, "runs": [original_run]}
@@ -670,8 +802,15 @@ def test_changed_inputs_and_tampered_staged_outputs_do_not_advance_history(tmp_p
         write_json_atomic(daily, existing)
     before = daily.read_bytes()
     if change in {"input", "digest_before_assemble"}:
+        path, _ = review_paths(tmp_path, "demo", run_id)
+        path.with_suffix(".decisions.json").write_text(json.dumps(decisions))
+        snapshot = workspace_snapshot(tmp_path)
+        checked = decision_cli(run_cmd, repo_root, tmp_path, "check-decisions", review, fingerprint)
+        assert checked.returncode == 1
+        assert "changed" in checked.stderr
+        assert workspace_snapshot(tmp_path) == snapshot
         with pytest.raises(ValueError, match="changed"):
-            stage_decisions(tmp_path, review, fingerprint, decisions)
+            assemble(tmp_path, "demo", DATE, run_id, fingerprint)
     else:
         draft, receipt = stage_decisions(tmp_path, review, fingerprint, decisions)
         assert json.loads(draft.read_text())["runs"][0] == original_run

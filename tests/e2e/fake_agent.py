@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -87,6 +88,10 @@ if review_path:
         decisions['schema_version'] = 999
     elif behavior == 'inject_history':
         decisions['runs'] = [{'kind': 'initial', 'top_matches': []}]
+    if behavior in {'correct_format', 'bad_format_unchecked', 'bad_format_unresolved'}:
+        roles[0].update(remote_override={'value': 'hybrid'}, evidence='Two office days per week.')
+    if behavior == 'bad_format_unresolved':
+        roles[1]['remote_override'] = 'hybrid'
     output = artifact.with_suffix('.decisions.json')
     raw = json.dumps(decisions, separators=(',', ':'))
     if behavior == 'malformed':
@@ -96,6 +101,25 @@ if review_path:
     elif behavior == 'duplicate_batch_key':
         raw = raw.replace('"complete":true', '"complete":false,"complete":true', 1)
     output.write_text(raw + '\n')
+    if behavior in {'correct_format', 'bad_format_unresolved'}:
+        command = shlex.split(prompt.split('run this check from the repo root:\n', 1)[1].splitlines()[0])
+        assert command[0] == str(root / '.venv/bin/python')
+        assert command[1:3] == ['-B', './scripts/candidate_reviews.py']
+        checked = subprocess.run(command, cwd=root, capture_output=True, text=True)
+        assert checked.returncode == 1 and "top_matches[0]: unexpected 'evidence'" in checked.stderr, checked
+        assert not artifact.with_suffix('.digest.json').exists()
+        assert not artifact.with_suffix('.receipt.json').exists()
+        roles[0]['remote_override']['evidence'] = roles[0].pop('evidence')
+        output.write_text(json.dumps(decisions) + '\n')
+        checked = subprocess.run(command, cwd=root, capture_output=True, text=True)
+        if behavior == 'correct_format':
+            assert checked.returncode == 0, checked
+            print('Synthetic agent corrected decisions and passed the check.')
+        else:
+            assert checked.returncode == 1 and 'top_matches[1].remote_override: expected an object' in checked.stderr, checked
+            print('Synthetic agent checked once more and found an unresolved error.')
+        assert not artifact.with_suffix('.digest.json').exists()
+        assert not artifact.with_suffix('.receipt.json').exists()
     raise SystemExit(0)
 
 daily_digest.parent.mkdir(parents=True, exist_ok=True)

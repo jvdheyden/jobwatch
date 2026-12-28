@@ -525,17 +525,33 @@ if [[ $DISCOVERY_STATUS -eq 0 && ! -f "$DISCOVERY_TIMEOUT_FLAG" ]]; then
     read -r REVIEW_RUN_ID REVIEW_FINGERPRINT <<< "$REVIEW_PREPARATION"
     REVIEW_PATH="artifacts/reviews/$TRACK/$REVIEW_RUN_ID.json"
     REVIEW_DECISIONS="artifacts/reviews/$TRACK/$REVIEW_RUN_ID.decisions.json"
+    printf -v REVIEW_CHECK_COMMAND '%q ' "$PYTHON_BIN" -B ./scripts/candidate_reviews.py \
+      --root . --track "$TRACK" --date "$TODAY" check-decisions \
+      --run-id "$REVIEW_RUN_ID" --fingerprint "$REVIEW_FINGERPRINT"
     log "Wrote candidate review artifact to $REVIEW_PATH"
     DISCOVERY_PROMPT_BLOCK=$(cat <<EOF
 Use ./$REVIEW_PATH as the sole discovery input for this attempt, including source coverage and original match counts. It contains only queued listing bodies. Use it in place of any discovery artifact paths in the track instructions. Do not open the full discovery snapshot or rerun discovery.
 Keep the track and skills' evidence, admission, deduplication, source audit and ranking rules. Use seen_jobs.json as usual and read ./artifacts/digests/$TRACK/$TODAY.json if present to avoid repeat reporting, even for roles with changed evidence. If that digest is invalid, continue using the prepared review and seen_jobs.json.
-For this invocation, override the track and skills' output instructions. Write only the following JSON object directly to ./$REVIEW_DECISIONS, with no assembly script:
+For this invocation, override the track and skills' output instructions. Write one JSON object directly to ./$REVIEW_DECISIONS with all six required keys:
 {"schema_version":1,"run_id":"$REVIEW_RUN_ID","batches":[],"executive_summary":"...","top_matches":[],"other_new_roles":[]}
-Include all six fields and use each JSON object key at most once per object. A complete batch is {"source_id":"...","complete":true} and covers every queued candidate except IDs in an optional deferred array. A partial batch uses complete:false and lists only actually reviewed IDs in reviewed and inspected, unusable IDs in deferred. Use defer_all:true with complete:false and no ID lists only when every queued description in that source was inspected and found unusable. Omit unattempted batches and leave untouched candidates out of the ID lists. Rejected and previously reported roles still count as reviewed.
-Use candidate_id for every role. Keep both ranked arrays strongest first. Top matches use fit_score, recommendation, why_match and optional concerns (arrays of strings for reasons and concerns). Other roles use fit_score, recommendation and short_note. Scores are 1–10 or null when genuinely unknown; recommendations are apply_now, watch, or skip. Top matches may include evidence-based team_or_domain, posted_date or updated_date when missing from the input.
-When the posting evidence warrants correcting the work arrangement for a top match, use remote_override with a value of remote, hybrid, on-site, or unknown and a non-empty evidence string quoting or summarizing the relevant posting text. Use unknown if the evidence calls the reported arrangement into question and the correct one is unclear.
-Optional fields: recommended_actions and notes_for_next_run (string arrays), filtered_roles (rows with candidate_id and reason_filtered_out), and source_observations (rows with source_id and limitations as a string array). Put source-specific audit findings there, retaining the Search-quality observation: prefix where applicable. Role rows may refer only to reviewed candidates and each candidate may appear at most once.
-The runner joins these decisions to the evidence and handles coverage, the receipt and same-day history. Include only newly reportable roles in the ranked arrays. Leave both ranked arrays empty and give a clear summary when there are no new roles. Omit copied listing metadata, coverage tables and prior runs.
+Use unique JSON keys. Replace example IDs and text with IDs and evidence from this run. Use each source at most once:
+  Complete: {"source_id":"lab","complete":true}
+  Partial: {"source_id":"board","complete":false,"reviewed":["c_b"],"deferred":["c_c"]}
+  All unusable: {"source_id":"archive","complete":false,"defer_all":true}
+Complete covers all queued IDs except an optional deferred array. Omit reviewed for a complete batch. In partial batches, list only reviewed IDs and IDs explicitly deferred for unusable descriptions, with no overlap. Use defer_all with complete false and no ID lists, only after inspecting every queued description and finding all unusable. "inspected" is never a key. Omit unattempted batches and untouched IDs. Rejected and previously reported roles still count as reviewed.
+
+Top match with an optional work arrangement correction:
+{"candidate_id":"c_a","fit_score":8,"recommendation":"watch","why_match":["Relevant systems work."],"remote_override":{"value":"hybrid","evidence":"Two office days per week."}}
+Use remote_override only for a correction supported by posting evidence. Nest the evidence string inside it. Allowed values are remote, hybrid, on-site and unknown. Use unknown if evidence challenges the reported arrangement and the correct one is unclear. Top matches may add concerns (a string array) and evidence-based team_or_domain, posted_date or updated_date when missing from the input.
+Other role (exactly these four keys):
+{"candidate_id":"c_b","fit_score":6,"recommendation":"watch","short_note":"Adjacent role."}
+Use scores from 1–10 or null for unknown fit, and recommendations apply_now, watch or skip. Use each reviewed candidate ID at most once across role arrays. Rank only newly reportable roles, strongest first. Give a clear summary even when both arrays are empty.
+
+Optional root keys are recommended_actions and notes_for_next_run (string arrays), filtered_roles (array of rows with candidate_id and reason_filtered_out), and source_observations (array of rows with source_id and a limitations string array, one row per source). Use filtered_roles only for useful near misses or required audit explanations. Use source_observations for additional findings, including evidence gaps and required audits. Retain the Search-quality observation: prefix where applicable. Python reports source coverage, deferrals and untouched jobs. Omit copied listing metadata, coverage tables and prior runs.
+
+Immediately after writing the decisions, run this check from the repo root:
+${REVIEW_CHECK_COMMAND% }
+If the check reports a correctable format error, fix the file once and run the check once more in this session. Keep rankings, recommendations, evidence and reviewed, deferred and untouched IDs the same. Never invent evidence, broaden a batch or drop a recommendation to pass. If errors persist or inputs changed, stop and report the problem. Leave assembly and commit to the runner. Do not start another agent or repeat discovery.
 EOF
 )
   else

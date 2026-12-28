@@ -24,8 +24,9 @@ Both ranked arrays may be empty. Include `candidate_id`, `fit_score` and
 or `skip`. Top matches require `why_match` and may include `concerns`, both
 arrays of non-empty strings. They may also supply `team_or_domain`,
 `posted_date` or `updated_date` as non-empty strings when supported by the
-evidence and missing from the input. Other roles require a non-empty
-`short_note`.
+evidence and missing from the input. The four keys in Other roles are
+`candidate_id`, `fit_score`, `recommendation` and `short_note`. The
+`short_note` must be a non-empty string.
 
 When posting evidence warrants correcting a top match's work arrangement,
 include `remote_override` with `value` set to `remote`, `hybrid`, `on-site`,
@@ -48,6 +49,7 @@ Each batch includes exactly one prepared `source_id` and a boolean
   The runner expands it into exact IDs in the receipt.
 - Omitted batches and untouched candidates receive no acknowledgment. Reviewed
   candidates include those that were rejected or previously reported.
+  The only ID lists are `reviewed` and `deferred`. Omit `inspected`.
 - Ranked and explicitly filtered rows must refer to reviewed candidates. Use
   each candidate ID at most once across the role arrays. Run-local IDs can
   appear in this attempt's decisions. Only stable IDs enter review history.
@@ -56,15 +58,54 @@ Each batch includes exactly one prepared `source_id` and a boolean
 
 - `recommended_actions` and `notes_for_next_run` are arrays of non-empty strings.
 - `filtered_roles` is an array of rows with `candidate_id` and a non-empty
-  `reason_filtered_out`.
+  `reason_filtered_out`. Use it for useful near misses and required audit explanations.
 - `source_observations` is an array of rows with `source_id` and `limitations`
-  as an array of non-empty strings. Use each source at most once. Put
-  source-specific audit findings here, including the `Search-quality observation:`
-  prefix where applicable. These findings extend the source's coverage notes.
+  as an array of non-empty strings. Use each source at most once. Include
+  additional findings such as evidence gaps and required source audit findings.
+  Retain the `Search-quality observation:` prefix where applicable. Python
+  supplies source coverage, deferrals and untouched candidates automatically.
+
+## Example
+
+The IDs and evidence here are synthetic. Replace them with values from the
+current prepared review. In this example, the board also has a candidate that
+was left untouched, and the archive has one unusable listing.
+
+```json
+{
+  "schema_version": 1,
+  "run_id": "example-run",
+  "batches": [
+    {"source_id":"lab","complete":true},
+    {"source_id":"board","complete":false,"reviewed":["c_b"],"deferred":["c_c"]},
+    {"source_id":"archive","complete":false,"defer_all":true}
+  ],
+  "executive_summary": "Two new roles merit review. The board review is incomplete.",
+  "top_matches": [
+    {"candidate_id":"c_a","fit_score":8,"recommendation":"watch",
+     "why_match":["Relevant systems work."],
+     "remote_override":{"value":"hybrid","evidence":"Two office days per week."}}
+  ],
+  "other_new_roles": [
+    {"candidate_id":"c_b","fit_score":6,"recommendation":"watch","short_note":"Adjacent role."}
+  ]
+}
+```
+
+## Checking and publishing
+
+After writing the decisions, run the supplied `check-decisions` command from
+the repository root. The prompt includes the resolved Python interpreter,
+track, date, run ID and original prepared-review fingerprint. The check runs
+assembly validation without staging files or changing state. On a correctable
+format error, make one correction and check again in the same session.
+Preserve judgments, posting evidence and candidate acknowledgments. Stop and
+report unresolved errors or changed inputs.
 
 The runner rejects duplicate JSON keys at every level, extra fields, copied
 listing metadata, and invalid references. Python takes listing and coverage
 fields from the prepared input and applies any supported work arrangement
-correction. It stages a receipt and any digest draft. A valid same-day digest gets
+correction. After the agent succeeds, the runner independently validates the
+decision file and stages a receipt and any digest draft. A valid same-day digest gets
 an update only when a ranked array contains a new role. Commit validates the
 staged artifacts and checks for conflicts before recording acknowledgments.
