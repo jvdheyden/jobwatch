@@ -15,7 +15,7 @@ fi
 
 # Discover maintained scripts and tests; adding a file needs no runner edit.
 while IFS= read -r script; do
-  bash -n "$script"
+  /bin/bash -n "$script"
 done < <("$PYTHON_BIN" - <<'PY'
 from pathlib import Path
 
