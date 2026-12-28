@@ -12,6 +12,7 @@ import sys
 
 from candidate_reviews import COVERAGE_FIELDS, ROOT, load_prepared_review
 from discover.runner import load_track_config, normalize_terms, source_due_today
+from review_duplicates import duplicate_checks
 
 
 SKILL_SECTIONS = {
@@ -169,6 +170,7 @@ def build_review_context(root: Path, track: str, review_date: str, run_id: str, 
         except ValueError as exc:
             raise ValueError(f"Invalid {skill} skill: {exc}") from exc
     sections.append(source_coverage(root, track, date.fromisoformat(review_date), review))
+    sections.append(duplicate_checks(root, track, review_date, review))
     return "\n\n".join(sections) + "\n"
 
 

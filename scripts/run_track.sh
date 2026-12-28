@@ -567,7 +567,9 @@ if [[ $DISCOVERY_STATUS -eq 0 && ! -f "$DISCOVERY_TIMEOUT_FLAG" ]]; then
     log "Wrote candidate review artifact to $REVIEW_PATH"
     DISCOVERY_PROMPT_BLOCK=$(cat <<EOF
 Use ./$REVIEW_PATH as the sole discovery input for this attempt, including source coverage and original match counts. It contains only queued listing bodies. Use it in place of any discovery artifact paths in the track instructions. Do not open the full discovery snapshot or rerun discovery.
-Keep the track and skills' evidence, admission, deduplication, source audit and ranking rules. Use seen_jobs.json as usual and read ./artifacts/digests/$TRACK/$TODAY.json if present to avoid repeat reporting, even for roles with changed evidence. If that digest is invalid, continue using the prepared review and seen_jobs.json.
+Keep the track and skills' evidence, admission, deduplication, source audit and ranking rules. The following history instructions override their routine file reads.
+If Prepared duplicate checks contains lookup results, use them at admission and recheck the proposed shortlist against them before writing decisions. Treat matches as hints and resolve each identity using listing evidence and the track's rules. A missing hit means only that the prepared comparisons found none. Use targeted history lookups for omitted matches, ambiguous identities, employer aliases, suspicious reposts or incomplete evidence. Open the complete history files only when needed.
+If the lookup is absent or unavailable, use ./tracks/$TRACK/seen_jobs.json and read ./artifacts/digests/$TRACK/$TODAY.json if present and valid for both checks. When that digest is invalid, continue with the prepared review and the seen list. Check prior reporting even for roles with changed evidence.
 For this invocation, override the track and skills' output instructions. Write one JSON object directly to ./$REVIEW_DECISIONS with all six required keys:
 {"schema_version":1,"run_id":"$REVIEW_RUN_ID","batches":[],"executive_summary":"...","top_matches":[],"other_new_roles":[]}
 Use unique JSON keys. Replace example IDs and text with IDs and evidence from this run. Use each source at most once:

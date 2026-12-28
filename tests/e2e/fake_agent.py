@@ -67,7 +67,25 @@ if review_path:
 daily_digest = root / 'artifacts/digests' / track / f'{today}.json'
 discovery = json.loads(artifact.read_text())
 seen_path = root / 'tracks' / track / 'seen_jobs.json'
-seen = {(job['company'], job['title']) for job in json.loads(seen_path.read_text())['jobs']} if seen_path.exists() else set()
+duplicate_section = re.search(r'^## Prepared duplicate checks\n[^\n]*\n(\{[^\n]*\})$', prompt, re.M)
+prepared_matches = json.loads(duplicate_section[1])['prior_matches'] if duplicate_section else {}
+seen = set()
+if not duplicate_section:
+    history_reads = root / 'agent-history-reads.txt'
+    if seen_path.exists():
+        with history_reads.open('a') as calls:
+            calls.write('seen_jobs.json\n')
+        seen = {(job['company'], job['title']) for job in json.loads(seen_path.read_text())['jobs']}
+    if review_path and daily_digest.exists():
+        sys.path.insert(0, str(root / 'scripts'))
+        from candidate_reviews import valid_existing_digest
+
+        with history_reads.open('a') as calls:
+            calls.write('same-day digest\n')
+        prior_digest = valid_existing_digest(daily_digest.read_bytes(), track, today)
+        for run in (prior_digest or {}).get('runs', []):
+            seen.update((role['company'], role['title'])
+                        for role in [*run.get('top_matches', []), *run.get('other_new_roles', [])])
 roles = []
 notes = []
 batches = []
@@ -89,7 +107,13 @@ for source in discovery['sources']:
                 batch['deferred'] = deferred
         batches.append(batch)
     for candidate in usable:
-        if behavior == 'no_reports' or (candidate['employer'], candidate['title']) in seen:
+        hints = prepared_matches.get(candidate.get('candidate_id'), {}).get('matches', [])
+        reported = (
+            (candidate['employer'], candidate['title']) in seen
+            or any(hint['reason'] == 'posting_url' and hint['company'] == candidate['employer']
+                   and hint['title'] == candidate['title'] for hint in hints)
+        )
+        if behavior == 'no_reports' or reported:
             continue
         metadata = {'candidate_id': candidate['candidate_id']} if review_path else {
             'company': candidate['employer'], 'title': candidate['title'], 'listing_url': candidate['url'],

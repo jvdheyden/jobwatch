@@ -83,6 +83,11 @@ def review_input(root):
     return read(root, (root / 'agent-review-input.txt').read_text())
 
 
+def duplicate_data(prompt):
+    section = prompt.split('## Prepared duplicate checks\n', 1)[1]
+    return json.loads(section.splitlines()[1])
+
+
 def latest_prepared_review(root):
     paths = (root / 'artifacts/reviews/demo').glob('*.json')
     latest = max((path for path in paths if len(path.stem) == 32), key=lambda path: path.stat().st_mtime_ns)
@@ -103,7 +108,7 @@ def test_track_runs_real_postprocessing_and_delivery(workflow, provider):
     prompt = (root / 'agent-prompt.txt').read_text()
     ordered = ['take precedence', *PRIVATE_CONTEXT.values(), '# Skill: Find Jobs', '## Inclusion rule',
                '# Skill: Rank Jobs', '## Evidence discipline', 'Prepared retrieval configuration',
-               'as the sole discovery input', 'seen_jobs.json as usual',
+               'Prepared duplicate checks', 'as the sole discovery input', 'use them at admission',
                './artifacts/digests/demo/2030-01-15.json', 'Write one JSON object directly to', 'check-decisions']
     positions = [prompt.index(part) for part in ordered]
     assert positions == sorted(positions)
@@ -112,6 +117,9 @@ def test_track_runs_real_postprocessing_and_delivery(workflow, provider):
     assert prompt.count('## Output format') == 0
     assert 'read each remaining candidate\'s description before deciding fit' in prompt
     assert 'Local Careers (`local`) — due' in prompt
+    assert duplicate_data(prompt)['candidates_checked'] == 2
+    assert duplicate_data(prompt)['prior_matches'] == {}
+    assert not (root / 'agent-history-reads.txt').exists()
     assert 'Matches: 2.' in prompt and '2 queued' in prompt
     assert all(content not in log for content in PRIVATE_CONTEXT.values())
     assert (root / 'agent-stdin-mode.txt').read_text() == '0o600'
@@ -164,6 +172,7 @@ def test_context_failure_discards_partial_output_and_uses_same_queue(workflow):
         "import sys\nprint('Private partial context')\n"
         "print('Private failure details', file=sys.stderr)\nraise SystemExit(1)\n"
     )
+    (root / 'tracks/demo/seen_jobs.json').write_text(json.dumps({'schema_version': 1, 'track': 'demo', 'jobs': []}))
     result, log = run(deliver=False)
     assert result.returncode == 0, log
     prompt = (root / 'agent-prompt.txt').read_text()
@@ -171,7 +180,11 @@ def test_context_failure_discards_partial_output_and_uses_same_queue(workflow):
     assert 'Private partial context' not in prompt + log
     assert 'Private failure details' not in log
     assert 'Follow tracks/demo/AGENTS.md for the workflow.' in prompt
+    assert 'Prepared duplicate checks\n' not in prompt
+    assert 'If the lookup is absent or unavailable, use ./tracks/demo/seen_jobs.json' in prompt
     assert prompt.count('check-decisions') == 1
+    assert (root / 'agent-history-reads.txt').read_text().splitlines() == ['seen_jobs.json']
+    assert (root / 'agent-invocations.txt').read_text().splitlines() == ['2030-01-15']
     review = review_input(root)
     assert review['review_counts']['queued'] == 2
     receipt = read(root, f"artifacts/reviews/demo/{review['run_id']}.receipt.json")
@@ -179,6 +192,94 @@ def test_context_failure_discards_partial_output_and_uses_same_queue(workflow):
     assert len(read(root, 'tracks/demo/candidate_review_history.json')['candidates']) == 2
     assert len(read(root, 'tracks/demo/seen_jobs.json')['jobs']) == 2
     assert not list((root / 'tmp').glob('demo-prompt.*'))
+
+
+@pytest.mark.parametrize('provider', ['codex', 'claude', 'gemini'])
+def test_same_day_prepared_matches_cover_stale_seen_state_and_keep_reopened_candidates(workflow, provider):
+    root, board, run = workflow
+    board['jobs'] = [1]
+    result, log = run(behavior='no_reports', deliver=False, provider=provider)
+    assert result.returncode == 0, log
+    [rejected] = review_input(root)['sources'][0]['candidates']
+    board['jobs'] = [1, 2]
+    result, log = run(deliver=False, provider=provider)
+    assert result.returncode == 0, log
+    [reported] = review_input(root)['sources'][0]['candidates']
+
+    # Simulate the seen update lagging the two-run digest. Changed evidence
+    # reopens both an already reported role and an earlier rejection.
+    seen_path = root / 'tracks/demo/seen_jobs.json'
+    seen_path.write_text(json.dumps({'schema_version': 1, 'track': 'demo', 'jobs': []}))
+    digest_path = 'artifacts/digests/demo/2030-01-15.json'
+    before = read(root, digest_path)
+    board['descriptions'] = {'/jobs/1': 'Work on previously rejected role updated.',
+                             '/jobs/2': 'Changed body for previously reported role.'}
+    result, log = run(deliver=False, provider=provider)
+    assert result.returncode == 0, log
+
+    review = review_input(root)
+    candidates = review['sources'][0]['candidates']
+    assert [row['candidate_id'] for row in candidates] == [rejected['candidate_id'], reported['candidate_id']]
+    original = read(root, 'artifacts/discovery/demo/2030-01-15.json')['sources'][0]['candidates']
+    assert [{key: value for key, value in row.items() if key != 'candidate_id'} for row in candidates] == original
+    prompt = (root / 'agent-prompt.txt').read_text()
+    hints = duplicate_data(prompt)
+    assert hints['inputs'] == {'seen_jobs': 'loaded', 'same_day_digest': 'loaded'}
+    assert hints['candidates_checked'] == 2
+    prior_role = {'origin': ['same_day_digest'], 'date': '2030-01-15',
+                  'company': reported['employer'], 'title': reported['title'], 'location': reported['location']}
+    assert hints['prior_matches'] == {
+        reported['candidate_id']: {'matches': [prior_role | {'reason': 'posting_url'}]},
+        rejected['candidate_id']: {'matches': [prior_role | {'reason': 'close_title', 'url': reported['url']}]},
+    }
+    assert not (root / 'agent-history-reads.txt').exists()
+    assert (root / 'agent-invocations.txt').read_text().splitlines() == ['2030-01-15'] * 3
+
+    after = read(root, digest_path)
+    assert after['runs'][:-1] == before['runs']
+    assert [role['title'] for role in after['runs'][-1]['top_matches']] == [rejected['title']]
+    assert {job['title'] for job in read(root, 'tracks/demo/seen_jobs.json')['jobs']} == {
+        reported['title'], rejected['title'],
+    }
+    receipt = read(root, f"artifacts/reviews/demo/{review['run_id']}.receipt.json")
+    assert receipt['batches'] == [{'source_id': 'local', 'complete': True}]
+    history = read(root, 'tracks/demo/candidate_review_history.json')['candidates']
+    assert all(history[row['candidate_id']]['prepared_at_ns'] == review['prepared_at_ns'] for row in candidates)
+    assert all(content not in log for content in [*PRIVATE_CONTEXT.values(), reported['candidate_id']])
+    assert not list((root / 'tmp').iterdir())
+    if provider == 'codex':
+        assert not (root / 'codex-session.txt').exists()
+    if provider == 'gemini':
+        assert not list((root / 'gemini-sessions').iterdir())
+
+
+def test_duplicate_overflow_restores_file_reads_with_the_rest_of_prepared_context(workflow):
+    root, board, run = workflow
+    board['jobs'] = [1]
+    result, log = run(deliver=False)
+    assert result.returncode == 0, log
+    seen_path = root / 'tracks/demo/seen_jobs.json'
+    payload = json.loads(seen_path.read_text())
+    payload['jobs'][0]['location'] = 'Private synthetic location ' + '東' * 3000
+    seen_path.write_text(json.dumps(payload))
+    board['jobs'].append(2)
+    board['descriptions']['/jobs/1'] = 'Changed posting evidence.'
+    result, log = run(deliver=False)
+    assert result.returncode == 0, log
+
+    prompt = (root / 'agent-prompt.txt').read_text()
+    assert 'Prepared retrieval configuration' in prompt and PRIVATE_CONTEXT['profile/cv.md'] in prompt
+    assert 'Lookup unavailable (section size limit)' in prompt
+    assert 'If the lookup is absent or unavailable, use ./tracks/demo/seen_jobs.json' in prompt
+    assert 'Private synthetic location' not in prompt + log
+    assert 'Could not prepare shared review context' not in log
+    assert (root / 'agent-history-reads.txt').read_text().splitlines() == ['seen_jobs.json', 'same-day digest']
+    assert (root / 'agent-invocations.txt').read_text().splitlines() == ['2030-01-15'] * 2
+    review = review_input(root)
+    assert len(review['sources'][0]['candidates']) == 2
+    [_, update] = read(root, 'artifacts/digests/demo/2030-01-15.json')['runs']
+    assert [role['title'] for role in update['top_matches']] == ['Cryptography Engineer 2']
+    assert not (root / 'codex-session.txt').exists()
 
 
 def test_complete_failed_and_complete_runs_preserve_then_close_jobs(workflow):

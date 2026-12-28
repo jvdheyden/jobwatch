@@ -172,10 +172,23 @@ by its invocation-specific session ID. Gemini error reports also use temporary
 storage. If preparation fails, the runner uses the original file-reading prompt
 for the same queue.
 
-In one session, `find-jobs` checks admission, duplicates, and retrieval quality,
-then `rank-jobs` scores the admitted roles. The agent reads candidate bodies in
-the prepared review and checks `seen_jobs.json` and any valid same-day digest for
-prior reporting. It writes [review decisions](scheduled_review_decisions.md).
+The context builder also compares the queue with the track's `seen_jobs.json`
+and every run in the current day's valid digest. It supplies up to three prior
+records per matching candidate, plus groups of possible aliases within the
+queue. The comparison uses specific posting links and exact or similar titles
+within the same employer. All queued IDs and listing bodies remain available.
+Candidate review history controls when evidence needs another review. The seen
+list and valid daily digest record prior reporting.
+
+In one session, `find-jobs` checks the hints at admission, `rank-jobs` scores the
+admitted roles, and the session checks the proposed shortlist against the hints
+before writing [review decisions](scheduled_review_decisions.md). The agent
+uses the underlying files for targeted checks when hints are ambiguous,
+incomplete, or capped. An unreadable or malformed seen list, lookup failure,
+or a duplicate section exceeding 8 KiB restores the ordinary history reads
+while retaining the rest of the prepared context. A missing seen list counts
+as empty. An invalid same-day digest is unavailable and the valid seen list
+still applies.
 The agent can run the read-only `check-decisions` command and correct a format
 error once in the same session. The assembler independently validates the
 decisions and joins them to the listing evidence and authoritative coverage.
@@ -252,6 +265,27 @@ for both variants and remove them after collecting the metrics. Compare
 validation failures, Apply recommendations,
 duplicates, deferrals, untouched candidates, and source coverage before
 attributing savings to the prepared context.
+
+#### Measuring the effect of prepared duplicate hints
+
+For this comparison, keep the B1 context enabled in both arms. Use the merged
+B1 runner as the control and B1 with duplicate hints as the treatment in
+isolated checkouts, or assemble both prompts with a test-only replay harness.
+Verify that the supplied context and decision instructions match outside the
+duplicate section and its history-lookup instructions. The B1 fallback
+comparison above measures a different change.
+
+Replay all four archived December 25 and 28 queues twice per arm with fresh
+controls. Reconstruct the history and same-day digest as they stood before
+each run, reuse identical evidence and CLI settings, and run Sol at medium
+effort. Reverse the launch order on the second repetition. Include synthetic
+reposts and distinct requisitions and a real same-day queue if available.
+Record tracker cost, requests, uncached and cached input, output, duplicate
+section bytes, history-access commands, and fallback frequency. Compare
+distinct opportunities, per-track Apply and Watch recommendations, false
+repeats and incorrectly suppressed roles, deferrals, untouched IDs, and
+validation failures. Report small and large queues separately and use measured
+total cost to assess any savings.
 
 ## Track configuration and information flow
 

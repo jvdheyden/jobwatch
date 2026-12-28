@@ -104,6 +104,7 @@ def test_context_composes_canonical_inputs_without_candidate_bodies(tmp_path, re
     assert 'reported term list: ["Reliability"]' in context and "Pagination stopped early." in context
     assert "Candidate evidence gap: 1 queued without a description." in context
     assert "Unknown Posting" not in context
+    assert "Lookup unavailable (history or lookup error)" in context
     assert 'override with ["Operations"]' in context and "Board unavailable." in context
     assert "Reported status: failed. Matches: 0." in context
     static_section, unclear_section = context.split("### Static")[1].split("### failed (`unclear`)")
