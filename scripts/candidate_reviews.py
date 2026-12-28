@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare scheduled review input and record acknowledged candidate versions."""
+"""Prepare scheduled reviews, assemble digests, and record acknowledged candidate versions."""
 
 from __future__ import annotations
 
@@ -172,17 +172,9 @@ def receipt_ids(batch: dict, field: str, available: dict) -> set[str]:
     return set(ids)
 
 
-def acknowledged_candidates(review: dict, receipt: dict) -> dict:
-    if receipt.get("run_id") != review["run_id"]:
-        raise ValueError("Receipt run ID does not match the review artifact")
-    if set(receipt) != {"run_id", "digest_unchanged", "batches"} or type(receipt["digest_unchanged"]) is not bool:
-        raise ValueError("Invalid candidate review receipt fields")
-    if not isinstance(receipt["batches"], list):
-        raise ValueError("Receipt batches must be a list")
-
+def review_batch_members(review: dict, batches: list):
     sources = {source["source_id"]: source for source in review["sources"]}
-    acknowledged = {}
-    for batch in receipt["batches"]:
+    for batch in batches:
         if (not isinstance(batch, dict) or not isinstance(batch.get("source_id"), str)
                 or type(batch.get("complete")) is not bool
                 or set(batch) - {"source_id", "complete", "reviewed", "deferred"}):
@@ -201,6 +193,19 @@ def acknowledged_candidates(review: dict, receipt: dict) -> dict:
             if deferred & reviewed:
                 raise ValueError("A candidate cannot be both reviewed and deferred")
 
+        yield batch["source_id"], available, reviewed, deferred
+
+
+def acknowledged_candidates(review: dict, receipt: dict) -> dict:
+    if receipt.get("run_id") != review["run_id"]:
+        raise ValueError("Receipt run ID does not match the review artifact")
+    if set(receipt) != {"run_id", "digest_unchanged", "batches"} or type(receipt["digest_unchanged"]) is not bool:
+        raise ValueError("Invalid candidate review receipt fields")
+    if not isinstance(receipt["batches"], list):
+        raise ValueError("Receipt batches must be a list")
+
+    acknowledged = {}
+    for _, available, reviewed, deferred in review_batch_members(review, receipt["batches"]):
         for ids, status in ((reviewed, "reviewed"), (deferred, "deferred")):
             for cid in sorted(ids):
                 if cid.startswith("c_"):
@@ -250,14 +255,203 @@ def load_prepared_review(root: Path, track: str, date: str, run_id: str, expecte
     return review
 
 
+COVERAGE_FIELDS = (
+    "source", "discovery_mode", "status", "listing_pages_scanned",
+    "search_terms_tried", "direct_job_pages_opened", "limitations",
+)
+DECISION_REQUIRED = {"schema_version", "run_id", "batches", "executive_summary", "top_matches", "other_new_roles"}
+DECISION_OPTIONAL = {"recommended_actions", "notes_for_next_run", "filtered_roles", "source_observations"}
+RANKING_FIELDS = {"candidate_id", "fit_score", "recommendation"}
+RANKING_DETAILS = ("team_or_domain", "posted_date", "updated_date")
+ROLE_FIELDS = {
+    "top_matches": (RANKING_FIELDS | {"why_match"}, {"concerns", *RANKING_DETAILS}),
+    "other_new_roles": (RANKING_FIELDS | {"short_note"}, set()),
+    "filtered_roles": ({"candidate_id", "reason_filtered_out"}, set()),
+}
+
+
+def decision_fields(value: dict, field: str, required: set[str], optional=()) -> None:
+    if not isinstance(value, dict) or required - value.keys() or value.keys() - (required | set(optional)):
+        raise ValueError(f"Invalid fields in {field}")
+
+
+def decision_array(value, field: str) -> list:
+    if not isinstance(value, list):
+        raise ValueError(f"{field} must be an array")
+    return value
+
+
+def decision_text(value, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-empty string")
+    return value.strip()
+
+
+def decision_lines(value, field: str) -> list[str]:
+    return [decision_text(line, field) for line in decision_array(value, field)]
+
+
+def expand_decision_batches(review: dict, batches: list) -> list:
+    sources = {source["source_id"]: source for source in review["sources"]}
+    expanded = []
+    for batch in batches:
+        decision_fields(batch, "decision batch", {"source_id", "complete"}, {"reviewed", "deferred", "defer_all"})
+        if "defer_all" in batch:
+            source_id = batch["source_id"]
+            if (not isinstance(source_id, str) or source_id not in sources
+                    or batch["defer_all"] is not True or batch["complete"] is not False
+                    or {"reviewed", "deferred"} & batch.keys()):
+                raise ValueError("defer_all requires a known source, complete false, and no ID lists")
+            batch = {
+                "source_id": source_id, "complete": False,
+                "deferred": [candidate["candidate_id"] for candidate in sources[source_id]["candidates"]],
+            }
+        expanded.append(batch)
+    return expanded
+
+
+def optional_evidence(value):
+    return None if isinstance(value, str) and not value.strip() else value
+
+
+def assemble_role(category: str, judgment: dict, source: dict, candidate: dict) -> dict:
+    role = {
+        "company": candidate["employer"],
+        "title": candidate["title"],
+        "listing_url": optional_evidence(candidate.get("url")),
+        **{key: value for key, value in judgment.items() if key != "candidate_id"},
+    }
+    if category != "filtered_roles":
+        role.update(
+            alternate_url=optional_evidence(candidate.get("alternate_url")),
+            location=optional_evidence(candidate.get("location")),
+            source=source["source"],
+        )
+    if category == "top_matches":
+        role.update(remote=optional_evidence(candidate.get("remote")),
+                    source_url=optional_evidence(candidate.get("source_url")) or optional_evidence(source.get("source_url")))
+        for key in RANKING_DETAILS:
+            if key in judgment:
+                decision_text(judgment[key], key)
+            role[key] = optional_evidence(candidate.get(key)) or judgment.get(key)
+        for key in ("why_match", "concerns"):
+            role[key] = decision_lines(role.get(key, []), key)
+    return role
+
+
+def source_coverage(source: dict, note: str) -> dict:
+    return {
+        **{field: source[field] for field in COVERAGE_FIELDS if field in source},
+        "result_pages_summary": source.get("result_pages_scanned"),
+        "note": note,
+    }
+
+
+def review_source_note(source: dict, reviewed: set, deferred: set, observations: list[str]) -> dict:
+    counts = source["review_counts"]
+    handled = reviewed | deferred
+    untouched = counts["queued"] - len(handled)
+    coverage = source_coverage(source, (
+        f"{source['matched_jobs']} matches. {counts['skipped']} previously reviewed. "
+        f"{counts['deferred']} previously deferred. {len(reviewed)} reviewed this run. "
+        f"{len(deferred)} newly deferred. {untouched} left untouched."
+    ))
+    limitations = [*coverage.get("limitations", []), *observations]
+    for label, candidates in (
+        ("Deferred for unusable descriptions", [c for c in source["candidates"] if c["candidate_id"] in deferred]),
+        ("Left unreviewed", [c for c in source["candidates"] if c["candidate_id"] not in handled]),
+        ("Missing descriptions", [c for c in source["candidates"] if not (c.get("description") or "").strip()]),
+    ):
+        if candidates:
+            limitations.append(f"{label}: {', '.join(c['title'] for c in candidates)}.")
+    return {**coverage, "limitations": limitations}
+
+
+def assemble_decisions(review: dict, decisions: dict, artifact: str) -> tuple[dict, list]:
+    decision_fields(decisions, "decisions", DECISION_REQUIRED, DECISION_OPTIONAL)
+    if type(decisions["schema_version"]) is not int or decisions["schema_version"] != SCHEMA_VERSION:
+        raise ValueError("Invalid decision schema_version")
+    if decisions["run_id"] != review["run_id"]:
+        raise ValueError("Decision run ID does not match the review artifact")
+
+    sources = {source["source_id"]: source for source in review["sources"]}
+    batches = expand_decision_batches(review, decision_array(decisions["batches"], "batches"))
+    members = {}
+    reportable = {}
+    for source_id, available, reviewed, deferred in review_batch_members(review, batches):
+        members[source_id] = (reviewed, deferred)
+        reportable.update({cid: (sources[source_id], available[cid]) for cid in reviewed})
+
+    observations = {}
+    for observation in decision_array(decisions.get("source_observations", []), "source_observations"):
+        decision_fields(observation, "source observation", {"source_id", "limitations"})
+        source_id = observation["source_id"]
+        if not isinstance(source_id, str) or source_id not in sources or source_id in observations:
+            raise ValueError("Unknown or duplicate source in source_observations")
+        observations[source_id] = decision_lines(observation["limitations"], "source observation limitations")
+
+    run = {
+        "generated_at": review["generated_at"],
+        "executive_summary": decision_text(decisions["executive_summary"], "executive_summary"),
+        "discovery_artifacts": [artifact],
+        "source_notes": [
+            review_source_note(source, *members.get(sid, (set(), set())), observations.get(sid, []))
+            for sid, source in sources.items()
+        ],
+    }
+    for key in ("recommended_actions", "notes_for_next_run"):
+        run[key] = decision_lines(decisions.get(key, []), key)
+    for category, (required, optional) in ROLE_FIELDS.items():
+        roles = []
+        for judgment in decision_array(decisions.get(category, []), category):
+            decision_fields(judgment, category, required, optional)
+            candidate_id = decision_text(judgment["candidate_id"], "candidate_id")
+            if candidate_id != judgment["candidate_id"] or candidate_id not in reportable:
+                raise ValueError(f"Unknown, unreviewed or duplicate candidate ID in {category}")
+            roles.append(assemble_role(category, judgment, *reportable.pop(candidate_id)))
+        run[category] = roles
+    return run, batches
+
+
+def unchanged_daily_digest(root: Path, review: dict) -> dict | None:
+    track, date = review["track"], review["today"]
+    try:
+        current_bytes = digest_artifact_path(track, date, root).read_bytes()
+    except FileNotFoundError:
+        current_bytes = None
+    current = sha256(current_bytes).hexdigest() if current_bytes is not None else None
+    if current != review["previous_digest_fingerprint"]:
+        raise ValueError("Daily digest changed during the scheduled attempt")
+    return valid_existing_digest(current_bytes, track, date)
+
+
+def assemble(root: Path, track: str, date: str, run_id: str, expected_fingerprint: str) -> None:
+    review = load_prepared_review(root, track, date, run_id, expected_fingerprint)
+    review_path, receipt_path = review_paths(root, track, run_id)
+    decisions = read_json_payload(review_path.with_suffix(".decisions.json"))
+    run, batches = assemble_decisions(review, decisions, str(review_path.relative_to(root)))
+    existing = unchanged_daily_digest(root, review)
+    unchanged = existing is not None and not (run["top_matches"] or run["other_new_roles"])
+    run["kind"] = "update" if existing is not None else "initial"
+    draft = {
+        "schema_version": SCHEMA_VERSION, "track": track, "date": date,
+        "runs": [*(existing["runs"] if existing else []), run],
+    }
+    # Even on acknowledgment-only attempts, validate every supplied judgment.
+    normalize_digest_payload(draft, expected_track=track, expected_date=date)
+    receipt = {"run_id": run_id, "digest_unchanged": unchanged, "batches": batches}
+    acknowledged_candidates(review, receipt)
+    if not unchanged:
+        write_json_atomic(review_path.with_suffix(".digest.json"), draft)
+    write_json_atomic(receipt_path, receipt)
+
+
 def write_empty_review(
     root: Path, track: str, date: str, run_id: str, expected_fingerprint: str, discovery_path: Path,
 ) -> bool:
     review = load_prepared_review(root, track, date, run_id, expected_fingerprint)
     counts = {"queued": 0, "skipped": 0, "deferred": 0}
     source_notes = []
-    coverage_fields = ("source", "discovery_mode", "status", "listing_pages_scanned",
-                       "search_terms_tried", "direct_job_pages_opened", "limitations")
     for source in review["sources"]:
         source_counts = source.get("review_counts", {})
         if (source.get("due_today") is not True or source.get("candidates") != []
@@ -265,16 +459,14 @@ def write_empty_review(
                 or source_counts["queued"] != 0
                 or type(source.get("matched_jobs")) is not int
                 or source["matched_jobs"] != source_counts["skipped"] + source_counts["deferred"]
-                or not all(field in source for field in (*coverage_fields, "result_pages_scanned"))):
+                or not all(field in source for field in (*COVERAGE_FIELDS, "result_pages_scanned"))):
             return False
         for key in counts:
             counts[key] += source_counts[key]
-        source_notes.append({
-            **{field: source[field] for field in coverage_fields},
-            "result_pages_summary": source["result_pages_scanned"],
-            "note": (f"{source['matched_jobs']} matches. {source_counts['skipped']} previously reviewed. "
-                     f"{source_counts['deferred']} previously deferred."),
-        })
+        source_notes.append(source_coverage(source, (
+            f"{source['matched_jobs']} matches. {source_counts['skipped']} previously reviewed. "
+            f"{source_counts['deferred']} previously deferred."
+        )))
     totals = review.get("review_counts", {})
     if any(type(totals.get(key)) is not int or totals[key] != value for key, value in counts.items()):
         return False
@@ -296,15 +488,7 @@ def write_empty_review(
     except DigestValidationError:
         return False
 
-    digest_path = digest_artifact_path(track, date, root)
-    try:
-        current_bytes = digest_path.read_bytes()
-    except FileNotFoundError:
-        current_bytes = None
-    current = sha256(current_bytes).hexdigest() if current_bytes is not None else None
-    if current != review["previous_digest_fingerprint"]:
-        raise ValueError("Daily digest changed during the scheduled attempt")
-    unchanged = valid_existing_digest(current_bytes, track, date) is not None
+    unchanged = unchanged_daily_digest(root, review) is not None
     review_path, receipt_path = review_paths(root, track, run_id)
     if not unchanged:
         write_json_atomic(review_path.with_suffix(".digest.json"), draft)
@@ -358,13 +542,12 @@ def main() -> int:
     prepare_parser = commands.add_parser("prepare")
     prepare_parser.add_argument("--discovery", type=Path, required=True)
     prepare_parser.add_argument("--after", type=Path)
-    commit_parser = commands.add_parser("commit")
-    commit_parser.add_argument("--run-id", required=True)
-    commit_parser.add_argument("--fingerprint", required=True)
-    empty_parser = commands.add_parser("write-empty")
-    empty_parser.add_argument("--run-id", required=True)
-    empty_parser.add_argument("--fingerprint", required=True)
-    empty_parser.add_argument("--discovery", type=Path, required=True)
+    for name in ("commit", "assemble", "write-empty"):
+        command = commands.add_parser(name)
+        command.add_argument("--run-id", required=True)
+        command.add_argument("--fingerprint", required=True)
+        if name == "write-empty":
+            command.add_argument("--discovery", type=Path, required=True)
     args = parser.parse_args()
     try:
         if args.command == "prepare":
@@ -372,9 +555,11 @@ def main() -> int:
         elif args.command == "write-empty":
             if not write_empty_review(args.root, args.track, args.date, args.run_id, args.fingerprint, args.discovery):
                 return 3
+        elif args.command == "assemble":
+            assemble(args.root, args.track, args.date, args.run_id, args.fingerprint)
         else:
             commit(args.root, args.track, args.date, args.run_id, args.fingerprint)
-    except (OSError, ValueError, AttributeError, TypeError, KeyError) as exc:
+    except (OSError, ValueError, AttributeError, TypeError, KeyError, OverflowError, RecursionError) as exc:
         print(f"candidate_reviews.py: {exc}", file=sys.stderr)
         return 1
     return 0
