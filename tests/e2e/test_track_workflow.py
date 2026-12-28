@@ -110,13 +110,18 @@ def test_track_runs_real_postprocessing_and_delivery(workflow, provider):
     assert prompt.count('Write one JSON object directly to') == 1
     assert prompt.count('check-decisions') == 1
     assert prompt.count('## Output format') == 0
+    assert 'read each remaining candidate\'s description before deciding fit' in prompt
     assert 'Local Careers (`local`) — due' in prompt
     assert 'Matches: 2.' in prompt and '2 queued' in prompt
     assert all(content not in log for content in PRIVATE_CONTEXT.values())
     assert (root / 'agent-stdin-mode.txt').read_text() == '0o600'
-    assert not list((root / 'tmp').glob('demo-prompt.*'))
+    assert not list((root / 'tmp').iterdir())
+    if provider == 'codex':
+        assert not (root / 'codex-session.txt').exists()
     if provider == 'gemini':
         assert 'Fake agent progress' in log
+        assert 'Could not verify deletion' not in log
+        assert not list((root / 'gemini-sessions').iterdir())
     assert [c['title'] for c in discovery['sources'][0]['candidates']] == ['Cryptography Engineer 1', 'Cryptography Engineer 2']
     assert discovery['sources'][0]['candidates'][0]['description']
     assert discovery['sources'][0]['candidates'][0]['description'] not in prompt
@@ -134,6 +139,23 @@ def test_track_runs_real_postprocessing_and_delivery(workflow, provider):
     assert 'Work arrangement evidence: Two office days per week.' in digest
     assert (root / 'graph/pages/Demo Job Digest 2030-01-15.md').read_text() == digest
     assert 'Demo Job Digest 2030-01-15' in (root / 'graph/journals/2030_01_15.md').read_text()
+
+
+def test_failed_gemini_review_cleans_only_its_session_and_temp_files(workflow):
+    root, _, run = workflow
+    sessions = root / 'gemini-sessions'
+    sessions.mkdir()
+    previous = sessions / 'existing-session'
+    previous.write_text('Existing session data.')
+    result, log = run(behavior='failure', provider='gemini', deliver=False)
+
+    assert result.returncode == 7, log
+    assert 'Could not verify deletion' not in log
+    assert all(content not in log for content in PRIVATE_CONTEXT.values())
+    assert not list((root / 'tmp').iterdir())
+    assert list(sessions.iterdir()) == [previous]
+    assert previous.read_text() == 'Existing session data.'
+    assert not (root / 'tracks/demo/candidate_review_history.json').exists()
 
 
 def test_context_failure_discards_partial_output_and_uses_same_queue(workflow):
