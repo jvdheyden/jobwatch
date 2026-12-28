@@ -326,7 +326,7 @@ def optional_evidence(value):
 def assemble_role(category: str, judgment: dict, source: dict, candidate: dict) -> dict:
     role = {
         "company": candidate["employer"],
-        "title": candidate["title"],
+        "title": candidate_label(candidate),
         "listing_url": optional_evidence(candidate.get("url")),
         **{key: value for key, value in judgment.items() if key not in {"candidate_id", "remote_override"}},
     }

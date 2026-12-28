@@ -482,6 +482,41 @@ def test_untitled_lever_deferral_preserves_ranked_job_and_history(tmp_path, monk
     assert next_review["review_counts"] == {"queued": 0, "skipped": 1, "deferred": 1}
 
 
+@pytest.mark.parametrize(("title", "category", "judgment"), [
+    (None, "filtered_roles", {"reason_filtered_out": "Sales role."}),
+    ("  ", "filtered_roles", {"reason_filtered_out": "Sales role."}),
+    (None, "top_matches", {"fit_score": 7, "recommendation": "watch", "why_match": ["Relevant work."]}),
+    ("  ", "other_new_roles", {"fit_score": 6, "recommendation": "watch", "short_note": "Related work."}),
+])
+def test_untitled_lever_role_preserves_ranked_job(tmp_path, monkeypatch, title, category, judgment):
+    board = SourceConfig("Lever Board", "https://jobs.lever.co/example", "lever_json", None, "every_run")
+    ranked_url = f"{board.url}/ranked"
+    untitled_url = f"{board.url}/untitled"
+    monkeypatch.setattr(http, "fetch_json", lambda *_: [
+        {"id": "ranked", "text": "Security Engineer", "hostedUrl": ranked_url,
+         "descriptionPlain": "Build security libraries."},
+        {"id": "untitled", "text": title, "hostedUrl": untitled_url, "categories": {"team": "Security"},
+         "descriptionPlain": "Manage customer accounts."},
+    ])
+    coverage = discover_lever_json(board, ["security"], 5)
+    candidates = [asdict(candidate) for candidate in coverage.candidates]
+    review, fingerprint = prepare_review(tmp_path, candidates)
+    ranked, untitled = [c["candidate_id"] for c in queued(review)]
+    decisions = decisions_for(review, top_matches=[top_match(ranked)])
+    decisions.setdefault(category, []).append({"candidate_id": untitled, **judgment})
+    stage_decisions(tmp_path, review, fingerprint, decisions)
+    commit(tmp_path, "demo", DATE, review["run_id"], fingerprint)
+
+    digest = json.loads(digest_artifact_path("demo", DATE, tmp_path).read_text())
+    [run] = digest["runs"]
+    assert run["top_matches"][0]["title"] == "Security Engineer"
+    assert run["top_matches"][0]["listing_url"] == ranked_url
+    assert run[category][-1]["title"] == untitled_url
+    assert run[category][-1]["listing_url"] == untitled_url
+    next_review, _ = prepare_review(tmp_path, candidates)
+    assert next_review["review_counts"] == {"queued": 0, "skipped": 2, "deferred": 0}
+
+
 @pytest.mark.parametrize(("value", "evidence"), [
     ("on-site", "On-site only. No remote work is possible."),
     ("unknown", "Remote meetings are mentioned, but the posting gives no work arrangement."),
