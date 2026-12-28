@@ -17,6 +17,14 @@ track = os.environ['JOB_AGENT_TRACK']
 today = os.environ['JOB_AGENT_TODAY']
 prompt = sys.stdin.read()
 behavior = os.environ.get('TEST_AGENT_BEHAVIOR', 'success')
+if os.environ.get('TEST_CAPTURE_AGENT_PROMPT') == '1':
+    (root / 'agent-prompt.txt').write_text(prompt)
+    (root / 'agent-stdin-mode.txt').write_text(oct(os.fstat(sys.stdin.fileno()).st_mode & 0o777))
+    if os.environ['JOB_AGENT_PROVIDER'] == 'gemini':
+        print(json.dumps({'type': 'message', 'role': 'user', 'content': prompt}))
+        print(json.dumps({'type': 'message', 'role': 'assistant', 'content': 'Fake agent progress'}))
+    elif os.environ['JOB_AGENT_PROVIDER'] == 'codex' and '--json' not in sys.argv:
+        print(prompt, file=sys.stderr)
 with (root / 'agent-invocations.txt').open('a') as calls:
     calls.write(f'{today}\n')
 

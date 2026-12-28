@@ -9,6 +9,14 @@ import threading
 import pytest
 
 
+PRIVATE_CONTEXT = {
+    'tracks/demo/AGENTS.md': 'Consume discovery and produce a structured digest. Custom track rule: check shift schedules.',
+    'profile/cv.md': 'Synthetic CV with engineering experience.',
+    'profile/prefs_global.md': 'Synthetic global preference for flexible work.',
+    'tracks/demo/prefs.md': 'Synthetic track preference for hands-on work.',
+}
+
+
 @pytest.fixture
 def workflow(tmp_path, repo_root, run_cmd):
     board = {'jobs': [1, 2], 'status': 200, 'descriptions': {}}
@@ -36,7 +44,15 @@ def workflow(tmp_path, repo_root, run_cmd):
     (root / '.venv').symlink_to(repo_root / '.venv', target_is_directory=True)
     track = root / 'tracks/demo'
     track.mkdir(parents=True)
-    (track / 'AGENTS.md').write_text('Consume discovery and produce a structured digest.\n')
+    (root / 'tmp').mkdir()
+    for path, content in PRIVATE_CONTEXT.items():
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content + '\n')
+    for skill in ('find-jobs', 'rank-jobs'):
+        path = f'.agents/skills/{skill}/SKILL.md'
+        (root / path).parent.mkdir(parents=True)
+        shutil.copyfile(repo_root / path, root / path)
     (track / 'sources.json').write_text(json.dumps({'schema_version': 1, 'track': 'demo', 'track_terms': ['cryptography'],
         'sources': [{'id': 'local', 'name': 'Local Careers', 'url': f'http://127.0.0.1:{server.server_port}/careers',
                      'discovery_mode': 'html', 'cadence_group': 'every_run'}]}))
@@ -44,6 +60,7 @@ def workflow(tmp_path, repo_root, run_cmd):
         env = os.environ | {'JOB_AGENT_ROOT': str(root), 'JOB_AGENT_PROVIDER': provider,
             'JOB_AGENT_BIN': str(repo_root / 'tests/e2e/fake_codex.sh'), 'JOB_AGENT_TODAY': stamp,
             'JOB_AGENT_JOURNAL_DATE': stamp.replace('-', '_'), 'TEST_AGENT_BEHAVIOR': behavior,
+            'TMPDIR': str(root / 'tmp'), 'TEST_CAPTURE_AGENT_PROMPT': '1',
             'LOGSEQ_GRAPH_DIR': str(graph or root / 'graph'), 'JOB_AGENT_PLATFORM': 'Linux', 'JOB_AGENT_CAFFEINATED': '1'}
         args = ['bash', str(root / 'scripts/run_track.sh'), '--track', 'demo', '--timeout-secs', '1' if behavior == 'timeout' else '15']
         if deliver:
@@ -83,8 +100,26 @@ def test_track_runs_real_postprocessing_and_delivery(workflow, provider):
     assert len(list((root / 'artifacts/reviews/demo').glob('*.decisions.json'))) == 1
     assert len(list((root / 'artifacts/reviews/demo').glob('*.receipt.json'))) == 1
     discovery = read(root, 'artifacts/discovery/demo/2030-01-15.json')
+    prompt = (root / 'agent-prompt.txt').read_text()
+    ordered = ['take precedence', *PRIVATE_CONTEXT.values(), '# Skill: Find Jobs', '## Inclusion rule',
+               '# Skill: Rank Jobs', '## Evidence discipline', 'Prepared retrieval configuration',
+               'as the sole discovery input', 'seen_jobs.json as usual',
+               './artifacts/digests/demo/2030-01-15.json', 'Write one JSON object directly to', 'check-decisions']
+    positions = [prompt.index(part) for part in ordered]
+    assert positions == sorted(positions)
+    assert prompt.count('Write one JSON object directly to') == 1
+    assert prompt.count('check-decisions') == 1
+    assert prompt.count('## Output format') == 0
+    assert 'Local Careers (`local`) — due' in prompt
+    assert 'Matches: 2.' in prompt and '2 queued' in prompt
+    assert all(content not in log for content in PRIVATE_CONTEXT.values())
+    assert (root / 'agent-stdin-mode.txt').read_text() == '0o600'
+    assert not list((root / 'tmp').glob('demo-prompt.*'))
+    if provider == 'gemini':
+        assert 'Fake agent progress' in log
     assert [c['title'] for c in discovery['sources'][0]['candidates']] == ['Cryptography Engineer 1', 'Cryptography Engineer 2']
     assert discovery['sources'][0]['candidates'][0]['description']
+    assert discovery['sources'][0]['candidates'][0]['description'] not in prompt
     assert len(read(root, 'tracks/demo/seen_jobs.json')['jobs']) == 2
     assert read(root, 'tracks/demo/source_state.json')['sources']['local']['last_checked'] == '2030-01-15'
     assert len(read(root, 'shared/ranked_jobs/demo.json')['jobs']) == 2
@@ -99,6 +134,29 @@ def test_track_runs_real_postprocessing_and_delivery(workflow, provider):
     assert 'Work arrangement evidence: Two office days per week.' in digest
     assert (root / 'graph/pages/Demo Job Digest 2030-01-15.md').read_text() == digest
     assert 'Demo Job Digest 2030-01-15' in (root / 'graph/journals/2030_01_15.md').read_text()
+
+
+def test_context_failure_discards_partial_output_and_uses_same_queue(workflow):
+    root, _, run = workflow
+    (root / 'scripts/review_context.py').write_text(
+        "import sys\nprint('Private partial context')\n"
+        "print('Private failure details', file=sys.stderr)\nraise SystemExit(1)\n"
+    )
+    result, log = run(deliver=False)
+    assert result.returncode == 0, log
+    prompt = (root / 'agent-prompt.txt').read_text()
+    assert 'Could not prepare shared review context' in log
+    assert 'Private partial context' not in prompt + log
+    assert 'Private failure details' not in log
+    assert 'Follow tracks/demo/AGENTS.md for the workflow.' in prompt
+    assert prompt.count('check-decisions') == 1
+    review = review_input(root)
+    assert review['review_counts']['queued'] == 2
+    receipt = read(root, f"artifacts/reviews/demo/{review['run_id']}.receipt.json")
+    assert receipt['batches'] == [{'source_id': 'local', 'complete': True}]
+    assert len(read(root, 'tracks/demo/candidate_review_history.json')['candidates']) == 2
+    assert len(read(root, 'tracks/demo/seen_jobs.json')['jobs']) == 2
+    assert not list((root / 'tmp').glob('demo-prompt.*'))
 
 
 def test_complete_failed_and_complete_runs_preserve_then_close_jobs(workflow):
@@ -129,8 +187,11 @@ def test_complete_failed_and_complete_runs_preserve_then_close_jobs(workflow):
 def test_empty_run_renders_and_delivers_empty_digest(workflow):
     root, board, run = workflow
     board['jobs'] = []
+    (root / 'scripts/review_context.py').unlink()
     result, log = run(behavior='failure')
     assert result.returncode == 0, log
+    assert 'Could not prepare shared review context' not in log
+    assert not list((root / 'tmp').glob('demo-prompt.*'))
     [initial] = read(root, 'artifacts/digests/demo/2030-01-15.json')['runs']
     assert initial['top_matches'] == []
     assert initial['source_notes'][0]['status'] == 'complete'
@@ -346,6 +407,9 @@ def test_discovery_fallback_leaves_review_history_untouched(workflow):
     result, log = run(deliver=False)
     assert result.returncode == 0, log
     assert 'will fall back to live discovery as needed' in log
+    prompt = (root / 'agent-prompt.txt').read_text()
+    assert 'the fresh scheduled regeneration failed' in prompt
+    assert 'Prepared retrieval configuration' not in prompt
     assert len(list((root / 'artifacts/reviews/demo').glob('*.receipt.json'))) == 1
     assert history_path.read_bytes() == previous
 
