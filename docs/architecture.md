@@ -240,7 +240,7 @@ flowchart LR
     RULES["match_rules.json<br/>optional source-scoped rules"]
     STATE["source_state.json<br/>last checked and integration state"]
     PREF["prefs.md<br/>goals, constraints, fit preferences"]
-    INSTR["AGENTS.md<br/>run instructions"]
+    INSTR["AGENTS.md<br/>track purpose and exceptions"]
     SEEN["seen_jobs.json<br/>previously reported jobs"]
   end
   DISC["discover_jobs.py<br/>deterministic discovery"]
@@ -274,7 +274,7 @@ flowchart LR
 | `profile/cv.md` | Experience and skills | `find-jobs`, `rank-jobs` |
 | `profile/prefs_global.md` | Cross-track preferences and constraints | `find-jobs`, `rank-jobs` |
 | `tracks/T/prefs.md` | Track goals, role families, domain requirements, exclusions, priorities | `find-jobs`, `rank-jobs`; overrides conflicting global preferences |
-| `tracks/T/AGENTS.md` | Track workflow and setup-derived fit summary | Track agent; `prefs.md` remains authoritative for fit |
+| `tracks/T/AGENTS.md` | Track purpose, scope and exceptions | Track agent; `prefs.md` remains authoritative for fit |
 | `tracks/T/sources.json` | Sources, cadence, `track_terms`, source `search_terms` (`append`/`override`), native filters | Discovery; `find-jobs` coverage audit |
 | `tracks/T/match_rules.json` (optional) | Source-specific deterministic rules | Discovery, before fallback description enrichment |
 | `tracks/T/reference_jobs.json` (optional) | Durable posting URLs, user relevance notes and source associations | Setup/curation; finding and ranking calibration |
@@ -283,7 +283,7 @@ flowchart LR
 
 `tracks/T/sources.md` is generated from `sources.json`; it is not another source of truth. Discovery writes `artifacts/discovery/T/YYYY-MM-DD.json`. The daily structured digest lives at `artifacts/digests/T/YYYY-MM-DD.json`. The runner renders `tracks/T/digests/YYYY-MM-DD.md` and updates `tracks/T/ranked_overview.md` and `shared/ranked_jobs/T.json`.
 
-For scheduled runs with a fresh discovery snapshot, the runner supplies `artifacts/reviews/T/<run-id>.json` to the agent. It retains source coverage and match counts while supplying listing bodies for new candidates and candidates with changed posting evidence or fit criteria. The agent writes candidate judgments and batch acknowledgments to `<run-id>.decisions.json`. The runner validates that file against the prepared input and assembles the run-specific receipt and any new or updated digest. The commit step installs the digest and records reviewed and deferred versions in `tracks/T/candidate_review_history.json`. `seen_jobs.json` continues to control repeat reporting. When no review is prepared, the agent writes the daily digest directly and the runner leaves review history untouched.
+When a fresh snapshot yields a prepared review that needs an agent, the runner supplies `artifacts/reviews/T/<run-id>.json` to the agent. It retains source coverage and match counts while supplying listing bodies for new candidates and candidates with changed posting evidence or fit criteria. The agent writes candidate judgments and batch acknowledgments to `<run-id>.decisions.json`. The runner validates that file against the prepared input and assembles the run-specific receipt and any new or updated digest. The commit step installs the digest and records reviewed and deferred versions in `tracks/T/candidate_review_history.json`. `seen_jobs.json` continues to control repeat reporting. When no review is prepared, the agent writes the daily digest directly and the runner leaves review history untouched.
 
 **Recall boundary:** A restrictive retrieval term, native filter, or match rule can exclude a job *before* `find-jobs` sees it. A successful scrape therefore proves execution of the configured search, not that the configuration covers every desired role. See [Retrieval maintenance and coverage](#retrieval-maintenance-and-coverage) for the separate audit and reconciliation workflow.
 
