@@ -13,36 +13,10 @@ import subprocess
 import sys
 
 root = Path(os.environ['JOB_AGENT_ROOT'])
-gemini_sessions = root / 'gemini-sessions'
-if '--delete-session' in sys.argv:
-    session_id = sys.argv[sys.argv.index('--delete-session') + 1]
-    assert re.fullmatch(r'a[0-9a-f]{7}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', session_id)
-    session = gemini_sessions / session_id
-    contents = session.read_text()
-    session.unlink()
-    print(f'Deleted session 1: {contents}')
-    raise SystemExit(0)
-
 track = os.environ['JOB_AGENT_TRACK']
 today = os.environ['JOB_AGENT_TODAY']
 prompt = sys.stdin.read()
 behavior = os.environ.get('TEST_AGENT_BEHAVIOR', 'success')
-if os.environ.get('TEST_CAPTURE_AGENT_PROMPT') == '1':
-    (root / 'agent-prompt.txt').write_text(prompt)
-    (root / 'agent-stdin-mode.txt').write_text(oct(os.fstat(sys.stdin.fileno()).st_mode & 0o777))
-    if os.environ['JOB_AGENT_PROVIDER'] == 'gemini':
-        if '--session-id' in sys.argv:
-            session_id = sys.argv[sys.argv.index('--session-id') + 1]
-            gemini_sessions.mkdir(exist_ok=True)
-            (gemini_sessions / session_id).write_text(prompt)
-            (Path(os.environ['TMPDIR']) / 'gemini-error-report.json').write_text(prompt)
-        print(json.dumps({'type': 'message', 'role': 'user', 'content': prompt}))
-        print(json.dumps({'type': 'message', 'role': 'assistant', 'content': 'Fake agent progress'}))
-    elif os.environ['JOB_AGENT_PROVIDER'] == 'codex':
-        if '--ephemeral' not in sys.argv:
-            (root / 'codex-session.txt').write_text(prompt)
-        if '--json' not in sys.argv:
-            print(prompt, file=sys.stderr)
 with (root / 'agent-invocations.txt').open('a') as calls:
     calls.write(f'{today}\n')
 

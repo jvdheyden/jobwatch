@@ -159,29 +159,15 @@ The sequence diagram shows what happens for a single scheduled run.
 Before discovery, `run_track.sh` resolves and logs the [scheduled agent's model policy](machine_setup.md#agent-model-selection).
 When a fresh, validated review input has zero queued candidates, the runner
 writes the run-bound receipt and, when needed, an initial digest from the
-discovery coverage. A valid same-day digest stays in place.
-
-For a prepared review with queued candidates, `review_context.py` verifies the
-review fingerprint and builds a brief from the track instructions, CV,
-preferences, selected sections of both canonical skills, and discovery coverage.
-It resolves configured terms, native filters, and due sources using the discovery
-helpers. The runner sends the brief over stdin from a private temporary prompt
-file and removes the file on exit. Codex uses an ephemeral session, Claude uses
-its existing no-persistence mode, and the runner removes the Gemini recording
-by its invocation-specific session ID. Gemini error reports also use temporary
-storage. If preparation fails, the runner uses the original file-reading prompt
-for the same queue.
-
-In one session, `find-jobs` checks admission, duplicates, and retrieval quality,
-then `rank-jobs` scores the admitted roles. The agent reads candidate bodies in
-the prepared review and checks `seen_jobs.json` and any valid same-day digest for
-prior reporting. It writes [review decisions](scheduled_review_decisions.md).
-The agent can run the read-only `check-decisions` command and correct a format
-error once in the same session. The assembler independently validates the
-decisions and joins them to the listing evidence and authoritative coverage.
-The runner validates the staged artifacts at commit before installing a digest
-or recording acknowledgments. Manual invocations of `run_track.sh` use the same
-policy.
+discovery coverage. A valid same-day digest stays in place. When a prepared
+review needs an agent, it runs `find-jobs` and `rank-jobs` in the same session and writes [review
+decisions](scheduled_review_decisions.md). The agent can check the decisions
+with the read-only `check-decisions` command and correct a format error once
+in the same session. After the agent succeeds, the runner independently
+validates and assembles the decisions, even if the agent skipped the check.
+Python joins listing evidence and source coverage, stages the artifacts, then
+validates them at commit before installing a digest or recording acknowledgments.
+Manual runs through `run_track.sh` use the same policy.
 
 ```mermaid
 sequenceDiagram
@@ -203,8 +189,7 @@ sequenceDiagram
   alt Fresh review input with an empty queue
     Track->>Track: write empty receipt and create an initial digest if needed
   else Prepared review needs an agent
-    Track->>Track: build private shared context for a non-empty queue
-    Track->>Agent: invoke with prepared review and context or file-reading prompt
+    Track->>Agent: invoke with track instructions and prepared review
     Agent->>Agent: find-jobs and rank-jobs
     Agent->>Agent: check decisions and correct once if needed
     Agent-->>Track: run-bound decisions JSON
@@ -232,26 +217,6 @@ sequenceDiagram
   end
   Track-->>Sched: exit status
 ```
-
-### Comparing scheduled review prompts
-
-Replay each archived queue in two isolated workspace copies with the same
-prepared review bytes, pre-run history and same-day digest, criteria files,
-source configuration and state, model, effort, and decision contract. Use an
-offline replay harness to supply the archived queue and keep discovery and
-delivery out of the replay. Use the same code revision for both arms. In the
-baseline copy only, replace `scripts/review_context.py` with a stub that exits 1
-to exercise the existing file-reading prompt. Confirm both prompts point to the
-same review and decisions paths before launching the agents.
-
-For the December 25 and 28, 2026 queues, use Sol at medium effort and measure
-requests, uncached input, cached input, output tokens, and estimated cost with the
-local token tracker. Use the same CLI session flags in both variants. If the
-tracker reads Codex session files, capture them in isolated temporary CLI state
-for both variants and remove them after collecting the metrics. Compare
-validation failures, Apply recommendations,
-duplicates, deferrals, untouched candidates, and source coverage before
-attributing savings to the prepared context.
 
 ## Track configuration and information flow
 
