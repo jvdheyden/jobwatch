@@ -100,7 +100,7 @@ Deduplicate twice:
 - when collecting candidate URLs from listings and search results
 - again before final output against reporting history
 
-Treat roles as duplicates if the employer and substantially the same title already appear, even if the link or posting date changed.
+Treat roles as duplicates if the employer and substantially the same title already appear, even if the link or posting date changed. If it is unclear whether a role is new or a repost, treat it as already seen.
 
 ## Output
 
