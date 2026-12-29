@@ -131,7 +131,7 @@ See [agent model selection](docs/machine_setup.md#agent-model-selection) for the
 
 ## Manual Run
 
-To run a track immediately:
+Use the same runner for a manual run and a scheduled run. When asking your agent to run a track, name the track and specify any delivery targets. To launch the run directly, use:
 
 ```bash
 bash scripts/run_track.sh --track <track-slug>

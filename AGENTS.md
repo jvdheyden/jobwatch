@@ -37,8 +37,8 @@ This repository supports six kinds of work:
 Mode selection:
 - If you were launched as a non-interactive session — a subprocess invocation, a scheduled run, a Codex `exec` session, a Claude `-p --no-session-persistence` session, or any other single-shot automation where no human is in the loop to take turns with — treat the task as a non-interactive / harness-launched session. 
 - In non-interactive / harness-launched mode, your prompt is the contract. Follow it literally. 
-- If the prompt explicitly says to run a track workflow, produce a digest, process discovery artifacts, or names `tracks/<track>/AGENTS.md`, treat the task as a track run.
-- In track-run mode, follow the scheduled or user prompt first, then the relevant `tracks/<track>/AGENTS.md`.
+- If the runner assigns `mode: track_run`, follow its input and output instructions and apply the selected track's scope and exceptions. Perform the assigned work directly in the current session.
+- For an ordinary user request to run a track or produce its current digest, invoke `bash scripts/run_track.sh --track <slug>`. Add delivery only when requested. The scheduler uses the same runner. Reading, editing or discussing a track file alone does not request a run.
 - If the prompt asks to create, scaffold, initialize, or set up a new search track, or names the project skill `set-up`, treat the task as track setup.
 - In track-setup mode, use the project skill `set-up`.
 - If the prompt asks to update an existing track's preferences or reconcile its retrieval configuration (including after manual preference edits), use `existing-source-curation`. This is maintenance, not a normal track run; do not scaffold the track again.

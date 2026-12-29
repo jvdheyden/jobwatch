@@ -14,7 +14,9 @@ def workflow(tmp_path, repo_root, run_cmd):
     board = {'jobs': [1, 2], 'status': 200, 'descriptions': {}}
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path == '/careers':
+            if self.path == '/empty':
+                body, status = '<main>No open roles</main>', 200
+            elif self.path == '/careers':
                 body = ''.join(f'<a href="/jobs/{i}">Cryptography Engineer {i}</a>' for i in board['jobs'])
                 status = board['status']
             else:
@@ -36,7 +38,7 @@ def workflow(tmp_path, repo_root, run_cmd):
     (root / '.venv').symlink_to(repo_root / '.venv', target_is_directory=True)
     track = root / 'tracks/demo'
     track.mkdir(parents=True)
-    (track / 'AGENTS.md').write_text('Consume discovery and produce a structured digest.\n')
+    (track / 'AGENTS.md').write_text('Review technical roles from the fixture board.\n')
     (track / 'sources.json').write_text(json.dumps({'schema_version': 1, 'track': 'demo', 'track_terms': ['cryptography'],
         'sources': [{'id': 'local', 'name': 'Local Careers', 'url': f'http://127.0.0.1:{server.server_port}/careers',
                      'discovery_mode': 'html', 'cadence_group': 'every_run'}]}))
@@ -80,6 +82,19 @@ def test_track_runs_real_postprocessing_and_delivery(workflow, provider):
     assert result.returncode == 0, log
     assert 'Synthetic agent corrected decisions and passed the check.' in log
     assert (root / 'agent-invocations.txt').read_text().splitlines() == ['2030-01-15']
+    prompt = (root / 'agent-prompt.txt').read_text()
+    for path in (
+        'tracks/demo/AGENTS.md', 'tracks/demo/prefs.md', 'tracks/demo/sources.json',
+        'tracks/demo/seen_jobs.json', 'tracks/demo/reference_jobs.json',
+        'profile/cv.md', 'profile/prefs_global.md', '.agents/skills/find-jobs/SKILL.md',
+        '.agents/skills/rank-jobs/SKILL.md', 'artifacts/digests/demo/2030-01-15.json',
+    ):
+        assert f'./{path}' in prompt
+    assert 'mode: track_run' in prompt
+    assert 'Do not invoke ./scripts/run_track.sh' in prompt
+    assert 'Do not open the full discovery snapshot or rerun discovery' in prompt
+    assert 'artifacts/discovery/' not in prompt
+    assert 'shared/digest_schema.md' not in prompt
     assert len(list((root / 'artifacts/reviews/demo').glob('*.decisions.json'))) == 1
     assert len(list((root / 'artifacts/reviews/demo').glob('*.receipt.json'))) == 1
     discovery = read(root, 'artifacts/discovery/demo/2030-01-15.json')
@@ -99,6 +114,28 @@ def test_track_runs_real_postprocessing_and_delivery(workflow, provider):
     assert 'Work arrangement evidence: Two office days per week.' in digest
     assert (root / 'graph/pages/Demo Job Digest 2030-01-15.md').read_text() == digest
     assert 'Demo Job Digest 2030-01-15' in (root / 'graph/journals/2030_01_15.md').read_text()
+
+
+def test_prepared_review_with_legacy_workflow_and_empty_source(workflow):
+    root, _, run = workflow
+    track = root / 'tracks/demo'
+    (track / 'AGENTS.md').write_text('Write the daily digest, Markdown and a separate review receipt.\n')
+    config = read(track, 'sources.json')
+    config['sources'].append({
+        **config['sources'][0], 'id': 'empty', 'name': 'Empty Careers',
+        'url': config['sources'][0]['url'].removesuffix('/careers') + '/empty',
+    })
+    (track / 'sources.json').write_text(json.dumps(config))
+
+    result, log = run(deliver=False)
+    assert result.returncode == 0, log
+    prompt = (root / 'agent-prompt.txt').read_text()
+    assert 'overrides legacy workflow instructions' in prompt
+    assert 'including sources with no queued roles' in prompt
+    digest = read(root, 'artifacts/digests/demo/2030-01-15.json')
+    sources = {row['source']: row for row in digest['runs'][0]['source_notes']}
+    assert sources['Empty Careers']['status'] == 'complete'
+    assert sources['Empty Careers']['note'].startswith('0 matches.')
 
 
 def test_complete_failed_and_complete_runs_preserve_then_close_jobs(workflow):
@@ -348,6 +385,25 @@ def test_discovery_fallback_leaves_review_history_untouched(workflow):
     assert 'will fall back to live discovery as needed' in log
     assert len(list((root / 'artifacts/reviews/demo').glob('*.receipt.json'))) == 1
     assert history_path.read_bytes() == previous
+    prompt = (root / 'agent-prompt.txt').read_text()
+    assert 'Discovery artifact generation failed with status 1.' in prompt
+    assert './artifacts/discovery/demo/latest.json' in prompt
+    assert './tracks/demo/source_state.json' in prompt
+    assert './shared/digest_schema.md' in prompt
+    assert 'check-decisions' not in prompt
+    digest_path = root / 'artifacts/digests/demo/2030-01-15.json'
+    digest = digest_path.read_bytes()
+    initial, update = json.loads(digest)['runs']
+    assert initial['top_matches'] == []
+    assert update['kind'] == 'update'
+    assert len(update['top_matches']) == 2
+
+    result, log = run(deliver=False)
+    assert result.returncode == 0, log
+    assert digest_path.read_bytes() == digest
+    assert history_path.read_bytes() == previous
+    assert len(list((root / 'artifacts/reviews/demo').glob('*.decisions.json'))) == 1
+
 
 
 @pytest.mark.parametrize('behavior', ['malformed', 'invalid_schema'])

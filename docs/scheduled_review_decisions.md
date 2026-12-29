@@ -3,9 +3,9 @@
 When the runner prepares `artifacts/reviews/<track>/<run-id>.json` and calls
 an agent, the agent writes one JSON object alongside it as
 `<run-id>.decisions.json`. The runner supplies the exact path and run ID in
-the prompt. The contract applies to scheduled review decisions. The
-[public digest schema](../shared/digest_schema.md) applies to the assembled
-daily digest.
+the prompt. This contract applies to prepared reviews in both manual and
+scheduled track runs. The [public digest schema](../shared/digest_schema.md)
+applies to the assembled daily digest and to agent output in discovery fallback.
 
 ## Required fields
 
