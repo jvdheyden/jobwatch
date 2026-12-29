@@ -152,9 +152,13 @@ flowchart LR
   Integrate --> Discover
 ```
 
-## Scheduled track run, end to end
+## Track run, end to end
 
-The sequence diagram shows what happens for a single scheduled run.
+Manual and scheduled runs both enter through `run_track.sh`. The runner's
+`mode: track_run` prompt assigns one agent session and identifies the inputs
+and output contract. The track's `AGENTS.md` supplies its purpose and
+exceptions. The `find-jobs` and `rank-jobs` skills supply the shared coverage,
+admission and ranking rules. Preferences supply detailed fit criteria.
 
 Before discovery, `run_track.sh` resolves and logs the [scheduled agent's model policy](machine_setup.md#agent-model-selection).
 When a fresh, validated review input has zero queued candidates, the runner
@@ -167,7 +171,10 @@ in the same session. After the agent succeeds, the runner independently
 validates and assembles the decisions, even if the agent skipped the check.
 Python joins listing evidence and source coverage, stages the artifacts, then
 validates them at commit before installing a digest or recording acknowledgments.
-Manual runs through `run_track.sh` use the same policy.
+When no prepared review is available, the runner specifies which discovery
+evidence can be used and allows live fallback for affected due sources. In that
+case the agent writes the daily JSON using the public digest schema. The runner
+handles rendering, state updates and requested delivery.
 
 ```mermaid
 sequenceDiagram

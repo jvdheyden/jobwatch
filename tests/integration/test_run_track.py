@@ -1121,7 +1121,9 @@ def test_run_track_invokes_claude_provider_with_same_prompt(
     assert args[args.index("--effort") + 1] == effort
     assert (tmp_job_agent_root / "claude-cwd.txt").read_text().strip() == str(tmp_job_agent_root)
     assert "Run today's demo workflow from the repository root in mode: track_run." in prompt_text
-    assert "A discovery artifact for today's scheduled run has already been written" in prompt_text
+    assert "Discovery exited successfully, but no prepared review is available." in prompt_text
+    assert "./artifacts/discovery/demo/2030-01-15.json" in prompt_text
+    assert "./artifacts/digests/demo/2030-01-15.json" in prompt_text
     assert "Claude phase started" in log_text
     assert f"{model} (tier={tier}, reasoning effort={effort})" in log_text
     assert "Claude phase finished successfully" in log_text
@@ -1171,7 +1173,9 @@ def test_run_track_uses_configured_gemini_tier_with_empty_native_model(
     assert (tmp_job_agent_root / "gemini-sandbox.txt").read_text() == "false\n"
     assert (tmp_job_agent_root / "gemini-cwd.txt").read_text().strip() == str(tmp_job_agent_root)
     assert "Run today's demo workflow from the repository root in mode: track_run." in prompt_text
-    assert "A discovery artifact for today's scheduled run has already been written" in prompt_text
+    assert "Discovery exited successfully, but no prepared review is available." in prompt_text
+    assert "./artifacts/discovery/demo/2030-01-15.json" in prompt_text
+    assert "./artifacts/digests/demo/2030-01-15.json" in prompt_text
     assert "Gemini phase started" in log_text
     assert "flash-lite (tier=cheapo-latest, reasoning effort=provider-managed)" in log_text
     assert "Gemini phase finished successfully" in log_text
@@ -1333,8 +1337,8 @@ def test_run_track_times_out_discovery_and_continues_to_codex_fallback(
     assert "Discovery phase timed out after 1s; Codex will fall back to live discovery as needed" in log_text
     assert "Codex phase started" in log_text
     assert "Codex phase finished successfully" in log_text
-    assert "No fresh discovery artifact is available for today's scheduled run because artifact generation timed out." in prompt_text
-    assert "A discovery artifact for today's scheduled run has already been written" not in prompt_text
+    assert "Discovery artifact generation timed out." in prompt_text
+    assert "Fall back to live discovery only for affected due sources without usable coverage." in prompt_text
     assert not (tmp_job_agent_root / "artifacts" / "discovery" / "demo" / "2030-01-15.json").exists()
 
 

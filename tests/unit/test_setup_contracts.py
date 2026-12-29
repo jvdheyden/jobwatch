@@ -464,7 +464,13 @@ def test_scaffold_track_creates_complete_track_and_refuses_overwrite(tmp_path: P
     assert len(sources) == 1
     assert terms == ["cryptography", "privacy engineering"]
     assert "{" not in (track_dir / "prefs.md").read_text()
+    instructions = (track_dir / "AGENTS.md").read_text()
+    assert "`applied_crypto` track for Example User" in instructions
+    assert "Hands-on cryptography roles compatible with the reviewed location constraints." in instructions
+    assert "{" not in instructions
+    assert "digest" not in instructions.lower()
     assert (track_dir / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+    assert (track_dir / "GEMINI.md").read_text() == "@AGENTS.md\n"
     assert (tmp_path / "shared" / "ranked_jobs" / "applied_crypto.json").is_file()
 
     before = (track_dir / "sources.json").read_bytes()

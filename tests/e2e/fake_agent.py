@@ -17,6 +17,7 @@ track = os.environ['JOB_AGENT_TRACK']
 today = os.environ['JOB_AGENT_TODAY']
 prompt = sys.stdin.read()
 behavior = os.environ.get('TEST_AGENT_BEHAVIOR', 'success')
+(root / 'agent-prompt.txt').write_text(prompt)
 with (root / 'agent-invocations.txt').open('a') as calls:
     calls.write(f'{today}\n')
 
@@ -34,11 +35,18 @@ if behavior == 'timeout':
 if behavior == 'missing':
     raise SystemExit(0)
 review_path = re.search(r'^Use \./(artifacts/reviews/\S+\.json) as the sole discovery input', prompt, re.M)
-artifact = root / review_path[1] if review_path else root / 'artifacts/discovery' / track / f'{today}.json'
 if review_path:
-    assert f'./{artifact.relative_to(root).with_suffix(".decisions.json")}' in prompt
-    (root / 'agent-review-input.txt').write_text(str(artifact.relative_to(root)))
-daily_digest = root / 'artifacts/digests' / track / f'{today}.json'
+    artifact = root / review_path[1]
+    decision_path = re.search(r'^Write only one JSON object to \./(\S+\.decisions\.json)', prompt, re.M)
+    assert decision_path, 'Runner must supply the decisions path'
+    (root / 'agent-review-input.txt').write_text(review_path[1])
+else:
+    discovery_path = re.search(r'^Check \./(\S+\.json) first and \./(\S+\.json) second', prompt, re.M)
+    digest_path = re.search(r'write only the structured digest at \./(\S+\.json)\.', prompt)
+    assert discovery_path and digest_path, 'Runner must supply fallback paths'
+    # This double reuses a same-day fixture snapshot. It never makes live requests.
+    artifact = next((root / path for path in discovery_path.groups() if (root / path).is_file()))
+    daily_digest = root / digest_path[1]
 discovery = json.loads(artifact.read_text())
 seen_path = root / 'tracks' / track / 'seen_jobs.json'
 seen = {(job['company'], job['title']) for job in json.loads(seen_path.read_text())['jobs']} if seen_path.exists() else set()
@@ -92,7 +100,7 @@ if review_path:
         roles[0].update(remote_override={'value': 'hybrid'}, evidence='Two office days per week.')
     if behavior == 'bad_format_unresolved':
         roles[1]['remote_override'] = 'hybrid'
-    output = artifact.with_suffix('.decisions.json')
+    output = root / decision_path[1]
     raw = json.dumps(decisions, separators=(',', ':'))
     if behavior == 'malformed':
         raw = '{not JSON'
@@ -136,6 +144,10 @@ if daily_digest.is_file():
             previous = existing
     except (ValueError, AttributeError):
         pass
+if previous and not roles and behavior == 'success':
+    assert 'touch the file' in prompt
+    daily_digest.touch()
+    raise SystemExit(0)
 if previous:
     payload['runs'][0]['kind'] = 'update'
     payload['runs'] = previous['runs'] + payload['runs']
