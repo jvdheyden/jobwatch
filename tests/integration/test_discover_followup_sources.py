@@ -2373,11 +2373,12 @@ def test_eightfold_skips_bad_rows_at_a_later_offset(monkeypatch, bad_row):
     assert {job.posting_id for job in coverage.candidates} == {"1", "3"}
     assert any("malformed" in warning and "offset 1" in warning for warning in coverage.limitations)
 
-@pytest.mark.parametrize("failure", ["503", "truncated-json"])
+@pytest.mark.parametrize("failure", ["503", "408", "truncated-json", "tls-eof"])
 def test_read_only_workable_search_retries_a_transient_later_page(monkeypatch, failure):
+    import ssl
     from email.message import Message
     from io import BytesIO
-    from urllib.error import HTTPError
+    from urllib.error import HTTPError, URLError
 
     from discover import http
     from discover.core import SourceConfig, discover_source
@@ -2390,8 +2391,10 @@ def test_read_only_workable_search_retries_a_transient_later_page(monkeypatch, f
         token = json.loads(request.data).get("token")
         requests.append(token)
         if requests == [None, "second-page"]:
-            if failure == "503":
-                raise HTTPError(request.full_url, 503, "Service unavailable", Message(), None)
+            if failure in {"408", "503"}:
+                raise HTTPError(request.full_url, int(failure), "Try again", Message(), None)
+            if failure == "tls-eof":
+                raise URLError(ssl.SSLEOFError(ssl.SSL_ERROR_EOF, "Peer closed the handshake"))
             body = b'{"total": 2, "results": [{"title": "Engineer'
         else:
             page = {"total": 2, "results": [{"title": "Engineer 2", "shortcode": "2"}]}
