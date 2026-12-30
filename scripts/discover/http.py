@@ -8,12 +8,13 @@ import json
 import math
 import socket
 import ssl
+import string
 import time
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from discover.pacing import RequestBudget, RequestPolicy, RouteDenied, budget_context, origin_key, policy_context
@@ -118,7 +119,9 @@ def is_retryable(exc: Exception) -> bool:
         return exc.code in {429, 500, 502, 503, 504}
     if isinstance(exc, URLError):
         exc = exc.reason
-    return isinstance(exc, (TimeoutError, ConnectionError, http.client.IncompleteRead, socket.gaierror))
+    return isinstance(exc, (
+        TimeoutError, ConnectionError, http.client.IncompleteRead, socket.gaierror, EOFError, json.JSONDecodeError,
+    ))
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -132,8 +135,8 @@ def urlopen(request, *, timeout, context):
 
 def _fetch(
     request: Request, timeout_seconds: int, *, attempts: int, ipv4: bool = False, interval: float = 0.1,
-    defer_rate_limit: bool = False,
-) -> str:
+    defer_rate_limit: bool = False, json_response: bool = False,
+) -> Any:
     policy = policy_context.get() or RequestPolicy()
     if budget_context.get() is None:
         budget = RequestBudget(deadline=policy.monotonic() + 3 * timeout_seconds + 10)
@@ -159,6 +162,7 @@ def _fetch(
                 if "gzip" in (response.headers.get("Content-Encoding") or "").lower():
                     body = gzip.decompress(body)
                 text = body.decode(content_type, errors="replace")
+                result = json.loads(text) if json_response else text
         except Exception as exc:
             if isinstance(exc, HTTPError):
                 exc.close()
@@ -172,8 +176,13 @@ def _fetch(
                 if hint is not None:
                     redirect_until = policy.wall() + hint
                     policy.backoff(url, hint, increase=False)
-                location = exc.headers.get("Location")
-                target = urljoin(url, location) if location else ""
+                location = exc.headers.get("Location") or exc.headers.get("URI")
+                target = ""
+                if location:
+                    # urllib decodes HTTP headers as Latin-1. Retain the
+                    # original bytes and any existing percent escapes.
+                    escaped = quote(urlsplit(location).geturl(), safe=string.punctuation, encoding="iso-8859-1")
+                    target = urljoin(url, escaped)
                 scheme = urlsplit(target).scheme
                 safe_scheme = scheme == "https" or (scheme == "http" and urlsplit(url).scheme == "http")
                 can_get = request.get_method() == "GET" or exc.code in {301, 302, 303}
@@ -195,7 +204,7 @@ def _fetch(
                 raise
         else:
             policy.success(url, generation)
-            return text
+            return result
 
 
 def fetch_text(
@@ -228,5 +237,5 @@ def post_json(
     request_headers = {"User-Agent": USER_AGENT, "Content-Type": "application/json", "Accept": "application/json"}
     request_headers.update(headers or {})
     request = Request(url, data=json.dumps(payload).encode(), headers=request_headers)
-    return json.loads(_fetch(request, timeout_seconds, attempts=3 if read_only else 1,
-                             defer_rate_limit=raise_on_rate_limit))
+    return _fetch(request, timeout_seconds, attempts=3 if read_only else 1,
+                  defer_rate_limit=raise_on_rate_limit, json_response=True)

@@ -2188,8 +2188,8 @@ def test_workday_counts_valid_empty_responses_and_reports_listing_failures(monke
 
     monkeypatch.setattr(discover_http, "post_json", post)
     coverage = discover_jobs.discover_workday_api(source, terms, 5)
-    # Recovery gives a transient transport failure one more attempt than a malformed page.
-    assert attempted == ["", *terms, "malformed", "timeout", "timeout"]
+    # The timeout gets three first-pass attempts and one later recovery probe.
+    assert attempted == ["", *terms, "timeout", "timeout", "malformed", "timeout"]
     assert coverage.search_terms_tried == terms
     assert coverage.status == "partial"
     assert coverage.listing_pages_scanned == 0
@@ -2302,7 +2302,7 @@ def test_workday_preserves_first_page_when_later_offset_fails(monkeypatch):
     coverage = discover_jobs.discover_workday_api(source, ["security"], 5)
     assert coverage.status == "partial"
     # The board page, bounded recovery of the second page, and the term's own first page.
-    assert offsets == [0, 2, 2, 2, 0]
+    assert offsets == [0, 2, 2, 2, 2, 0]
     assert coverage.listing_pages_scanned == 2
     assert coverage.enumerated_jobs == 1
     assert len(detail_calls) == 1
@@ -2373,7 +2373,8 @@ def test_eightfold_skips_bad_rows_at_a_later_offset(monkeypatch, bad_row):
     assert {job.posting_id for job in coverage.candidates} == {"1", "3"}
     assert any("malformed" in warning and "offset 1" in warning for warning in coverage.limitations)
 
-def test_read_only_workable_search_retries_a_transient_later_page(monkeypatch):
+@pytest.mark.parametrize("failure", ["503", "truncated-json"])
+def test_read_only_workable_search_retries_a_transient_later_page(monkeypatch, failure):
     from email.message import Message
     from io import BytesIO
     from urllib.error import HTTPError
@@ -2389,11 +2390,15 @@ def test_read_only_workable_search_retries_a_transient_later_page(monkeypatch):
         token = json.loads(request.data).get("token")
         requests.append(token)
         if requests == [None, "second-page"]:
-            raise HTTPError(request.full_url, 503, "Service unavailable", Message(), None)
-        page = {"total": 2, "results": [{"title": "Engineer 2", "shortcode": "2"}]}
-        if token is None:
-            page = {"total": 2, "results": [{"title": "Engineer 1", "shortcode": "1"}], "nextPage": "second-page"}
-        response = BytesIO(json.dumps(page).encode())
+            if failure == "503":
+                raise HTTPError(request.full_url, 503, "Service unavailable", Message(), None)
+            body = b'{"total": 2, "results": [{"title": "Engineer'
+        else:
+            page = {"total": 2, "results": [{"title": "Engineer 2", "shortcode": "2"}]}
+            if token is None:
+                page = {"total": 2, "results": [{"title": "Engineer 1", "shortcode": "1"}], "nextPage": "second-page"}
+            body = json.dumps(page).encode()
+        response = BytesIO(body)
         response.headers = Message()
         return response
 

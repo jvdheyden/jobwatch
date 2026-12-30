@@ -1,8 +1,10 @@
+import gzip
 from datetime import datetime, timezone
 from email.message import Message
 from email.utils import format_datetime
 from http.client import IncompleteRead
 from io import BytesIO
+from json import JSONDecodeError
 from urllib.error import HTTPError
 from urllib.request import AbstractHTTPHandler, OpenerDirector
 
@@ -263,7 +265,8 @@ def test_retry_after_is_kept_when_redirect_cannot_be_followed(monkeypatch, use_p
     assert calls == [LISTING]
 
 
-def test_interrupted_read_is_retried_with_a_new_request(monkeypatch, use_policy):
+@pytest.mark.parametrize("failure", ["incomplete-read", "truncated-gzip"])
+def test_interrupted_read_is_retried_with_a_new_request(monkeypatch, use_policy, failure):
     class Interrupted(BytesIO):
         def read(self, *args):
             raise IncompleteRead(b'{"jobs":', 12)
@@ -275,14 +278,54 @@ def test_interrupted_read_is_retried_with_a_new_request(monkeypatch, use_policy)
     def transport(request, **kwargs):
         calls.append(clock.elapsed)
         if len(calls) == 1:
-            response = Interrupted()
-            response.headers = Message()
+            headers = Message()
+            if failure == "truncated-gzip":
+                response = BytesIO(gzip.compress(b'{"jobs": []}')[:-4])
+                headers["Content-Encoding"] = "gzip"
+            else:
+                response = Interrupted()
+            response.headers = headers
             return response
         return reply()
 
     monkeypatch.setattr(http, "urlopen", transport)
     assert http.fetch_json(LISTING, 5) == {"jobs": []}
     assert calls == [0, 0.5]
+
+
+def test_interrupted_json_does_not_repeat_an_unknown_post(monkeypatch, use_policy):
+    clock = Clock()
+    policy = clock.policy()
+    use_policy(policy)
+
+    def transport(*args, **kwargs):
+        response = BytesIO(b'{"incomplete')
+        response.headers = Message()
+        return response
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    with pytest.raises(JSONDecodeError):
+        http.post_json(LISTING, {}, 5)
+    assert policy.requests == 1
+    assert clock.elapsed == 0
+
+
+@pytest.mark.parametrize(("location", "escaped"), [
+    ("/open jobs", "/open%20jobs"), ("/caf\xe9", "/caf%E9"), ("/job%20page", "/job%20page"),
+])
+def test_redirect_target_preserves_urllib_path_quoting(monkeypatch, use_policy, location, escaped):
+    use_policy(Clock().policy())
+    calls = []
+
+    def transport(request, **_):
+        calls.append(request.full_url)
+        if len(calls) == 1:
+            raise error(LISTING, 302, Location=location)
+        return reply()
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    assert http.fetch_json(LISTING, 5) == {"jobs": []}
+    assert calls == [LISTING, "https://board.example.test" + escaped]
 
 
 def test_nested_attempts_are_charged_to_parent_budget(monkeypatch, use_policy):
