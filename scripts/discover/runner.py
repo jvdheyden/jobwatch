@@ -5,13 +5,15 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from dataclasses import asdict
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
-from discover.constants import DEFAULT_TIMEOUT_SECONDS
+from discover.constants import DEFAULT_TIMEOUT_SECONDS, JD_FETCH_HARD_CEILING, JD_FETCH_WALL_CLOCK_BUDGET_SECONDS
 from discover.core import Coverage, SourceConfig, SourceTermRule, discover_source, enrich_candidate_descriptions
+from discover.pacing import RequestPolicy, policy_context, request_budget
 from discover.track_filters import filter_coverage_for_track
 from source_config import SourceConfigError, load_source_state, load_sources_config
 
@@ -38,6 +40,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON")
     parser.add_argument("--progress", action="store_true", help="Emit per-source progress lines to stderr")
     parser.add_argument("--timeout-seconds", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Network timeout")
+    parser.add_argument("--runtime-dir", type=Path, help="Directory for durable HTTP origin timing")
+    parser.add_argument("--discovery-budget-seconds", type=float, help="Track runner discovery time budget")
     parser.add_argument("--plan-only", action="store_true", help="Parse config and compute due sources without fetching")
     return parser
 
@@ -221,30 +225,42 @@ def main(
     else:
         coverages: list[Coverage] = []
         total_sources = len(sources)
-        for index, source in enumerate(sources, start=1):
-            source_rule = source_term_map.get(source.source_id) or source_term_map.get(source.source)
-            terms = normalize_terms(track_terms, source_rule)
-            emit_progress(
-                args.progress,
-                f"Discovering source {index}/{total_sources}: {source.source} (mode={source.discovery_mode})",
-                stderr,
-            )
-            coverage = discover(source, terms, args.timeout_seconds)
-            coverage = filter_coverage(args.track, coverage)
-            # Enrich after track filtering so JD fetches only run for
-            # candidates that survive every filter stage.
-            enrich_candidate_descriptions(coverage, args.timeout_seconds)
-            coverage.due_today = source_due_today(source, today)
-            emit_progress(
-                args.progress,
-                (
-                    f"Completed source {index}/{total_sources}: {source.source} "
-                    f"(status={coverage.status}, matched={coverage.matched_jobs}, candidates={len(coverage.candidates)})"
-                    f"{progress_reason(coverage)}"
-                ),
-                stderr,
-            )
-            coverages.append(coverage)
+        policy = RequestPolicy(args.runtime_dir / "origins" if args.runtime_dir else None)
+        deadline = float("inf")
+        if args.discovery_budget_seconds is not None:
+            seconds = max(0, args.discovery_budget_seconds)
+            deadline = time.monotonic() + seconds - min(2, seconds * 0.1)
+        token = policy_context.set(policy)
+        try:
+            with request_budget(deadline=deadline):
+                for index, source in enumerate(sources, start=1):
+                    source_rule = source_term_map.get(source.source_id) or source_term_map.get(source.source)
+                    terms = normalize_terms(track_terms, source_rule)
+                    emit_progress(
+                        args.progress,
+                        f"Discovering source {index}/{total_sources}: {source.source} (mode={source.discovery_mode})",
+                        stderr,
+                    )
+                    with request_budget(10):
+                        coverage = discover(source, terms, args.timeout_seconds)
+                    coverage = filter_coverage(args.track, coverage)
+                    # Enrich only the candidates that survived track filtering.
+                    with request_budget(10, deadline=time.monotonic() + JD_FETCH_WALL_CLOCK_BUDGET_SECONDS,
+                                        requests=JD_FETCH_HARD_CEILING):
+                        enrich_candidate_descriptions(coverage, args.timeout_seconds)
+                    coverage.due_today = source_due_today(source, today)
+                    emit_progress(
+                        args.progress,
+                        (
+                            f"Completed source {index}/{total_sources}: {source.source} "
+                            f"(status={coverage.status}, matched={coverage.matched_jobs}, "
+                            f"candidates={len(coverage.candidates)}){progress_reason(coverage)}"
+                        ),
+                        stderr,
+                    )
+                    coverages.append(coverage)
+        finally:
+            policy_context.reset(token)
         payload = {
             "schema_version": 1,
             "track": args.track,
@@ -252,6 +268,8 @@ def main(
             "generated_at": generated_at(),
             "mode": "discover",
             "sources": [coverage_to_dict(coverage) for coverage in coverages],
+            "http_requests": policy.requests,
+            "http_wait_seconds": round(policy.waited, 3),
         }
 
     json_text = json.dumps(payload, indent=2 if args.pretty else None, ensure_ascii=True)

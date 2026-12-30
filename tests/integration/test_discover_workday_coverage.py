@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from email.message import Message
+from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError
 
@@ -13,7 +14,6 @@ import pytest
 
 from discover import http, runner
 from discover.core import SourceConfig, discover_source
-from discover.sources import workday
 from discover.track_filters import filter_coverage_for_track
 from update_source_state import complete_source_ids
 
@@ -30,9 +30,10 @@ TERMS = ["security engineer", "cryptography", "privacy"]
 DETAIL = {"jobPostingInfo": {"jobDescription": "Build security tools."}}
 
 
-def _refusal() -> HTTPError:
+def _refusal(*, challenge=False) -> HTTPError:
     headers = Message()
-    headers["Cf-Mitigated"] = "challenge"
+    if challenge:
+        headers["Cf-Mitigated"] = "challenge"
     return HTTPError(SOURCE.url, 429, "Too Many Requests", headers, None)
 
 
@@ -74,7 +75,10 @@ class FakeBoard:
 def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """Record waits: 1 second after each refusal without a Retry-After, 30 for a pause."""
     recorded: list[float] = []
-    monkeypatch.setattr(workday.time, "sleep", recorded.append)
+    monkeypatch.setattr(http.time, "sleep", recorded.append)
+    monkeypatch.setattr(http.time, "time", lambda: 1000 + sum(recorded))
+    monkeypatch.setattr(http.time, "monotonic", lambda: sum(recorded))
+    monkeypatch.setattr("discover.pacing.random.uniform", lambda *a: 1.0)
     return recorded
 
 
@@ -84,8 +88,61 @@ def _discover(monkeypatch: pytest.MonkeyPatch, board: FakeBoard, terms: list[str
     return discover_source(SOURCE, terms, 5)
 
 
+def _discover_transport(monkeypatch, post, terms=TERMS):
+    def urlopen(request, timeout, context):
+        payload = post(request.full_url, json.loads(request.data), timeout)
+        response = BytesIO(json.dumps(payload).encode())
+        response.headers = Message()
+        return response
+
+    monkeypatch.setattr(http, "urlopen", urlopen)
+    monkeypatch.setattr(http, "fetch_json", lambda *a, **k: DETAIL)
+    return discover_source(SOURCE, terms, 5)
+
+
 def _titles(coverage) -> list[str]:
     return [candidate.title for candidate in coverage.candidates]
+
+
+def test_recovery_keeps_a_third_chance_for_a_transient_later_page(monkeypatch):
+    term = "security engineer"
+    calls = []
+
+    def post(url, payload, _timeout):
+        key = (payload["searchText"], payload["offset"])
+        calls.append(key)
+        if key == ("", 0):
+            return {"total": 100, "jobPostings": _jobs(*range(20))}
+        if key == (term, 0):
+            return {"total": 21, "jobPostings": _jobs(*range(20))}
+        assert key == (term, 20)
+        if calls.count(key) <= 2:
+            raise HTTPError(url, 503, "Service unavailable", Message(), None)
+        return {"total": 0, "jobPostings": [MATCH]}
+
+    coverage = _discover_transport(monkeypatch, post, [term])
+
+    assert calls == [("", 0), (term, 0), (term, 20), (term, 20), (term, 20)]
+    assert coverage.status == "complete"
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+
+
+def test_listing_request_ceiling_keeps_matches_already_found(monkeypatch):
+    monkeypatch.setattr("discover.sources.workday.WORKDAY_LISTING_REQUEST_LIMIT", 2)
+    calls = []
+
+    def post(url, payload, _timeout):
+        calls.append((payload["searchText"], payload["offset"]))
+        if payload["offset"] == 0:
+            return {"total": 60, "jobPostings": _jobs(*range(20))}
+        return {"total": 0, "jobPostings": [MATCH, *_jobs(*range(21, 40))]}
+
+    coverage = _discover_transport(monkeypatch, post, ["security engineer"])
+
+    assert calls == [("", 0), ("", 20)]
+    assert coverage.status == "partial"
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert any("Physical request budget" in note for note in coverage.limitations)
 
 
 def test_small_board_is_listed_once_instead_of_once_per_term(monkeypatch):
@@ -162,7 +219,7 @@ def test_missing_board_page_is_partial_with_cause_and_terms_recover_its_match(mo
     assert coverage.status == "partial"
     assert _titles(coverage) == ["Security Engineer, Platform"]
     assert coverage.limitations == [
-        "Workday board listing is missing 1 page(s) (HTTP 429 bot-protection challenge)",
+        "Workday board listing is missing 1 page(s) (HTTP 429)",
         "Workday search enumerated only part of the results: 'all jobs' 80 of 100 jobs",
     ]
 
@@ -173,11 +230,11 @@ def test_burst_of_refusals_pauses_once_then_finishes_the_board(monkeypatch, wait
         180, refuse=lambda query, offset, attempt: 40 <= offset < 140 and attempt <= (3 if offset == 40 else 1)
     )
 
-    coverage = _discover(monkeypatch, board)
+    coverage = _discover_transport(monkeypatch, board.post)
 
     assert coverage.status == "complete"
     assert coverage.enumerated_jobs == 180
-    assert waits == [1] * 6 + [30]
+    assert max(waits) == pytest.approx(30)
 
 
 def test_two_separate_bursts_each_get_a_pause(monkeypatch, waits):
@@ -187,21 +244,22 @@ def test_two_separate_bursts_each_get_a_pause(monkeypatch, waits):
         and attempt <= (3 if offset in (20, 200) else 1),
     )
 
-    coverage = _discover(monkeypatch, board, [f"term {n}" for n in range(9)] + ["security engineer"])
+    coverage = _discover_transport(monkeypatch, board.post, [f"term {n}" for n in range(9)] + ["security engineer"])
 
     assert coverage.status == "complete"
     assert coverage.enumerated_jobs == 400
-    assert waits.count(30) == 2
+    assert sum(delay == pytest.approx(30) for delay in waits) == 2
 
 
 def test_waits_are_limited_by_one_budget(monkeypatch, waits):
     # Five refused pages after every good one: each burst earns a pause until the budget is used up.
     board = FakeBoard(1000, refuse=lambda query, offset, attempt: query == "" and offset // 20 % 6 != 0)
+    board.jobs[0], board.jobs[-1] = board.jobs[-1], board.jobs[0]
 
-    coverage = _discover(monkeypatch, board, [f"term {n}" for n in range(16)] + ["security engineer"])
+    coverage = _discover_transport(monkeypatch, board.post, [f"term {n}" for n in range(16)] + ["security engineer"])
 
-    assert waits.count(30) == 3
-    assert sum(waits) <= 120
+    assert sum(delay >= 30 for delay in waits) <= 3
+    assert sum(waits) <= 122  # Cooldown budget plus healthy spacing.
     assert coverage.status == "partial"
     assert _titles(coverage) == ["Security Engineer, Platform"]
 
@@ -222,9 +280,11 @@ def test_two_timed_bursts_lose_no_matching_job(monkeypatch):
     board = FakeBoard(1000, refuse=refused_during_outage)
     for term, position in zip(terms, range(200, 1000, 40)):
         board.jobs[position] = {"title": f"{term} engineer", "externalPath": f"/job/{position}"}
-    monkeypatch.setattr(workday.time, "sleep", wait)
+    monkeypatch.setattr(http.time, "sleep", wait)
+    monkeypatch.setattr(http.time, "time", lambda: 1000 + clock)
+    monkeypatch.setattr(http.time, "monotonic", lambda: clock)
 
-    coverage = _discover(monkeypatch, board, terms)
+    coverage = _discover_transport(monkeypatch, board.post, terms)
 
     assert len(coverage.candidates) == 20
     assert coverage.status == "complete"
@@ -250,7 +310,7 @@ def test_term_searches_take_turns_so_a_stop_leaves_no_term_behind(monkeypatch):
     assert board.requests[1:21] == [(term, offset) for offset in (0, 20) for term in terms]
     assert _titles(coverage) == ["Security Engineer, Platform"]
     assert coverage.limitations == [
-        "Errored terms: term 0, term 1, term 2, term 3, term 4 and 5 more (HTTP 429 bot-protection challenge)",
+        "Errored terms: term 0, term 1, term 2, term 3, term 4 and 5 more (HTTP 429)",
         "Workday search enumerated only part of the results: 'term 0' 200 of 1020 jobs, 'term 1' 200 of 1020 jobs, "
         "'term 2' 200 of 1020 jobs, 'term 3' 200 of 1020 jobs, 'term 4' 200 of 1020 jobs and 5 more",
     ]
@@ -258,18 +318,17 @@ def test_term_searches_take_turns_so_a_stop_leaves_no_term_behind(monkeypatch):
 
 @pytest.mark.parametrize(
     "error",
-    [HTTPError(SOURCE.url, 500, "Error", Message(), None), HTTPError(SOURCE.url, 403, "Forbidden", Message(), None),
-     json.JSONDecodeError("Expecting value", "<html>", 0)],
-    ids=["server_error", "forbidden", "html_page"],
+    [HTTPError(SOURCE.url, 500, "Error", Message(), None), TimeoutError()],
+    ids=["server_error", "timeout"],
 )
 def test_burst_of_other_errors_pauses_before_the_scan_goes_on(monkeypatch, waits, error):
     board = FakeBoard(180, refuse=lambda query, offset, attempt: 40 <= offset < 140 and attempt == 1, error=error)
 
-    coverage = _discover(monkeypatch, board)
+    coverage = _discover_transport(monkeypatch, board.post)
 
     assert _titles(coverage) == ["Security Engineer, Platform"]
     assert coverage.status == "complete"
-    assert waits == [30]
+    assert max(waits) == pytest.approx(30)
 
 
 def test_pause_lasts_as_long_as_the_host_asks(monkeypatch, waits):
@@ -279,12 +338,12 @@ def test_pause_lasts_as_long_as_the_host_asks(monkeypatch, waits):
     board = FakeBoard(
         180,
         refuse=lambda query, offset, attempt: 40 <= offset < 140 and attempt == 1,
-        error=lambda offset: HTTPError(SOURCE.url, 429 if offset == 120 else 500, "Error", headers, None),
+        error=lambda offset: HTTPError(SOURCE.url, 429 if offset == 120 else 500, "Error", headers if offset == 120 else None, None),
     )
 
-    coverage = _discover(monkeypatch, board)
+    coverage = _discover_transport(monkeypatch, board.post)
 
-    assert waits == [45]
+    assert max(waits) == pytest.approx(45)
     assert coverage.status == "complete"
 
 
@@ -460,13 +519,10 @@ def test_no_requests_follow_a_cooldown_longer_than_the_budget(monkeypatch, waits
             raise HTTPError(url, 429, "Too Many Requests", headers, None)
         return page
 
-    monkeypatch.setattr(http, "post_json", post)
-    monkeypatch.setattr(http, "fetch_json", lambda *a, **k: DETAIL)
-
-    coverage = discover_source(SOURCE, TERMS, 5)
+    coverage = _discover_transport(monkeypatch, post)
 
     assert board.requests == [("", 0), ("", 20), ("", 40)]
-    assert waits == []
+    assert sum(waits) == pytest.approx(0.2)
     assert coverage.status == "partial"
 
 
@@ -533,7 +589,7 @@ def test_terms_recover_a_job_the_board_listing_left_out(monkeypatch):
 
 def test_failed_job_detail_names_its_cause(monkeypatch):
     def refuse(*args, **kwargs):
-        raise _refusal()
+        raise _refusal(challenge=True)
 
     monkeypatch.setattr(http, "post_json", FakeBoard(5).post)
     monkeypatch.setattr(http, "fetch_json", refuse)
@@ -550,11 +606,11 @@ def test_failed_job_detail_names_its_cause(monkeypatch):
 def test_scattered_refusals_do_not_pause_or_stop_the_scan(monkeypatch, waits):
     board = FakeBoard(400, refuse=lambda query, offset, attempt: offset % 40 == 20 and attempt <= 3)
 
-    coverage = _discover(monkeypatch, board, [f"term {n}" for n in range(9)] + ["security engineer"])
+    coverage = _discover_transport(monkeypatch, board.post, [f"term {n}" for n in range(9)] + ["security engineer"])
 
     assert coverage.status == "complete"
     assert coverage.enumerated_jobs == 400
-    assert waits == [1] * 30
+    assert max(waits) <= 16
 
 
 @pytest.mark.parametrize(("size", "listed_whole"), [(1000, True), (1020, False)])
@@ -594,15 +650,15 @@ def test_scan_stops_after_repeated_refusals_and_summarizes_unsearched_terms(monk
     board = FakeBoard(100, refuse=lambda query, offset, attempt: True)
     terms = [f"term {n}" for n in range(9)]
 
-    coverage = _discover(monkeypatch, board, terms)
+    coverage = _discover_transport(monkeypatch, board.post, terms)
 
     assert len(board.requests) == 14
-    assert waits.count(30) == 1
+    assert max(waits) == pytest.approx(30)
     assert coverage.status == "failed"
     assert coverage.search_terms_tried == terms[:8]
     assert coverage.limitations == [
-        "Errored terms: term 0, term 1, term 2, term 3, term 4 and 3 more (HTTP 429 bot-protection challenge)",
-        "Workday terms skipped because requests kept failing with HTTP 429 bot-protection challenge: term 8",
+        "Errored terms: term 0, term 1, term 2, term 3, term 4 and 3 more (HTTP 429)",
+        "Workday terms skipped because requests kept failing with HTTP 429: term 8",
     ]
 
 

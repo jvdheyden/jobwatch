@@ -11,23 +11,21 @@ much of the same board. The provider therefore lists the whole board once when
 that is cheap enough and only searches term by term on large boards. Terms are
 always matched locally.
 
-Workday's bot protection may refuse requests with HTTP 429. The scan waits as
-long as the answer asks and tries the page again, then goes on with other pages.
-Failed pages are retried once after the rest of the scan and reported when still
-missing. A retry that shows fewer jobs than the answer it replaces does not end the
+Workday can throttle listing requests. Pacing honors a server cooldown within
+the listing budget. A run of failures can pause the scan or suspend requests.
+Failed pages get a bounded recovery pass and are reported when still missing.
+A retry that shows fewer jobs than the answer it replaces does not end the
 listing: the later pages are read, and the gap is reported until it is accounted for.
 A run of failures pauses the scan; it ends when a pause did not help or
 the wait budget is used up. A listing whose answers stay unusable rests until that
 final retry, while the others go on. Term searches take turns page by page, so an
 early end still leaves every term's best-ranked results.
-These waits and stops cover the listing searches only. The pages of the jobs that were
-matched are still requested, so that a refused search does not also cost their
-descriptions.
+Listing and detail requests share the same origin cooldown. Listings already
+found remain available when a cooldown defers their details.
 """
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
 from itertools import chain
 from urllib.error import HTTPError
@@ -35,6 +33,7 @@ from urllib.parse import urlparse
 
 from discover import helpers, http
 from discover.core import Candidate, Coverage, SourceConfig
+from discover.pacing import RequestDeferred, RouteDenied, policy_context, request_budget
 from discover.registry import SourceAdapter
 from discover.sources.eightfold import extract_eightfold_json_ld_description
 
@@ -50,9 +49,9 @@ WORKDAY_MAX_BOARD_PAGES = 50
 WORKDAY_MAX_CONSECUTIVE_FAILURES = 5
 WORKDAY_PAUSE_SECONDS = 30
 WORKDAY_LISTING_ATTEMPTS = 3
-WORKDAY_DEFAULT_THROTTLE_DELAY = 1
 # Seconds one scan may wait in total: up to three pauses plus the cooldowns around them.
 WORKDAY_THROTTLE_WAIT_BUDGET = 120
+WORKDAY_LISTING_REQUEST_LIMIT = 1000
 WORKDAY_MAX_NAMED_TERMS = 5
 WORKDAY_TASK_HEADINGS = (
     "Responsibilities",
@@ -299,8 +298,7 @@ class WorkdayBoardScan:
         self.pages = 0
         self.consecutive_failures = 0
         self.paused_since_success = False
-        self.cooldown = 0.0
-        self.wait_remaining = float(WORKDAY_THROTTLE_WAIT_BUDGET)
+        self.suspended = False
         self.stop_reason = ""
 
     @property
@@ -336,34 +334,39 @@ class WorkdayBoardScan:
                 return
             listing.failed.remove(offset)
             listing.retried.add(offset)
-            self._request_page(listing, offset)
+            self._request_page(listing, offset, retry_transient=True)
             if offset in listing.failed and offset in listing.rejected:
                 # The page stays failed, but the jobs it did show must not hide the pages after it.
                 listing.queue_pages_after(offset, 0, 0)
 
-    def _request_page(self, listing: WorkdayListing, offset: int) -> None:
-        listing.requested = True
+    def _request_page(self, listing: WorkdayListing, offset: int, *, retry_transient: bool = False) -> None:
         payload = {"limit": WORKDAY_RESULTS_PAGE_SIZE, "offset": offset, "searchText": listing.query}
+        policy = policy_context.get()
+        requests_before = policy.requests
         try:
-            response = self._request(payload)
+            response = self._request(payload, retry_transient=retry_transient)
         except Exception as exc:
-            listing.mark_failed(offset, describe_workday_error(exc))
+            if not isinstance(exc, (RequestDeferred, RouteDenied)) or policy.requests > requests_before:
+                listing.requested = True
+            cause = describe_workday_error(exc)
+            if isinstance(exc, RequestDeferred):
+                cause = str(exc)
+                if exc.__cause__:
+                    cause = f"{describe_workday_error(exc.__cause__)}: {cause}"
+            listing.mark_failed(offset, cause)
             self._count_failure(exc)
         else:
             # The host answered, so an unusable page counts against its listing and not the scan.
             self.consecutive_failures = 0
             self.paused_since_success = False
+            listing.requested = True
             self._read_page(listing, offset, response)
 
-    def _request(self, payload: dict) -> object:
-        """Post one search, retrying after the cooldown a 429 asks for; after a failed page only probe once."""
-        attempts = 1 if self.consecutive_failures else WORKDAY_LISTING_ATTEMPTS
+    def _request(self, payload: dict, *, retry_transient: bool) -> object:
+        """Own listing retries and leave all waiting to the shared policy."""
+        throttle_attempts = 1 if self.consecutive_failures else WORKDAY_LISTING_ATTEMPTS
+        last_error = None
         while True:
-            if self.cooldown:
-                time.sleep(self.cooldown)
-                self.wait_remaining -= self.cooldown
-                self.cooldown = 0.0
-            attempts -= 1
             try:
                 return http.post_json(
                     self.endpoint,
@@ -372,31 +375,40 @@ class WorkdayBoardScan:
                     headers={"Referer": self.source_url},
                     raise_on_rate_limit=True,
                 )
-            except HTTPError as exc:
-                if exc.code != 429:
+            except RequestDeferred as exc:
+                raise exc from last_error
+            except Exception as exc:
+                if not http.is_retryable(exc):
                     raise
-                self.cooldown = http.retry_after_seconds(exc, WORKDAY_DEFAULT_THROTTLE_DELAY)
-                if self.cooldown > self.wait_remaining:
-                    self.stop_reason = f"the cooldown after {describe_workday_error(exc)} exceeds the remaining wait budget"
-                if self.stopped or not attempts:
+                if isinstance(exc, HTTPError) and exc.code == 429:
+                    throttle_attempts -= 1
+                    if not throttle_attempts:
+                        raise
+                elif retry_transient:
+                    # Preserve a third chance for a transient page failure
+                    # without multiplying retries on every first-pass request.
+                    retry_transient = False
+                else:
                     raise
+                last_error = exc
 
     def _count_failure(self, exc: Exception) -> None:
         self.consecutive_failures += 1
+        if isinstance(exc, RequestDeferred) or http.is_denied(exc):
+            self.stop_reason = f"listing suspended: {exc}"
+            self.suspended = True
         if self.stopped or self.consecutive_failures < WORKDAY_MAX_CONSECUTIVE_FAILURES:
             return
         if self.paused_since_success or not is_temporary_workday_error(exc):
             self.stop_reason = f"requests kept failing with {describe_workday_error(exc)}"
-        elif self.wait_remaining < WORKDAY_PAUSE_SECONDS:
-            self.stop_reason = f"a pause after {describe_workday_error(exc)} exceeds the remaining wait budget"
         else:
-            self.cooldown = max(self.cooldown, WORKDAY_PAUSE_SECONDS)
+            policy_context.get().backoff(self.endpoint, WORKDAY_PAUSE_SECONDS, increase=False)
             self.paused_since_success = True
             self.consecutive_failures = 0
 
     def resume(self) -> None:
-        """Allow requests after a stop, unless the host asked for a longer wait than the budget holds."""
-        if self.cooldown <= self.wait_remaining:
+        """Allow term fallback after a run of broken pages."""
+        if not self.suspended:
             self.stop_reason = ""
             self.consecutive_failures = 0
 
@@ -550,6 +562,7 @@ def quote_workday_terms(terms: list[str]) -> str:
     return ", ".join(f"'{term}'" for term in terms)
 
 
+@request_budget()
 def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     parsed_source = urlparse(source.url)
     if "myworkdayjobs.com" not in parsed_source.netloc:
@@ -561,7 +574,8 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
     site = path_bits[0]
     endpoint = f"{parsed_source.scheme}://{parsed_source.netloc}/wday/cxs/{tenant}/{site}/jobs"
     scan = WorkdayBoardScan(endpoint, source.url, timeout_seconds)
-    listings = scan_workday_board(scan, terms)
+    with request_budget(WORKDAY_THROTTLE_WAIT_BUDGET, requests=WORKDAY_LISTING_REQUEST_LIMIT):
+        listings = scan_workday_board(scan, terms)
     limitations = workday_listing_limitations(listings, scan.stop_reason)
 
     postings = merge_corrected_workday_rows(scan.postings)

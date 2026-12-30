@@ -931,7 +931,9 @@ def discover_knds_jobboard(source: SourceConfig, terms: list[str], timeout_secon
             api_queries_scanned += 1
             try:
                 payload = knds_api_search_payload(term)
-                response = http.post_json(KNDS_SEARCH_API_URL, payload, timeout_seconds, headers=KNDS_SEARCH_API_HEADERS)
+                response = http.post_json(
+                    KNDS_SEARCH_API_URL, payload, timeout_seconds, headers=KNDS_SEARCH_API_HEADERS, read_only=True,
+                )
             except Exception as exc:
                 limitations.append(f"KNDS API search failed for {term}: {exc}")
                 continue

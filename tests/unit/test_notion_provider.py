@@ -78,7 +78,7 @@ def _source() -> SourceConfig:
 def test_reads_embedded_database_rows_with_property_notes(monkeypatch):
     calls: list[tuple[str, dict]] = []
 
-    def fake_post_json(url: str, payload: dict, timeout_seconds: int, headers=None):
+    def fake_post_json(url: str, payload: dict, timeout_seconds: int, headers=None, **kwargs):
         del timeout_seconds, headers
         calls.append((url, payload))
         return PAGE_CHUNK if url.endswith("/loadPageChunk") else QUERY_RESULT
@@ -110,12 +110,12 @@ def _install(monkeypatch, query_result):
     monkeypatch.setattr(
         http,
         "post_json",
-        lambda url, payload, timeout_seconds, headers=None: PAGE_CHUNK if url.endswith("/loadPageChunk") else query_result,
+        lambda url, payload, timeout_seconds, headers=None, **kwargs: PAGE_CHUNK if url.endswith("/loadPageChunk") else query_result,
     )
 
 
 def test_page_chunk_without_record_map_raises(monkeypatch):
-    monkeypatch.setattr(http, "post_json", lambda url, payload, timeout_seconds, headers=None: {"errorId": "x"})
+    monkeypatch.setattr(http, "post_json", lambda url, payload, timeout_seconds, headers=None, **kwargs: {"errorId": "x"})
 
     with pytest.raises(ValueError, match="recordMap"):
         notion.discover_notion_site(_source(), ["venture"], 5)
@@ -220,7 +220,7 @@ def test_enrichment_reads_posting_blocks_in_document_order(monkeypatch):
     _forbid_html_fetch(monkeypatch)
     payloads: list[dict] = []
 
-    def fake_post_json(url, payload, timeout_seconds, headers=None):
+    def fake_post_json(url, payload, timeout_seconds, headers=None, **kwargs):
         assert url == "https://zinc-hub.notion.site/api/v3/loadPageChunk"
         payloads.append(payload)
         return ROW_CHUNK
@@ -247,7 +247,7 @@ def test_enrichment_follows_page_chunk_cursor(monkeypatch):
     second = {"cursor": {"stack": []}, "recordMap": {"block": {"c2": _block("c2", "text", "Second chunk")}}}
     chunks: list[int] = []
 
-    def fake_post_json(url, payload, timeout_seconds, headers=None):
+    def fake_post_json(url, payload, timeout_seconds, headers=None, **kwargs):
         chunks.append(payload["chunkNumber"])
         return first if payload["chunkNumber"] == 0 else second
 
@@ -262,7 +262,7 @@ def test_enrichment_follows_page_chunk_cursor(monkeypatch):
 
 def test_enrichment_truncates_long_posting_text(monkeypatch):
     _forbid_html_fetch(monkeypatch)
-    monkeypatch.setattr(http, "post_json", lambda url, payload, timeout_seconds, headers=None: ROW_CHUNK)
+    monkeypatch.setattr(http, "post_json", lambda url, payload, timeout_seconds, headers=None, **kwargs: ROW_CHUNK)
     candidate = _row_candidate()
 
     enrich_candidate_descriptions(_notion_coverage([candidate]), 5, char_budget=20)
@@ -283,7 +283,7 @@ def test_enrichment_truncates_long_posting_text(monkeypatch):
 )
 def test_enrichment_failures_leave_description_empty_and_record_a_limitation(monkeypatch, response):
     _forbid_html_fetch(monkeypatch)
-    monkeypatch.setattr(http, "post_json", lambda url, payload, timeout_seconds, headers=None: response)
+    monkeypatch.setattr(http, "post_json", lambda url, payload, timeout_seconds, headers=None, **kwargs: response)
     candidate = _row_candidate()
     coverage = _notion_coverage([candidate])
 
@@ -297,7 +297,7 @@ def test_enrichment_failures_leave_description_empty_and_record_a_limitation(mon
 def test_enrichment_request_error_does_not_fall_back_to_html(monkeypatch):
     _forbid_html_fetch(monkeypatch)
 
-    def raise_url_error(url, payload, timeout_seconds, headers=None):
+    def raise_url_error(url, payload, timeout_seconds, headers=None, **kwargs):
         raise OSError("network down")
 
     monkeypatch.setattr(http, "post_json", raise_url_error)
@@ -319,7 +319,7 @@ def test_discovery_follows_careers_page_cursor_to_a_later_database(monkeypatch):
     database_only = {"recordMap": {"block": {"8e35ef25": PAGE_CHUNK["recordMap"]["block"]["8e35ef25"]}}}
     calls: list[str] = []
 
-    def fake_post_json(url, payload, timeout_seconds, headers=None):
+    def fake_post_json(url, payload, timeout_seconds, headers=None, **kwargs):
         if url.endswith("/queryCollection"):
             calls.append("query")
             return QUERY_RESULT
@@ -340,7 +340,7 @@ def test_discovery_reports_partial_when_page_chunks_run_past_the_cap(monkeypatch
     monkeypatch.setattr(
         http,
         "post_json",
-        lambda url, payload, timeout_seconds, headers=None: _continued(PAGE_CHUNK) if url.endswith("/loadPageChunk") else QUERY_RESULT,
+        lambda url, payload, timeout_seconds, headers=None, **kwargs: _continued(PAGE_CHUNK) if url.endswith("/loadPageChunk") else QUERY_RESULT,
     )
 
     coverage = notion.discover_notion_site(_source(), ["venture"], 5)
@@ -360,7 +360,7 @@ def test_enrichment_stops_paging_a_posting_at_the_shared_deadline(monkeypatch):
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     requests: list[int] = []
 
-    def slow_post_json(url, payload, timeout_seconds, headers=None):
+    def slow_post_json(url, payload, timeout_seconds, headers=None, **kwargs):
         requests.append(payload["chunkNumber"])
         clock[0] += 1.0
         return _continued({"recordMap": {"block": {ROW_ID: _block(ROW_ID, "page", "Role", ["c1"])}}})

@@ -121,6 +121,7 @@ def discover_ibm_api(source: SourceConfig, terms: list[str], timeout_seconds: in
                 payload,
                 timeout_seconds,
                 headers={"Referer": "https://www.ibm.com/"},
+                read_only=True,
             )
         except Exception as exc:
             detail = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__

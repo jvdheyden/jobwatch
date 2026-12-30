@@ -282,12 +282,14 @@ def enrich_candidate_descriptions(
 def discover_source(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     """Dispatch a source through the provider registry with legacy failure semantics."""
 
+    from discover.pacing import request_budget
     from discover.registry import load_registry
 
     adapter = load_registry().get(source.discovery_mode)
     if not adapter:
         return failed_coverage(source, terms, f"Unsupported discovery_mode: {source.discovery_mode}")
     try:
-        return attach_source_identity(source, adapter.discover(source, terms, timeout_seconds))
+        with request_budget():
+            return attach_source_identity(source, adapter.discover(source, terms, timeout_seconds))
     except Exception as exc:  # pragma: no cover - defensive output for live runs
         return failed_coverage(source, terms, f"{type(exc).__name__}: {exc}")

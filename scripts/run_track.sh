@@ -494,6 +494,8 @@ log "Discovery phase started"
   --track "$TRACK" \
   --today "$TODAY" \
   --due-only \
+  --runtime-dir "$ROOT/artifacts/discovery-state" \
+  --discovery-budget-seconds "$DISCOVERY_TIMEOUT_SECS" \
   --pretty \
   --progress \
   --output "$DISCOVERY_ARTIFACT" \
