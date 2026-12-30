@@ -495,7 +495,7 @@ class WorkdayBoardScan:
                 listing.head_ids = ordered_ids
             if self.progress and (listing.query or offset):
                 self.progress.observe(listing.key, offset, offset + WORKDAY_RESULTS_PAGE_SIZE,
-                                      ordered_ids, listing.expected or None)
+                                      ordered_ids, listing.expected or None, first_page=offset == 0)
         if hint and hint.boundary and offset == hint.overlap and hint.boundary != digest(ordered_ids):
             listing.boundary_changed = True
             rewind = offset - WORKDAY_RESULTS_PAGE_SIZE
@@ -538,7 +538,7 @@ def scan_workday_board(scan: WorkdayBoardScan, terms: list[str]) -> list[Workday
     max_board_pages = min(WORKDAY_MAX_BOARD_PAGES, WORKDAY_BOARD_PAGES_PER_TERM * len(terms))
     list_board = bool(board.ids) and board.total > 0 and board.expected <= max_board_pages * WORKDAY_RESULTS_PAGE_SIZE
     if list_board and scan.progress and 0 in board.accepted_offsets:
-        scan.progress.observe(board.key, 0, WORKDAY_RESULTS_PAGE_SIZE, board.head_ids, board.expected or None)
+        scan.progress.observe(board.key, 0, WORKDAY_RESULTS_PAGE_SIZE, board.head_ids, board.expected or None, first_page=True)
     if not list_board and scan.progress:
         prioritized = scan.progress.prioritize([f"workday-term:{term}" for term in terms])
         terms = [key.removeprefix("workday-term:") for key in prioritized]

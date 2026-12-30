@@ -130,7 +130,7 @@ def discover_rheinmetall_html(source: SourceConfig, terms: list[str], timeout_se
             accepted.add(page_num)
             listing_pages_scanned += 1
             if progress:
-                progress.observe(key, page_num, page_num + 1, page_ids, total_pages)
+                progress.observe(key, page_num, page_num + 1, page_ids, total_pages, first_page=page_num == 1)
         if hint and page_num == hint.overlap and digest(page_ids) != hint.boundary:
             limitations.append(f"Rheinmetall IDs moved at page {page_num}")
         raw_urls.update(unique_ids)

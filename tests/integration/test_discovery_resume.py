@@ -537,8 +537,10 @@ def test_longest_skipped_term_keeps_priority_without_discarding_its_progress(tmp
     assert run.hint("third", replay=True).holes == [0, 20]
 
 
-@pytest.mark.parametrize(("term_count", "pages", "deadline_only"), [
-    (3, 2, False), (3, 3, False), (3, 4, False), (4, 3, False), (6, 4, True),
+@pytest.mark.parametrize(("term_count", "pages", "deadline_only", "run_interval"), [
+    (3, 2, False, 300), (3, 3, False, 300), (3, 4, False, 300), (4, 3, False, 300), (6, 4, True, 300),
+    pytest.param(7, 4, False, 86400, id="daily-throttle"),
+    pytest.param(7, 4, True, 86400, id="daily-deadline"),
 ])
 @pytest.mark.parametrize(("mode", "host", "code", "size"), [
     ("workday_api", "example.wd1.myworkdayjobs.com", 429, 20),
@@ -547,9 +549,11 @@ def test_longest_skipped_term_keeps_priority_without_discarding_its_progress(tmp
     ("infineon_api", "jobs.example.test", 503, 10),
 ])
 def test_unfinished_term_tails_take_turns_after_fresh_heads(
-    tmp_path, monkeypatch, mode, host, code, size, term_count, pages, deadline_only,
+    tmp_path, monkeypatch, mode, host, code, size, term_count, pages, deadline_only, run_interval,
 ):
+    from datetime import datetime, timezone
     from email.message import Message
+    from functools import partial
     from io import BytesIO
     from urllib.error import HTTPError
     from urllib.parse import parse_qs, urlsplit
@@ -557,7 +561,7 @@ def test_unfinished_term_tails_take_turns_after_fresh_heads(
     from discover import http, runner
 
     source = SourceConfig("Example", f"https://{host}/Example", mode, None, "every_run")
-    terms = ["engineer", "designer", "developer", "analyst", "architect", "director"][:term_count]
+    terms = ["engineer", "designer", "developer", "analyst", "architect", "director", "researcher"][:term_count]
     calls = []
     clock = [1800000000.0]
     workday = mode == "workday_api"
@@ -608,12 +612,15 @@ def test_unfinished_term_tails_take_turns_after_fresh_heads(
     monkeypatch.setattr(http.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(http.time, "sleep", lambda wait: clock.__setitem__(0, clock[0] + wait))
 
+    monkeypatch.setattr(runner, "Progress", partial(Progress, wall=lambda: clock[0]))
+
     observed = set()
     for _ in range(12 * len(terms)):
         calls.clear()
-        clock[0] += 300
+        clock[0] += run_interval
+        today = datetime.fromtimestamp(clock[0], timezone.utc).date().isoformat()
         runner.main(
-            ["--track", "test", "--today", "2026-12-30", "--runtime-dir", str(tmp_path / "state"),
+            ["--track", "test", "--today", today, "--due-only", "--runtime-dir", str(tmp_path / "state"),
              "--output", str(tmp_path / "dated.json"), "--latest-output", str(tmp_path / "latest.json"), *budget_args],
             load_track_config_func=lambda _: ([source], terms, {}),
             filter_coverage_func=lambda _, coverage: coverage,
@@ -631,3 +638,61 @@ def test_unfinished_term_tails_take_turns_after_fresh_heads(
         if len(observed) == len(terms):
             break
     assert observed == {f"{term} tail" for term in terms}
+
+
+@pytest.mark.parametrize(("head_ids", "total", "expected"), [
+    pytest.param(["initial"], 3, 2, id="stable-head"),
+    pytest.param(["changed"], 3, 1, id="changed-ids"),
+    pytest.param(["initial"], 4, 1, id="changed-total"),
+    pytest.param(None, None, 0, id="head-unavailable"),
+])
+def test_only_a_matching_head_keeps_a_frontier_across_daily_runs(tmp_path, head_ids, total, expected):
+    now = 1800000000
+    source = SourceConfig("Example", "https://example.test", "eightfold_api", None, "every_run")
+
+    def progress():
+        return Progress(tmp_path, "test", source, ["engineer"], b"", wall=lambda: now)
+
+    initial = progress()
+    initial.observe("engineer", 0, 1, ["initial"], 3, first_page=True)
+    initial.observe("engineer", 1, 2, ["boundary"], 3)
+    initial.finish("engineer", EnumerationOutcome.INTERRUPTED, [])
+    initial.publish()
+
+    for _ in range(8):
+        now += 86400
+        run = progress()
+        if head_ids is not None:
+            run.observe("engineer", 0, 1, head_ids, total, first_page=True)
+        run.finish("engineer", EnumerationOutcome.INTERRUPTED, [])
+        run.publish()
+
+    hint = progress().hint("engineer", replay=True)
+    assert hint.next_position == expected
+    assert hint.overlap == max(0, expected - 1)
+
+
+def test_expired_offsets_keep_their_turn_in_an_active_source(tmp_path):
+    now = 1800000000
+    terms = ["engineer", "designer", "developer"]
+    source = SourceConfig("Example", "https://example.test", "eightfold_api", None, "every_run")
+
+    def progress():
+        return Progress(tmp_path, "test", source, terms, b"", wall=lambda: now)
+
+    initial = progress()
+    for term in terms:
+        initial.observe(term, 0, 10, [term], 30)
+        initial.finish(term, EnumerationOutcome.INTERRUPTED, [])
+    initial.publish()
+
+    now += MAX_AGE
+    before_expiry = progress()
+    for term in terms:
+        before_expiry.finish(term, EnumerationOutcome.INTERRUPTED, [])
+    before_expiry.publish()
+
+    now += 1
+    after_expiry = progress()
+    assert after_expiry.prioritize(terms) == ["developer", "engineer", "designer"]
+    assert all(after_expiry.hint(term, replay=True) is None for term in terms)

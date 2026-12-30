@@ -564,7 +564,7 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
             else:
                 search.holes.discard(start)
                 if progress:
-                    progress.observe(term, start, following, page_ids, search.total or None)
+                    progress.observe(term, start, following, page_ids, search.total or None, first_page=start == 0)
             if hint and start == 0:
                 upper_bound = search.total or hint.total or MAX_POSITION
                 search.holes.intersection_update(offset for offset in search.holes if offset < upper_bound)

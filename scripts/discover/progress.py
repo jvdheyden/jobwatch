@@ -38,6 +38,7 @@ class QueryProgress:
     holes: list[int] = field(default_factory=list)
     observed_at: float = 0
     skip_count: int = 0
+    head_digest: str = ""
 
 
 def read_record(path: Path) -> dict:
@@ -51,10 +52,11 @@ def read_record(path: Path) -> dict:
     return {}
 
 
-def read_queries(queries, now: float) -> dict[str, QueryProgress]:
+def read_queries(queries, now: float) -> tuple[dict[str, QueryProgress], set[str]]:
     result = {}
+    expired = set()
     if not isinstance(queries, dict) or len(queries) > MAX_QUERIES:
-        return result
+        return result, expired
     for key, value in queries.items():
         try:
             query = QueryProgress(**value)
@@ -62,16 +64,20 @@ def read_queries(queries, now: float) -> dict[str, QueryProgress]:
             if not isinstance(query.holes, list) or len(query.holes) > MAX_HOLES:
                 continue
             positions = [query.next_position, query.overlap, query.skip_count, *query.holes]
+            age = now - query.observed_at
             if (not all(type(n) is int and 0 <= n <= MAX_POSITION for n in positions)
                     or query.overlap > query.next_position
-                    or not 0 <= now - query.observed_at <= MAX_AGE
-                    or not isinstance(query.boundary, str) or len(query.boundary) > 64
+                    or not 0 <= age < float("inf")
+                    or not all(isinstance(value, str) and len(value) <= 64 for value in (query.boundary, query.head_digest))
                     or (query.total is not None and (type(query.total) is not int or not 0 <= query.total <= MAX_POSITION))):
                 continue
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             continue
-        result[key] = query
-    return result
+        if age <= MAX_AGE:
+            result[key] = query
+        else:
+            expired.add(key)
+    return result, expired
 
 
 class Progress:
@@ -87,6 +93,8 @@ class Progress:
         self.cycle = 0
         self.previous: dict[str, QueryProgress] = {}
         self.current: dict[str, QueryProgress] = {}
+        self.expired: set[str] = set()
+        self.head_digests: dict[str, str] = {}
         self.repaired_holes: dict[str, set[int]] = {}
         self.finished: set[str] = set()
         self.error = ""
@@ -104,9 +112,9 @@ class Progress:
                 stamp = record.get("published_at")
                 if (record.get("fingerprint") == self.fingerprint and type(stamp) in (float, int)
                         and 0 <= now - stamp <= MAX_AGE):
-                    self.previous = read_queries(record.get("published"), now)
+                    self.previous, self.expired = read_queries(record.get("published"), now)
                     cycle = record.get("cycle")
-                    if self.previous and type(cycle) is int and 0 <= cycle < MAX_POSITION:
+                    if type(cycle) is int and 0 <= cycle < MAX_POSITION:
                         self.cycle = cycle
                 write_json_atomic(self.path, {
                     "version": VERSION, "fingerprint": self.fingerprint, "generation": self.generation,
@@ -136,24 +144,31 @@ class Progress:
             hint = self.hint(query, replay=True)
             if hint and hint.outcome == EnumerationOutcome.SKIPPED:
                 return 0, -hint.skip_count
-            if hint:
-                # Rotate unfinished terms through the configured order. Even if
-                # only one continuation fits, every unfinished query gets a turn.
+            if hint or digest(query) in self.expired:
+                # Rotate unfinished terms, including searches that have to
+                # rebuild an expired paging hint from their fresh first page.
                 return 1, (index - turn) % len(queries)
             return 2, index
 
         return [query for _, query in sorted(enumerate(queries), key=priority)]
 
-    def observe(self, query: str, position: int, following: int, ids, total: int | None) -> None:
+    def observe(
+        self, query: str, position: int, following: int, ids, total: int | None, *, first_page: bool = False,
+    ) -> None:
         key = digest(query)
         hint = self.hint(query, replay=True)
+        if first_page:
+            ids = list(ids)
+            self.head_digests[key] = digest([ids, total])
         if self.reconciling and hint and position in hint.holes:
             self.repaired_holes.setdefault(key, set()).add(position)
         previous = self.current.get(key) or hint
         if previous and following <= previous.next_position:
             return
-        self._save(key, QueryProgress(following, position, digest(list(ids)), total,
-                                     EnumerationOutcome.INTERRUPTED, observed_at=self.wall()))
+        self._save(key, QueryProgress(
+            following, position, digest(list(ids)), total, EnumerationOutcome.INTERRUPTED,
+            observed_at=self.wall(), head_digest=self.head_digests.get(key, ""),
+        ))
 
     def finish(self, query: str, outcome: EnumerationOutcome, holes: list[int], *, reconcile=False) -> None:
         self.begin()
@@ -178,7 +193,11 @@ class Progress:
             outstanding.update(set(hint.holes) - self.repaired_holes.get(key, set()))
         holes = sorted(outstanding)[:MAX_HOLES]
         if previous:
-            progress = replace(previous, outcome=outcome, holes=holes, skip_count=0)
+            # Fresh evidence of the same head keeps this search active. The
+            # saved overlap is still checked before advancing on later runs.
+            same_head = previous.head_digest and self.head_digests.get(key) == previous.head_digest
+            observed_at = self.wall() if same_head else previous.observed_at
+            progress = replace(previous, outcome=outcome, holes=holes, skip_count=0, observed_at=observed_at)
         else:
             progress = QueryProgress(
                 0, 0, "", None, outcome, holes, observed_at=self.wall(),
@@ -208,7 +227,8 @@ class Progress:
                     for key, hint in self.previous.items():
                         if key not in self.finished and len(current) < MAX_QUERIES:
                             current[key] = asdict(hint)
-                    record.update(published=current, published_at=self.wall(), cycle=(self.cycle + self.attempted) % MAX_POSITION)
+                    cycle = (self.cycle + self.attempted) % MAX_POSITION if current else 0
+                    record.update(published=current, published_at=self.wall(), cycle=cycle)
                     record.pop("staged", None)
                 else:
                     record["staged"] = current

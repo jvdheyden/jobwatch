@@ -654,10 +654,14 @@ the HTTP reservation policy.
 
 Progress is versioned and scoped by track, source, mode, board, terms, filters
 and match rules. Page records store offsets or page numbers, bounded holes,
-totals and hashes of boundary IDs. Each source retains at most 64 queries and
-64 holes per query. Records expire after seven days. Only pages observed in
-the current invocation contribute to its counts and candidates. A continuation
-can find jobs further down while still leaving earlier pages unverified.
+totals and hashes of the boundary and first page. Each source retains at most
+64 queries and 64 holes per query. A paging hint expires after seven days
+without a new accepted frontier or a validated first page that matches its
+saved IDs and total. A resumed offset scan still checks the overlap. An
+expired hint loses its offset and keeps its turn in the search rotation.
+Only pages observed in the current invocation contribute to its counts and
+candidates. A continuation can find jobs further down while still leaving
+earlier pages unverified.
 After refreshing search heads, offset scans give unfinished queries a turn
 and can request the next unseen page immediately after validating its overlap.
 Offset scans periodically make a clean attempt through ordinary cadence.
