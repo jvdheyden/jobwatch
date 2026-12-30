@@ -123,13 +123,21 @@ def bundeswehr_jobsuche(p, monkeypatch):
     def page(guid):
         return {"d": {"results": [{"PinstGuid": guid, "Title": "Security Engineer", "SearchCategory": "0021"}]}}
 
-    return [Case([Read("setup", "2", "/$count"),
+    odata = Case([Read("setup", "2", "/$count"),
                   Read("listing", page("IT"), "$skip=0", (prefix + "IT",)),
                   Read("page", page("WEB"), "$skip=1", (prefix + "WEB",)),
                   *(Read("detail", {"d": {"PinstGuid": guid, "JobDesc": "Maintain services."}},
                          f"PinstGuid='{guid}'") for guid in ("IT", "WEB")),
                   *(Read("section", "0", f"eq '{code}'") for code in ("0026", "0022", "0027", "0023", "0028")),
-                  Read("section", "0", "Keywords")])]
+                  Read("section", "0", "Keywords")])
+    # A gateway error in place of the OData count selects the profile catalog.
+    # It provides valid posting links but can never certify full enumeration.
+    profiles = p.html + '<a class="jobtitle" href="/security-analyst-423">Security Analyst</a>'
+    fallback = Case([Read("setup", "<h1>Gateway unavailable</h1>", "/$count"),
+                     Read("fallback", profiles, "/jobsuche", (*p.jobs, prefix + "security-analyst-423")),
+                     Read("detail", "Build secure systems.", "/security-engineer-417"),
+                     Read("detail", "Assess security.", "/security-analyst-423")])
+    return [odata, fallback]
 
 
 def demant_rss(p, monkeypatch):

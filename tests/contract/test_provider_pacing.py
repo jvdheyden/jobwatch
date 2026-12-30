@@ -140,15 +140,17 @@ def _jobs(reads):
 
 def _validate_cases(contract, cases, *, dom, emits):
     assert cases and all(case.reads for case in cases)
+    assert any(all(read.role != "fallback" for read in case.reads) for case in cases), (
+        "A partial fallback needs a separate complete example"
+    )
     roles = {read.role for case in cases for read in case.reads}
+    assert "post" not in roles, "POST must be demonstrated by a physical request"
     browser = dom or any(read.browser_trigger for case in cases for read in case.reads)
     assert contract["transport"] == ("mixed" if browser else "http"), "Demonstrate both paths for mixed transport"
     if "match" in roles:
         assert any(read.role == "match" and _jobs(case.reads[:cut])
                    for case in cases for cut, read in enumerate(case.reads)), "Suspend after an accepted match"
-    if any(read.post for case in cases for read in case.reads):
-        roles.add("post")
-    assert roles == set(contract["pacing"])
+    assert roles == set(contract["pacing"]) - {"post"}
     for case in cases:
         _validate_reads(case, emits)
 
@@ -160,6 +162,8 @@ def _validate_reads(case, emits):
         retained = _jobs(case.reads[:cut])
         if read.role == "listing":
             assert not retained and (read.jobs or not emits)
+        if read.role == "fallback":
+            assert cut and case.reads[cut - 1].role == "setup" and read.jobs
         if read.role == "setup":
             assert not read.jobs and not retained and cut + 1 < len(case.reads)
         if read.role == "cursor":
@@ -185,6 +189,7 @@ def _validate_reads(case, emits):
     ("cursor", "http", "cursor needs a prior request"),
     ("section", "http", "section needs a prior listing"),
     ("listing", "mixed", "both paths"),
+    ("post", "http", "POST must be demonstrated"),
 ])
 def test_one_get_cannot_certify_additional_requests(role, transport, reason):
     read = pacing_cases.Read(role, "listing", "/jobs", ("https://example.test/jobs/1",))
@@ -197,7 +202,8 @@ def _exercise(tmp_path, monkeypatch, source, case):
     jobs = _jobs(case.reads)
     wire = Wire(monkeypatch)
     healthy = wire.run(source, case)
-    _check(source, healthy, jobs, {"complete"})
+    expected_status = {"partial"} if any(r.role == "fallback" for r in case.reads) else {"complete"}
+    _check(source, healthy, jobs, expected_status)
     calls = wire.calls
     assert len(set(calls)) == len(calls) == len(case.reads), "Each page/search must make a distinct request"
 
@@ -216,9 +222,9 @@ def _exercise(tmp_path, monkeypatch, source, case):
                 _check(source, result, retained, {"failed", "partial"})
         if read.role == "track":
             _check(source, _filtered(tmp_path, healthy, [read.rule]), jobs, {"complete"})
-        if read.post:
+        if calls[cut][0] == "POST":
             retry = Wire(monkeypatch)
-            _check(source, retry.run(source, case, "retry", cut), jobs, {"complete"})
+            _check(source, retry.run(source, case, "retry", cut), jobs, expected_status)
             assert retry.calls == calls[:cut + 1] + calls[cut:]
 
         for stop in ("429", "403", "challenge", "deadline"):
@@ -248,8 +254,9 @@ def _exercise(tmp_path, monkeypatch, source, case):
                 wire.check_refusal(calls[cut][1], stop)
             if stop == "429":
                 wire.advance(2)
-                _check(source, wire.run(source, case), jobs, {"complete"})
+                _check(source, wire.run(source, case), jobs, expected_status)
                 assert wire.calls == calls
+    return {method for method, _, _ in calls}
 
 
 @pytest.mark.parametrize(("mode", "adapter"), _provider_modes())
@@ -268,9 +275,11 @@ def test_provider_pacing(mode, adapter, monkeypatch, tmp_path):
         return
     cases = (factory or pacing_cases.single)(pack, monkeypatch)
     _validate_cases(contract, cases, dom="playwright.sync_api" in adapter.requires, emits=adapter.emits_candidates)
+    methods = set()
     for case in cases:
         variant = replace(source, source=case.source or source.source, url=case.url or source.url)
-        _exercise(tmp_path, monkeypatch, variant, case)
+        methods.update(_exercise(tmp_path, monkeypatch, variant, case))
+    assert ("post" in contract["pacing"]) == ("POST" in methods)
 
 
 @pytest.mark.parametrize("mode", [m for m, adapter in _provider_modes() if adapter.emits_candidates])

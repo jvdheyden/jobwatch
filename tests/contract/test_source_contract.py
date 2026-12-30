@@ -360,7 +360,7 @@ def test_registered_provider_has_explicit_capability_evidence(mode, adapter):
     roles = contract["pacing"]
     assert transport in {"http", "browser", "mixed"}
     assert isinstance(roles, list) and len(roles) == len(set(roles))
-    assert set(roles) <= {"listing", "setup", "page", "cursor", "search", "section",
+    assert set(roles) <= {"listing", "setup", "page", "cursor", "search", "section", "fallback",
                           "identity", "match", "track", "detail", "post"}
     assert bool(roles) == (transport != "browser")
     assert bool(capabilities["browser"]["tests"]) == (transport != "http")
