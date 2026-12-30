@@ -20,6 +20,7 @@
   ],
   "empty_status": "partial",
   "transport": "browser",
+  "pacing": [],
   "capabilities": {
     "pagination": {
       "tests": [],

@@ -15,14 +15,18 @@
     }
   ],
   "empty_status": "complete",
+  "transport": "http",
+  "pacing": ["listing", "setup", "match", "track"],
   "capabilities": {
     "pagination": {
       "tests": [],
       "note": "Single catalog/feed/page strategy; does not promise multi-page enumeration."
     },
     "details": {
-      "tests": [],
-      "note": "Listing metadata only; description enrichment belongs to the common enrichment stage."
+      "tests": [
+        "contract/test_provider_pacing.py"
+      ],
+      "note": "BWI matches on detail text. Amodo supplements track evidence."
     },
     "browser": {
       "tests": [],

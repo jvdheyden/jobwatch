@@ -43,15 +43,6 @@ Minimum behavior:
   provenance notes
 - use shared helpers from `discover.helpers` and transport from `discover.http`
 
-When `http.is_suspended(exc)` interrupts enumeration, posting identification
-or provider matching, retain accepted vacancies and report partial coverage.
-A failed first read without usable evidence must never report complete.
-If a supplemental request could add searchable text to an already matched
-posting, set `Candidate.search_evidence_incomplete` on each affected candidate
-when the read is suspended. Track filtering decides whether an exclusion
-leaves coverage partial. Providers that already report partial on that
-failure can keep doing so. Description-only requests need no marker.
-
 The track's `track_terms` and source-specific `search_terms` are retrieval
 vocabulary, not a taxonomy of technical or non-technical roles. Once a
 provider has enumerated a posting and found at least one configured term in its
@@ -61,6 +52,83 @@ Provider-native filters and source-specific predicates required to enumerate a
 board correctly are still appropriate; document and test those as protocol
 behavior. Semantic role-family, domain, and exclusion decisions belong to the
 active track's preferences and the `find-jobs`/`rank-jobs` stages.
+
+## Request pacing and interrupted discovery
+
+All ordinary HTTP reads, including those in shared helpers and browser adapters,
+go through [`discover.http`](../../scripts/discover/http.py). Pass the supplied
+timeout and any required headers. Choose the narrowest helper for the response.
+
+| Helper | Use |
+| --- | --- |
+| `fetch_text` | HTML, XML, RSS or plain text via GET |
+| `fetch_text_ipv4` | HTTPS text for an installation with a known IPv6 access problem |
+| `fetch_json` | JSON via GET |
+| `post_json` | JSON request and response, such as a board search |
+
+The runner sets the shared deadline. The [request policy](../architecture.md#discovery-request-pacing)
+reserves each physical attempt, bounds its timeout and owns spacing, cooldowns,
+redirects and retry waits. A nested `request_budget` can narrow the remaining
+deadline or request count. Keep the existing policy in scope across pages,
+terms, retries and enrichment. Never reset it, add provider sleeps, construct
+another client or retry a refused reservation. A 429 with a long `Retry-After`
+can suspend all paths on that origin. Other origins can still proceed. A
+denial or explicit challenge blocks the path even with different parameters.
+
+Only set `read_only=True` after verifying that replaying the POST is safe.
+A search or read-only GraphQL query can qualify. An unknown operation gets a
+single attempt. Workday owns its bounded listing retries and deliberately
+leaves transport retries off. Microsoft owns its listing 429 queue. Keep one
+retry owner for each error and preserve physical attempt accounting.
+
+### What survives an interruption
+
+Use `http.is_suspended(exc)` at the operation that knows what was accepted.
+A refused request proves nothing about whether the board is empty.
+
+- **Failed** is appropriate when no usable listing was obtained. A probe that
+  cannot establish coverage may report partial with a specific limitation.
+- **Partial** means the configured scan is incomplete. Keep accepted vacancies
+  from earlier pages, sections and search terms. Record the missing work in
+  `limitations`, keep counts and attempted terms truthful, and return the
+  candidates even if no more requests can start. A fallback that can omit
+  primary evidence cannot establish completion.
+- **Complete** requires an authoritative search, including genuinely empty
+  results. Only complete coverage advances cadence. An incomplete source
+  remains eligible for a fresh scheduled check once admission permits it.
+
+Use explicit posting URLs or a reliable ID-based canonical URL. Never combine
+unresolved vacancies under a board link. A suspension that prevents establishing
+an identity or evaluating a provider term match requires partial coverage.
+Keep any matches that can already be established.
+
+A supplement may add searchable title, location, notes or links to an existing
+match. If coverage would otherwise be complete, set
+`Candidate.search_evidence_incomplete = True` on **each affected candidate**
+when that read is suspended. The marker survives URL deduplication in memory.
+The track filter makes the decision. Rejecting even one such candidate leaves
+coverage partial, including when other candidates survive. A rule satisfied
+from listing evidence, a conclusive rejection of a different job, or no
+applicable rules leaves the original status intact. Providers never read track
+rules. See [Personio](../../scripts/discover/sources/personio.py) for all three
+decisions and [Workable](../../scripts/discover/sources/workable.py) for a
+small paginated read-only POST example.
+
+Optional description enrichment runs after filtering. Preserve candidates
+and record failed reads without changing completion solely for a missing
+description. Preserve stricter provider contracts, including EnBW and Thales
+browser description coverage. Phenom manages details within its own scan.
+
+### Browser boundary
+
+Playwright navigation and observing the page's own responses are outside HTTP
+pacing. A direct API call through a browser request client is ordinary HTTP
+and must use the shared helpers. The architecture test scans the browser
+module, every other provider and imported local helpers. Only
+`scripts/discover/http.py` opens the underlying HTTP connection. Generic
+`browser` includes the GIZ HTTP API. Auswärtiges Amt uses HTTP and has a
+specific browser fallback for the Enodia 400 verification page. Neither mode
+gets a blanket exception. Document new boundaries and prove each path offline.
 
 ## Fixtures And Tests
 
@@ -78,20 +146,76 @@ responses. Browser providers supply raw DOM observations at the Playwright bound
 Missing fixtures fail; declaring a mode non-emitting must describe its actual probe
 or coverage-only purpose. Never generate expectations from the extractor output.
 
-Run:
+### Required pacing evidence
+
+Use one manifest per registered mode. Keep `capabilities.pagination`,
+`capabilities.details` and `capabilities.browser` with a concrete `note` and a
+`tests` list of suites relative to `tests/`. Explain any unsupported behavior
+in the note when the list is empty. Distinguish listing text from a second
+HTTP read. Two top-level fields describe the provider's transport and the
+union of request roles in its executable fixtures. For example, Workable has
+
+```json
+{
+  "transport": "http",
+  "pacing": ["listing", "page", "post"]
+}
+```
+
+Choose `http`, `browser` or `mixed`. Use `mixed` even if separate configurations
+select different transports. Only a Playwright-only adapter can declare
+`"pacing": []`. Supply raw DOM fixtures and browser evidence. The common
+post-filter description stage is checked separately for every emitting
+mode, including DOM providers.
+
+| Pacing role | Evidence to supply |
+| --- | --- |
+| `listing` | A board, feed or first search, with expected vacancies |
+| `setup` | A prerequisite such as a catalog ID lookup before jobs are knowable |
+| `page` | Another listing page with a different vacancy and an earlier match to retain |
+| `cursor` | A continuation before vacancies are available, such as another Notion page chunk |
+| `search`, `section` | A different term or independently requested part of a listing |
+| `identity` | A lookup needed for a distinct job URL alongside a known identity |
+| `match` | A vacancy whose retrieval term is available only in the supplement |
+| `track` | A rule that needs the supplement, plus a rule satisfied by the listing |
+| `detail` | A provider detail read for an accepted job whose failure already makes coverage partial |
+| `post` | A read-only POST with bounded recovery after a transient failure |
+
+A single GET with `["listing"]` uses the ordinary response fixture and expected
+URLs automatically. For other protocols, add a fixture function named after
+the mode in [pacing_cases.py](../../tests/contract/pacing_cases.py). Aliases
+can share one function. Return small `Case` examples with `Read` entries
+for the physical responses. Match a distinguishing route, query, offset or
+POST parameter. Credit each vacancy in `jobs` at the first response that
+establishes both its identity and its term match. Set `post=True` for JSON POSTs
+and give a `track` read a detail-only `rule` term. Include other configurations
+when they change the protocol or the decision a read supports. See
+`workable_api`, `personio_page` and `browser`. A named fixture supplies data
+to the same registry-driven test. It cannot opt out of interruption checks.
+
+### Contributor checklist
+
+- [ ] Use shared HTTP helpers and confirm POST replay safety.
+- [ ] Retain earlier matches, explain incomplete work and test filter exclusions.
+- [ ] Declare transport and exercised roles. Supply independent expected URLs,
+      empty and duplicate examples, and evidence for each capability.
+- [ ] Run the focused checks and both offline gates from the checkout root.
 
 ```bash
-./.venv/bin/python -m pytest tests/contract -k <discovery_mode>
+./.venv/bin/python -m pytest -q tests/contract/test_discovery_transport.py
+./.venv/bin/python -m pytest -q tests/contract -k workable_api  # substitute the mode
+bash scripts/test.sh --fast
+bash scripts/test.sh
 ```
+
+For extraction tests, patch shared helpers or the Playwright boundary.
+For pacing tests, supply physical replies below those helpers and use the
+controlled clock. Keep request admission, retries, filtering and cadence real.
 
 Add or update provider-specific checks for parsing, URL construction, pagination,
 detail failures or native filters. Record their paths and scope in the manifest.
 Use the [live assurance procedure](../testing.md#live-source-assurance) for reviewed
 count floors, expiring canaries and capturing upstream failures as offline fixtures.
-
-When testing migrated providers, patch `discover.http.fetch_text`,
-`discover.http.fetch_json`, or `discover.http.post_json`. Unmigrated legacy
-handlers may still be patched through `discover_jobs.*` until they move.
 
 If a site fails with `CERTIFICATE_VERIFY_FAILED: unable to get local issuer
 certificate` but opens in a browser, it probably omits an intermediate CA from its
