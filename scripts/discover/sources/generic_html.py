@@ -500,6 +500,7 @@ def discover_html(source: SourceConfig, terms: list[str], timeout_seconds: int, 
             try:
                 detail_html = http.fetch_text(candidate.url, timeout_seconds)
             except Exception as exc:
+                candidate.search_evidence_incomplete = http.is_suspended(exc)
                 coverage.limitations.append(f"Amodo job detail fetch failed for {candidate.url}: {exc}")
                 continue
             coverage.direct_job_pages_opened += 1
@@ -716,6 +717,7 @@ def discover_secunet_jobboard(source: SourceConfig, terms: list[str], timeout_se
         try:
             detail_html = http.fetch_text(candidate.url, timeout_seconds)
         except Exception as exc:
+            candidate.search_evidence_incomplete = http.is_suspended(exc)
             coverage.limitations.append(f"secunet job detail fetch failed for {candidate.url}: {exc}")
             continue
         coverage.direct_job_pages_opened += 1

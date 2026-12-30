@@ -122,7 +122,7 @@ def is_denied(exc: Exception) -> bool:
 
 
 def is_suspended(exc: Exception) -> bool:
-    """Whether admission or access rules interrupted the current listing scan."""
+    """Whether admission or access rules interrupted this provider request."""
     return isinstance(exc, RequestDeferred) or is_denied(exc)
 
 

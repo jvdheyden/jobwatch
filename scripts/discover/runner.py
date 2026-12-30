@@ -154,7 +154,8 @@ def source_to_dict(
 
 def coverage_to_dict(coverage: Coverage) -> dict[str, Any]:
     payload = asdict(coverage)
-    payload["candidates"] = [asdict(candidate) for candidate in coverage.candidates]
+    for candidate in payload["candidates"]:
+        candidate.pop("search_evidence_incomplete")
     return payload
 
 

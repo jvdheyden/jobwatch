@@ -164,3 +164,39 @@ def test_filter_coverage_is_noop_for_tracks_without_match_rules(tmp_path):
     assert filtered.matched_jobs == 1
     assert [candidate.employer for candidate in filtered.candidates] == ["Plain"]
     assert filtered.limitations == []
+
+
+def test_missing_evidence_on_a_kept_job_does_not_invalidate_other_rejections(tmp_path):
+    write_match_rules(tmp_path, "demo", [SECTOR_RULE])
+    kept = discover_jobs.Candidate("Gaia", "Engineer", "https://example.com/1", "https://example.com",
+                                   search_evidence_incomplete=True)
+    rejected = discover_jobs.Candidate("Plain", "Engineer", "https://example.com/2", "https://example.com")
+    coverage = make_coverage("Curated Collective Jobs", [kept, rejected])
+
+    filtered = discover_jobs.filter_coverage_for_track("demo", coverage, tracks_root=tmp_path)
+
+    assert filtered.status == "complete"
+    assert filtered.candidates == [kept]
+    assert "search_evidence_incomplete" not in discover_jobs.coverage_to_dict(filtered)["candidates"][0]
+
+
+def test_later_rule_checks_merged_evidence_beyond_the_rejection_sample(tmp_path):
+    write_match_rules(tmp_path, "demo", [
+        {**SECTOR_RULE, "id": "role", "keep_if_any_text_term": ["engineer"]}, SECTOR_RULE,
+    ])
+    board = "https://example.com"
+    jobs = [discover_jobs.Candidate("Plain", "Analyst", f"{board}/{i}", board) for i in range(100)]
+    last = discover_jobs.Candidate("Plain", "Engineer", f"{board}/last", board)
+    by_url = {last.url: last}
+    discover_jobs.merge_candidate(by_url, discover_jobs.Candidate(
+        "Plain", "Engineer", last.url, board, search_evidence_incomplete=True,
+    ))
+    coverage = make_coverage("Curated Collective Jobs", [*jobs, *by_url.values()])
+
+    filtered = discover_jobs.filter_coverage_for_track("demo", coverage, tracks_root=tmp_path)
+
+    assert len(filtered.filter_rejections) == 100
+    assert {row["rule_id"] for row in filtered.filter_rejections} == {"role"}
+    assert filtered.status == "partial"
+    assert filtered.candidates == [] and filtered.matched_jobs == 0
+    assert any(SECTOR_RULE["id"] in note and "incomplete" in note for note in filtered.limitations)

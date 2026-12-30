@@ -39,6 +39,9 @@ class Candidate:
     description_truncated: bool = False
     posting_id: str = ""
     identity_ambiguous: bool = False
+    # A suspended provider read could have supplied more searchable text.
+    # Only needed until track filtering, never for description-only requests.
+    search_evidence_incomplete: bool = False
 
 
 @dataclass

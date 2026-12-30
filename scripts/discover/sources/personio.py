@@ -240,7 +240,9 @@ def discover_personio_page(source: SourceConfig, terms: list[str], timeout_secon
             )
 
     feed_suspended = False
-    matching_suspended = False
+    # XML can recover postings after an HTML denial, but can omit fields
+    # such as secondary locations that are searchable in the primary listing.
+    matching_suspended = html_fetch_error is not None and http.is_suspended(html_fetch_error)
     if xml_jobs is None and jobs:
         try:
             xml_jobs = _fetch_personio_xml_jobs(source.url, timeout_seconds, raise_on_suspension=True)
@@ -313,6 +315,7 @@ def discover_personio_page(source: SourceConfig, terms: list[str], timeout_secon
             remote=helpers.infer_remote_status(location, searchable_text),
             matched_terms=matched_terms,
             notes=_personio_candidate_notes(detail_job, used_xml=xml_job is not None or jobs is xml_jobs),
+            search_evidence_incomplete=feed_suspended,
         )
         description = " ".join(value for _heading, value in _personio_description_parts(detail_job))
         helpers.set_candidate_description(candidate, description)

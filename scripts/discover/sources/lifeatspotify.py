@@ -99,12 +99,14 @@ def discover_lifeatspotify_jobs(source: SourceConfig, terms: list[str], timeout_
             continue
         detail_notes = "Enumerated through lifeatspotify.com jobs API"
         detail_description = ""
+        detail_suspended = False
         try:
             detail_payload = http.fetch_json(
                 f"{LIFEATSPOTIFY_API_ROOT}/job/single/{job_id}", timeout_seconds
             )
             direct_job_pages_opened += 1
         except Exception as exc:
+            detail_suspended = http.is_suspended(exc)
             limitations.append(f"Could not fetch detail for {job_id}: {type(exc).__name__}: {exc}")
             detail_payload = None
         if isinstance(detail_payload, dict):
@@ -120,6 +122,7 @@ def discover_lifeatspotify_jobs(source: SourceConfig, terms: list[str], timeout_
             location=_job_location(job),
             matched_terms=matched_terms,
             notes=detail_notes,
+            search_evidence_incomplete=detail_suspended,
         )
         helpers.set_candidate_description(spotify_candidate, detail_description)
         helpers.merge_candidate(candidates_by_url, spotify_candidate)
