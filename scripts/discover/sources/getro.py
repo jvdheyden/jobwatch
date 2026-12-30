@@ -93,13 +93,20 @@ def discover_getro_api(source: SourceConfig, terms: list[str], timeout_seconds: 
     observed_page_size = 0
 
     for page_num in range(MAX_GETRO_PAGES):
-        response = http.post_json(
-            endpoint,
-            {"hitsPerPage": GETRO_RESULTS_PAGE_SIZE, "page": page_num, "filters": "", "query": ""},
-            timeout_seconds,
-            headers={"Referer": source.url},
-            read_only=True,
-        )
+        try:
+            response = http.post_json(
+                endpoint,
+                {"hitsPerPage": GETRO_RESULTS_PAGE_SIZE, "page": page_num, "filters": "", "query": ""},
+                timeout_seconds,
+                headers={"Referer": source.url},
+                read_only=True,
+            )
+        except Exception as exc:
+            if not pages_scanned or not http.is_suspended(exc):
+                raise
+            status = "partial"
+            limitations.append(f"Getro collection search page {page_num + 1} was suspended: {exc}")
+            break
         results = response.get("results", {}) if isinstance(response, dict) else {}
         jobs = results.get("jobs") or []
         reported_total = max(reported_total, int(results.get("count", reported_total or 0) or 0))

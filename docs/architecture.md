@@ -251,14 +251,15 @@ requests. Snapshot fields `http_requests` and `http_wait_seconds` report
 shared HTTP traffic and waits, including enrichment.
 
 GET requests and explicitly read-only POSTs can retry transient failures.
-Microsoft and Infineon keep bounded listing recovery for 429 responses while
-the transport handles transient GET errors. Workday owns listing POST
-retries and uses the shared policy for waits. Generic stages allow ten
+Microsoft keeps its bounded listing recovery for 429 responses. Infineon
+keeps per-offset retries in the transport. Workday owns listing POST retries
+and uses the shared policy for waits. Generic stages allow ten
 seconds of cooldown waiting. Eightfold listings can spend 30 seconds, and
 Workday listings retain the 120-second allowance with a ceiling of 1,000
-physical listing requests per source attempt. Enumeration starts from the
-first page on each run. Playwright navigation uses its existing browser
-transport.
+physical listing requests per source attempt. When pacing suspends an API
+listing, accepted matches stay available with partial coverage. Enumeration
+starts from the first page on each run. Playwright navigation uses its
+existing browser transport.
 
 To roll back, stop active runs and revert the pacing change. Earlier code
 ignores the origin timing directory. Retain active cooldown files until

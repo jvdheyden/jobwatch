@@ -18,7 +18,15 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
-from discover.pacing import RequestBudget, RequestPolicy, RouteDenied, budget_context, origin_key, policy_context
+from discover.pacing import (
+    RequestBudget,
+    RequestDeferred,
+    RequestPolicy,
+    RouteDenied,
+    budget_context,
+    origin_key,
+    policy_context,
+)
 
 
 
@@ -111,6 +119,11 @@ def is_denied(exc: Exception) -> bool:
     return isinstance(exc, RouteDenied) or isinstance(exc, HTTPError) and (
         exc.code in {401, 403} or (exc.headers is not None and exc.headers.get("Cf-Mitigated", "").lower() == "challenge")
     )
+
+
+def is_suspended(exc: Exception) -> bool:
+    """Whether admission or access rules interrupted the current listing scan."""
+    return isinstance(exc, RequestDeferred) or is_denied(exc)
 
 
 def is_retryable(exc: Exception) -> bool:

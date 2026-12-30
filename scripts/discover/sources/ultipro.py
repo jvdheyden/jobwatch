@@ -169,7 +169,9 @@ def discover_ultipro_jobs(source: SourceConfig, terms: list[str], timeout_second
         if len(opportunities) < ULTIPRO_PAGE_SIZE:
             break
 
-    status = "complete" if pages_scanned > 0 else "failed"
+    status = "failed"
+    if pages_scanned:
+        status = "partial" if limitations else "complete"
     return Coverage(
         source=source.source,
         source_url=source.url,
