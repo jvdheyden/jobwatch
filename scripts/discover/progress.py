@@ -38,6 +38,7 @@ class QueryProgress:
     holes: list[int] = field(default_factory=list)
     rounds: int = 0
     observed_at: float = 0
+    skip_count: int = 0
 
 
 def read_record(path: Path) -> dict:
@@ -61,7 +62,7 @@ def read_queries(queries, now: float) -> dict[str, QueryProgress]:
             query.outcome = EnumerationOutcome(query.outcome)
             if not isinstance(query.holes, list) or len(query.holes) > MAX_HOLES:
                 continue
-            positions = [query.next_position, query.overlap, query.rounds, *query.holes]
+            positions = [query.next_position, query.overlap, query.rounds, query.skip_count, *query.holes]
             if (not all(type(n) is int and 0 <= n <= MAX_POSITION for n in positions)
                     or query.overlap > query.next_position
                     or not 0 <= now - query.observed_at <= MAX_AGE
@@ -120,11 +121,11 @@ class Progress:
     def prioritize(self, queries: list[str], *, replay: bool = False) -> list[str]:
         self.begin()
 
-        def priority(query: str) -> int:
-            hint = self.hint(query, replay=replay)
+        def priority(query: str) -> tuple[int, int]:
+            hint = self.hint(query, replay=True)
             if hint and hint.outcome == EnumerationOutcome.SKIPPED:
-                return 0
-            return 1 if hint and replay else 2
+                return 0, -hint.skip_count
+            return (1, 0) if hint and replay else (2, 0)
 
         return sorted(queries, key=priority)
 
@@ -148,11 +149,11 @@ class Progress:
             self.current.pop(key, None)
             self._write()
             return
-        if outcome == EnumerationOutcome.SKIPPED and key in self.previous:
-            self._save(key, self.previous[key])
-            return
         current = self.current.get(key)
         hint = self.previous.get(key)
+        if outcome == EnumerationOutcome.SKIPPED and hint:
+            self._save(key, replace(hint, outcome=outcome, skip_count=min(MAX_POSITION, hint.skip_count + 1)))
+            return
         previous = current or hint
         outstanding = set(holes)
         reconciliation = hint is not None and hint.rounds >= CONTINUATION_ROUNDS
@@ -163,9 +164,12 @@ class Progress:
         holes = sorted(outstanding)[:MAX_HOLES]
         if previous:
             rounds = 0 if reconciliation else previous.rounds + (current is None)
-            progress = replace(previous, outcome=outcome, holes=holes, rounds=rounds)
+            progress = replace(previous, outcome=outcome, holes=holes, rounds=rounds, skip_count=0)
         else:
-            progress = QueryProgress(0, 0, "", None, outcome, holes, observed_at=self.wall())
+            progress = QueryProgress(
+                0, 0, "", None, outcome, holes, observed_at=self.wall(),
+                skip_count=int(outcome == EnumerationOutcome.SKIPPED),
+            )
         self._save(key, progress)
 
     def publish(self) -> None:

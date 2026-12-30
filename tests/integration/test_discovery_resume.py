@@ -258,7 +258,15 @@ def test_numbered_and_workday_offsets_refresh_head_and_continue(tmp_path, monkey
     assert recovered["enumerated_jobs"] == 6
 
 
-def test_suspended_terms_are_prioritized_on_restart_without_stalling_another_host(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("mode", "host", "code", "first_outcome"), [
+    ("infineon_api", "jobs.example.test", 429, "missing_page"),
+    ("infineon_api", "jobs.example.test", 503, "interrupted"),
+    ("eightfold_api", "apply.careers.microsoft.com", 503, "interrupted"),
+    ("eightfold_api", "jobs.example.test", 429, "interrupted"),
+])
+def test_suspended_terms_are_prioritized_on_restart_without_stalling_another_host(
+    tmp_path, monkeypatch, mode, host, code, first_outcome,
+):
     from email.message import Message
     from io import BytesIO
     from urllib.error import HTTPError
@@ -266,7 +274,7 @@ def test_suspended_terms_are_prioritized_on_restart_without_stalling_another_hos
 
     from discover import http, runner
 
-    source = SourceConfig("Example", "https://jobs.example.test/careers", "infineon_api", None, "every_run")
+    source = SourceConfig("Example", f"https://{host}/careers", mode, None, "every_run")
     other = SourceConfig("Other", "https://other.example.test/board", "html", None, "every_run")
     calls = []
     now = [1800000000.0]
@@ -280,7 +288,7 @@ def test_suspended_terms_are_prioritized_on_restart_without_stalling_another_hos
             calls.append(term)
             if throttled:
                 headers["Retry-After"] = "360"
-                raise HTTPError(request.full_url, 429, "Rate limited", headers, None)
+                raise HTTPError(request.full_url, code, "Try later", headers, None)
             text = '{"data":{"count":0,"positions":[]}}'
         else:
             calls.append(parsed.netloc)
@@ -307,7 +315,8 @@ def test_suspended_terms_are_prioritized_on_restart_without_stalling_another_hos
     assert calls[0] == "engineer"
     assert calls[1:] == ["other.example.test"] * 2
     assert healthy["candidates"][0]["url"] == "https://other.example.test/jobs/9"
-    assert [query["outcome"] for query in first["enumeration"]] == ["missing_page", "skipped", "skipped"]
+    assert first["search_terms_tried"] == ["engineer"]
+    assert [query["outcome"] for query in first["enumeration"]] == [first_outcome, "skipped", "skipped"]
 
     calls.clear()
     run()
@@ -482,4 +491,47 @@ def test_workday_reorders_unattempted_terms_after_cooldown_deferral(tmp_path, mo
     second = run()
     assert requests == ["", "second", "third", "first"]
     assert {candidate["title"] for candidate in second["candidates"]} == {"second", "third"}
+    assert {query["query"]: query["outcome"] for query in second["enumeration"]} == {
+        "second": "exhausted", "third": "exhausted", "first": "interrupted",
+    }
     assert second["status"] == "partial"
+    for _ in range(2):
+        requests.clear()
+        clock[0] += 300
+        later = run()
+    assert {candidate["title"] for candidate in later["candidates"]} == {"second", "third"}
+
+
+def test_longest_skipped_term_keeps_priority_without_discarding_its_progress(tmp_path):
+    source = SourceConfig("Example", "https://example.test", "workday_api", None, "every_run")
+    terms = ["first", "second", "third"]
+
+    def progress():
+        return Progress(tmp_path, "test", source, terms, b"")
+
+    initial = progress()
+    initial.observe("third", 40, 60, ["a", "b"], 100)
+    initial.finish("third", EnumerationOutcome.MISSING_PAGE, [20])
+    initial.publish()
+
+    for attempted in terms:
+        run = progress()
+        run.finish(attempted, EnumerationOutcome.INTERRUPTED, [0, 20] if attempted == "third" else [0])
+        for term in terms:
+            if term != attempted:
+                run.finish(term, EnumerationOutcome.SKIPPED, [])
+        run.publish()
+    run = progress()
+    assert run.prioritize(terms) == terms
+    hint = run.hint("third")
+    assert hint.next_position == 60
+    assert hint.holes == [0, 20]
+
+    run.finish("first", EnumerationOutcome.INTERRUPTED, [0])
+    run.finish("second", EnumerationOutcome.SKIPPED, [])
+    run.finish("third", EnumerationOutcome.SKIPPED, [])
+    run.publish()
+    run = progress()
+    assert run.prioritize(terms) == ["second", "third", "first"]
+    assert run.hint("third").next_position == 60
+    assert run.hint("third").holes == [0, 20]

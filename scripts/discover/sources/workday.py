@@ -246,6 +246,7 @@ class WorkdayListing:
     valid_responses: int = 0
     total_missing: bool = False
     error: str = ""
+    attempted_offsets: set[int] = field(default_factory=set)
     accepted_offsets: set[int] = field(default_factory=set)
     head_ids: list[str] = field(default_factory=list)
     boundary_changed: bool = False
@@ -259,6 +260,12 @@ class WorkdayListing:
         return sorted(set(self.failed + self.pending) | (
             set(range(0, self.expected, WORKDAY_RESULTS_PAGE_SIZE)) - self.accepted_offsets
         ))
+
+    def durable_holes(self, previous: list[int]) -> list[int]:
+        # A continuation omits parts of the old prefix by design. Only requeue
+        # actual failed observations, keeping any previously known holes.
+        holes = set(self.gaps) & self.attempted_offsets
+        return sorted(holes | (set(previous) - self.accepted_offsets))
 
     @property
     def label(self) -> str:
@@ -364,6 +371,7 @@ class WorkdayBoardScan:
         except Exception as exc:
             if not isinstance(exc, (RequestDeferred, RouteDenied)) or (policy and policy.requests > requests_before):
                 listing.requested = True
+                listing.attempted_offsets.add(offset)
             listing.mark_failed(offset, str(exc) if isinstance(exc, RequestDeferred) else describe_workday_error(exc))
             self._count_failure(exc)
         else:
@@ -371,6 +379,7 @@ class WorkdayBoardScan:
             self.consecutive_failures = 0
             self.paused_since_success = False
             listing.requested = True
+            listing.attempted_offsets.add(offset)
             self._read_page(listing, offset, response)
 
     def _request(self, payload: dict) -> object:
@@ -457,6 +466,7 @@ class WorkdayBoardScan:
         listing.total_missing = listing.total_missing or (reported_total is None and not listing.total)
         if not postings:
             listing.unusable_in_a_row = 0
+            listing.accepted_offsets.add(offset)
             return
         listing.queue_pages_after(offset, total, rows)
         ordered_ids = [workday_posting_id(posting) for posting in postings]
@@ -484,7 +494,7 @@ class WorkdayBoardScan:
             if self.progress and (listing.query or offset):
                 self.progress.observe(listing.key, offset, offset + WORKDAY_RESULTS_PAGE_SIZE,
                                       ordered_ids, listing.expected or None)
-        if hint and offset == hint.overlap and hint.boundary != digest(ordered_ids):
+        if hint and hint.boundary and offset == hint.overlap and hint.boundary != digest(ordered_ids):
             listing.boundary_changed = True
             rewind = offset - WORKDAY_RESULTS_PAGE_SIZE
             if rewind in listing.pending:
@@ -494,7 +504,7 @@ class WorkdayBoardScan:
             upper_bound = listing.expected or hint.total or hint.next_position
             holes = [offset for offset in hint.holes if offset < hint.next_position]
             targets = [
-                target for target in [*holes[:4], hint.overlap]
+                target for target in [*holes[:2], hint.overlap]
                 if 0 < target < upper_bound and target % WORKDAY_RESULTS_PAGE_SIZE == 0
             ]
             targets.extend(target for target in listing.pending if target >= hint.next_position)
@@ -633,7 +643,8 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
             limitations.append(f"Workday enumeration has unverified offsets for {listing.label}")
         enumeration.append(Enumeration(listing.query, outcome, pending))
         if scan.progress:
-            scan.progress.finish(listing.key, outcome, pending)
+            hint = scan.progress.hint(listing.key, replay=True)
+            scan.progress.finish(listing.key, outcome, listing.durable_holes(hint.holes if hint else []))
 
     postings = merge_corrected_workday_rows(scan.postings)
     candidates_by_url: dict[str, Candidate] = {}

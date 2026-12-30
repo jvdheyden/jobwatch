@@ -1534,3 +1534,46 @@ def test_stable_board_head_does_not_report_drift_after_resume(tmp_path, monkeypa
     assert resumed["enumeration"] == [{"query": "", "outcome": "exhausted", "pending": []}]
     assert resumed["enumerated_jobs"] == 40
     assert resumed["status"] == "complete"
+
+
+def test_workday_reaches_late_board_page_without_replaying_unobserved_prefix(tmp_path, monkeypatch, waits):
+    board = FakeBoard(240)
+    requests = []
+    terms = [*TERMS, "hardware designer", "network developer"]
+
+    def transport(request, timeout, context):
+        payload = json.loads(request.data)
+        assert not payload["searchText"]  # The board qualifies for whole-board scans.
+        requests.append(payload["offset"])
+        if len(requests) == 7:
+            headers = Message()
+            headers["Retry-After"] = "180"
+            raise HTTPError(request.full_url, 429, "Rate limited", headers, None)
+        response = BytesIO(json.dumps(board.post(request.full_url, payload, timeout)).encode())
+        response.headers = Message()
+        return response
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    monkeypatch.setattr(http, "ssl_context", lambda: None)
+    monkeypatch.setattr(http, "fetch_json", lambda *a, **k: DETAIL)
+
+    def run():
+        requests.clear()
+        waits.append(300)
+        runner.main(
+            ["--track", "test", "--today", "2026-12-30", "--runtime-dir", str(tmp_path / "state"),
+             "--output", str(tmp_path / "dated.json"), "--latest-output", str(tmp_path / "latest.json")],
+            load_track_config_func=lambda _: ([SOURCE], terms, {}),
+            filter_coverage_func=lambda _, coverage: coverage,
+        )
+        return json.loads((tmp_path / "latest.json").read_text())["sources"][0]
+
+    for _ in range(3):
+        snapshot = run()
+        assert snapshot["status"] == "partial"
+        assert snapshot["enumerated_jobs"] == 120
+        if snapshot["candidates"]:
+            break
+    assert [job["title"] for job in snapshot["candidates"]] == ["Security Engineer, Platform"]
+    assert 220 in requests[:6]
+    assert 80 in snapshot["enumeration"][0]["pending"]

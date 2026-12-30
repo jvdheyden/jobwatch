@@ -417,17 +417,20 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
                 if type(reported_total) is not int or not 0 <= reported_total <= MAX_POSITION:
                     raise ValueError("invalid Eightfold result count")
             except Exception as exc:
-                cause = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
-                if not isinstance(exc, (RequestDeferred, RouteDenied)):
+                deferred = isinstance(exc, (RequestDeferred, RouteDenied))
+                if not deferred or policy.requests > requests_before:
                     if term not in attempted_terms:
                         attempted_terms.append(term)
+                    cause = str(exc) if deferred else type(exc).__name__
+                    if isinstance(exc, HTTPError):
+                        cause = f"HTTP {exc.code}"
                     search.error = f"{term} (offset {start}: {cause})"
-                    search.outcome = EnumerationOutcome.MISSING_PAGE
+                    search.outcome = EnumerationOutcome.INTERRUPTED if deferred else EnumerationOutcome.MISSING_PAGE
                 search.holes.add(start)
                 if isinstance(exc, RequestLimitReached):
                     search.outcome = EnumerationOutcome.INTERRUPTED
                     limitations.append(f"Eightfold PCSx search for '{term}' hit its listing request ceiling")
-                elif isinstance(exc, (RequestDeferred, RouteDenied)) or http.is_denied(exc):
+                elif deferred or http.is_denied(exc):
                     throttle_stop = str(exc)
                 elif (microsoft or infineon) and isinstance(exc, HTTPError) and exc.code == 429:
                     consecutive_throttles += 1
