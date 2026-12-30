@@ -598,8 +598,13 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
                 search.holes.add(search.start)
                 limitations.append(f"Eightfold PCSx search for '{term}' hit the page cap ({page_limit})")
                 break
-            if progress and pending:
-                # Take turns with other configured queries before paging further.
+            # Refresh all heads first. Once we validate an overlap, give its
+            # immediately following unseen page the same turn before yielding.
+            paired = (
+                hint and start > 0 and start == hint.overlap
+                and start not in search.holes and search.start == hint.next_position
+            )
+            if progress and pending and not paired:
                 search.outcome = EnumerationOutcome.INTERRUPTED
                 pending.append(search)
                 break

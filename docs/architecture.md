@@ -658,6 +658,8 @@ totals and hashes of boundary IDs. Each source retains at most 64 queries and
 64 holes per query. Records expire after seven days. Only pages observed in
 the current invocation contribute to its counts and candidates. A continuation
 can find jobs further down while still leaving earlier pages unverified.
+After refreshing search heads, offset scans give unfinished queries a turn
+and can request the next unseen page immediately after validating its overlap.
 Offset scans periodically make a clean attempt through ordinary cadence. A
 bounded reconciliation that confirms only an earlier prefix retains the
 previous continuation point. Large boards, repeated pages, and jobs moving

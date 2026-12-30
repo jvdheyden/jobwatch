@@ -85,6 +85,7 @@ class Progress:
                                    hashlib.sha256(match_rules).hexdigest()])
         self.wall = wall
         self.generation = uuid4().hex
+        self.cycle = 0
         self.previous: dict[str, QueryProgress] = {}
         self.current: dict[str, QueryProgress] = {}
         self.repaired_holes: dict[str, set[int]] = {}
@@ -104,9 +105,13 @@ class Progress:
                 if (record.get("fingerprint") == self.fingerprint and type(stamp) in (float, int)
                         and 0 <= now - stamp <= MAX_AGE):
                     self.previous = read_queries(record.get("published"), now)
+                    cycle = record.get("cycle")
+                    if self.previous and type(cycle) is int and 0 <= cycle < MAX_POSITION:
+                        self.cycle = cycle
                 write_json_atomic(self.path, {
                     "version": VERSION, "fingerprint": self.fingerprint, "generation": self.generation,
                     "published_at": stamp if self.previous else now,
+                    "cycle": self.cycle,
                     "published": {key: asdict(value) for key, value in self.previous.items()},
                 })
         except OSError as exc:
@@ -118,16 +123,21 @@ class Progress:
         # Give mutable boards a clean reconciliation attempt every fourth run.
         return hint if hint and (replay or hint.rounds < CONTINUATION_ROUNDS) else None
 
-    def prioritize(self, queries: list[str], *, replay: bool = False) -> list[str]:
+    def prioritize(self, queries: list[str]) -> list[str]:
         self.begin()
 
-        def priority(query: str) -> tuple[int, int]:
+        def priority(item: tuple[int, str]) -> tuple[int, int]:
+            index, query = item
             hint = self.hint(query, replay=True)
             if hint and hint.outcome == EnumerationOutcome.SKIPPED:
                 return 0, -hint.skip_count
-            return (1, 0) if hint and replay else (2, 0)
+            if hint:
+                # Rotate unfinished terms through the configured order. Even if
+                # only one continuation fits, every unfinished query gets a turn.
+                return 1, (index - self.cycle) % len(queries)
+            return 2, index
 
-        return sorted(queries, key=priority)
+        return [query for _, query in sorted(enumerate(queries), key=priority)]
 
     def observe(self, query: str, position: int, following: int, ids, total: int | None) -> None:
         key = digest(query)
@@ -194,7 +204,7 @@ class Progress:
                     for key, hint in self.previous.items():
                         if key not in self.finished and len(current) < MAX_QUERIES:
                             current[key] = asdict(hint)
-                    record.update(published=current, published_at=self.wall())
+                    record.update(published=current, published_at=self.wall(), cycle=(self.cycle + 1) % MAX_POSITION)
                     record.pop("staged", None)
                 else:
                     record["staged"] = current

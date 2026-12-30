@@ -1761,7 +1761,7 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
     if progress:
         ordered_terms = [
             key.removeprefix(META_PROGRESS_PREFIX)
-            for key in progress.prioritize([META_PROGRESS_PREFIX + term for term in terms], replay=True)
+            for key in progress.prioritize([META_PROGRESS_PREFIX + term for term in terms])
         ]
     listing_suspended = False
 

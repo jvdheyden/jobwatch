@@ -535,3 +535,86 @@ def test_longest_skipped_term_keeps_priority_without_discarding_its_progress(tmp
     assert run.prioritize(terms) == ["second", "third", "first"]
     assert run.hint("third").next_position == 60
     assert run.hint("third").holes == [0, 20]
+
+
+@pytest.mark.parametrize("pages", [2, 3])
+@pytest.mark.parametrize(("mode", "host", "code", "size"), [
+    ("workday_api", "example.wd1.myworkdayjobs.com", 429, 20),
+    ("eightfold_api", "apply.careers.microsoft.com", 503, 10),
+    ("eightfold_api", "jobs.example.test", 429, 10),
+    ("infineon_api", "jobs.example.test", 503, 10),
+])
+def test_unfinished_term_tails_take_turns_after_fresh_heads(tmp_path, monkeypatch, mode, host, code, size, pages):
+    from email.message import Message
+    from io import BytesIO
+    from urllib.error import HTTPError
+    from urllib.parse import parse_qs, urlsplit
+
+    from discover import http, runner
+
+    source = SourceConfig("Example", f"https://{host}/Example", mode, None, "every_run")
+    terms = ["engineer", "designer", "developer"]
+    calls = []
+    clock = [1800000000.0]
+    workday = mode == "workday_api"
+
+    def transport(request, **kwargs):
+        parts = urlsplit(request.full_url)
+        if request.data or parts.path.endswith("/search"):
+            if workday:
+                data = json.loads(request.data)
+                term, offset = data["searchText"], data["offset"]
+            else:
+                params = parse_qs(parts.query)
+                term, offset = params["query"][0], int(params["start"][0])
+            calls.append((term, offset))
+            if len(calls) == len(terms) + pages + workday:
+                headers = Message()
+                headers["Retry-After"] = "180"
+                raise HTTPError(request.full_url, code, "Try later", headers, None)
+            total = size * (pages - 1) + 1 if term else 1000
+            jobs = [
+                (f"{term}-{index}", f"{term} tail" if index == total - 1 else "Other")
+                for index in range(offset, min(offset + size, total))
+            ]
+            if workday:
+                payload = {"total": total if not offset else 0,
+                           "jobPostings": [{"title": title, "externalPath": f"/job/{job_id}"} for job_id, title in jobs]}
+            else:
+                payload = {"data": {"count": total, "positions": [
+                    {"id": job_id, "name": title, "positionUrl": f"/job/{job_id}"} for job_id, title in jobs
+                ]}}
+            body = json.dumps(payload)
+        elif workday:
+            body = '{"jobPostingInfo":{"jobDescription":"<p>Build tools.</p>"}}'
+        else:
+            body = "<p>Build tools.</p>"
+        reply = BytesIO(body.encode())
+        reply.headers = Message()
+        return reply
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    monkeypatch.setattr(http, "ssl_context", lambda: None)
+    monkeypatch.setattr(http.time, "time", lambda: clock[0])
+    monkeypatch.setattr(http.time, "sleep", lambda wait: clock.__setitem__(0, clock[0] + wait))
+
+    observed = set()
+    for _ in range(2 * len(terms)):
+        calls.clear()
+        clock[0] += 300
+        runner.main(
+            ["--track", "test", "--today", "2026-12-30", "--runtime-dir", str(tmp_path / "state"),
+             "--output", str(tmp_path / "dated.json"), "--latest-output", str(tmp_path / "latest.json")],
+            load_track_config_func=lambda _: ([source], terms, {}),
+            filter_coverage_func=lambda _, coverage: coverage,
+        )
+        snapshot = json.loads((tmp_path / "latest.json").read_text())["sources"][0]
+        assert snapshot["status"] == "partial"
+        assert {term for term, offset in calls if term and offset == 0} == set(terms)
+        for candidate in snapshot["candidates"]:
+            term = candidate["title"].removesuffix(" tail")
+            assert (term, size * (pages - 1)) in calls
+            observed.add(candidate["title"])
+        if len(observed) == len(terms):
+            break
+    assert observed == {"engineer tail", "designer tail", "developer tail"}

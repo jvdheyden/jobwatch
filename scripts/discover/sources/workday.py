@@ -543,7 +543,13 @@ def scan_workday_board(scan: WorkdayBoardScan, terms: list[str]) -> list[Workday
     listings = [board] if list_board else [WorkdayListing(query=term) for term in terms]
     while any(listing.has_next_page for listing in listings) and not scan.stopped:
         for listing in listings:
+            offset = listing.pending[0] if listing.pending else None
+            hint = scan.progress.hint(listing.key) if scan.progress else None
             scan.scan(listing, max_requests=1)
+            if (hint and offset and offset == hint.overlap and offset in listing.accepted_offsets
+                    and listing.pending and listing.pending[0] == hint.next_position):
+                # Spend the same turn on the first unseen page after the overlap.
+                scan.scan(listing, max_requests=1)
     for listing in listings:
         scan.finish(listing)
     if list_board and board.incomplete:
