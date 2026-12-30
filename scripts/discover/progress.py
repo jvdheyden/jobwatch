@@ -18,8 +18,8 @@ MAX_QUERIES = 64
 MAX_HOLES = 64
 MAX_POSITION = 200_000
 MAX_AGE = 7 * 86400
-CONTINUATION_ROUNDS = 3
-VERSION = 1
+RECONCILIATION_INTERVAL = 4
+VERSION = 2
 
 active_progress: ContextVar[Progress | None] = ContextVar("discovery_progress", default=None)
 
@@ -36,7 +36,6 @@ class QueryProgress:
     total: int | None
     outcome: EnumerationOutcome
     holes: list[int] = field(default_factory=list)
-    rounds: int = 0
     observed_at: float = 0
     skip_count: int = 0
 
@@ -62,7 +61,7 @@ def read_queries(queries, now: float) -> dict[str, QueryProgress]:
             query.outcome = EnumerationOutcome(query.outcome)
             if not isinstance(query.holes, list) or len(query.holes) > MAX_HOLES:
                 continue
-            positions = [query.next_position, query.overlap, query.rounds, query.skip_count, *query.holes]
+            positions = [query.next_position, query.overlap, query.skip_count, *query.holes]
             if (not all(type(n) is int and 0 <= n <= MAX_POSITION for n in positions)
                     or query.overlap > query.next_position
                     or not 0 <= now - query.observed_at <= MAX_AGE
@@ -92,6 +91,7 @@ class Progress:
         self.finished: set[str] = set()
         self.error = ""
         self.started = False
+        self.attempted = False
 
     def begin(self) -> None:
         if self.started:
@@ -117,14 +117,19 @@ class Progress:
         except OSError as exc:
             self.error = type(exc).__name__
 
+    @property
+    def reconciling(self) -> bool:
+        return self.cycle > 0 and self.cycle % RECONCILIATION_INTERVAL == 0
+
     def hint(self, query: str, *, replay: bool = False) -> QueryProgress | None:
         self.begin()
-        hint = self.previous.get(digest(query))
-        # Give mutable boards a clean reconciliation attempt every fourth run.
-        return hint if hint and (replay or hint.rounds < CONTINUATION_ROUNDS) else None
+        return self.previous.get(digest(query)) if replay or not self.reconciling else None
 
     def prioritize(self, queries: list[str]) -> list[str]:
         self.begin()
+        # A clean scan uses a separate turn. The next continuation starts with
+        # the same position in the rotation, even when the intervals coincide.
+        turn = self.cycle - max(0, (self.cycle - 1) // RECONCILIATION_INTERVAL)
 
         def priority(item: tuple[int, str]) -> tuple[int, int]:
             index, query = item
@@ -134,7 +139,7 @@ class Progress:
             if hint:
                 # Rotate unfinished terms through the configured order. Even if
                 # only one continuation fits, every unfinished query gets a turn.
-                return 1, (index - self.cycle) % len(queries)
+                return 1, (index - turn) % len(queries)
             return 2, index
 
         return [query for _, query in sorted(enumerate(queries), key=priority)]
@@ -142,19 +147,19 @@ class Progress:
     def observe(self, query: str, position: int, following: int, ids, total: int | None) -> None:
         key = digest(query)
         hint = self.hint(query, replay=True)
-        if hint and hint.rounds >= CONTINUATION_ROUNDS and position in hint.holes:
+        if self.reconciling and hint and position in hint.holes:
             self.repaired_holes.setdefault(key, set()).add(position)
         previous = self.current.get(key) or hint
         if previous and following <= previous.next_position:
             return
-        rounds = hint.rounds + 1 if hint and hint.rounds < CONTINUATION_ROUNDS else 0
         self._save(key, QueryProgress(following, position, digest(list(ids)), total,
-                                     EnumerationOutcome.INTERRUPTED, rounds=rounds, observed_at=self.wall()))
+                                     EnumerationOutcome.INTERRUPTED, observed_at=self.wall()))
 
     def finish(self, query: str, outcome: EnumerationOutcome, holes: list[int], *, reconcile=False) -> None:
         self.begin()
         key = digest(query)
         self.finished.add(key)
+        self.attempted |= outcome != EnumerationOutcome.SKIPPED
         if outcome in {EnumerationOutcome.EMPTY, EnumerationOutcome.EXHAUSTED} or reconcile:
             self.current.pop(key, None)
             self._write()
@@ -166,15 +171,14 @@ class Progress:
             return
         previous = current or hint
         outstanding = set(holes)
-        reconciliation = hint is not None and hint.rounds >= CONTINUATION_ROUNDS
-        if reconciliation:
-            # A bounded reconciliation may only confirm a prefix. Keep the older continuation
-            # point and any old holes that the clean scan did not actually validate.
+        if self.reconciling and hint:
+            # Refresh failures in the old prefix stay visible in this snapshot.
+            # Only known holes and failures at or beyond the frontier guide the next jump.
+            outstanding = {position for position in outstanding if position >= hint.next_position}
             outstanding.update(set(hint.holes) - self.repaired_holes.get(key, set()))
         holes = sorted(outstanding)[:MAX_HOLES]
         if previous:
-            rounds = 0 if reconciliation else previous.rounds + (current is None)
-            progress = replace(previous, outcome=outcome, holes=holes, rounds=rounds, skip_count=0)
+            progress = replace(previous, outcome=outcome, holes=holes, skip_count=0)
         else:
             progress = QueryProgress(
                 0, 0, "", None, outcome, holes, observed_at=self.wall(),
@@ -204,7 +208,7 @@ class Progress:
                     for key, hint in self.previous.items():
                         if key not in self.finished and len(current) < MAX_QUERIES:
                             current[key] = asdict(hint)
-                    record.update(published=current, published_at=self.wall(), cycle=(self.cycle + 1) % MAX_POSITION)
+                    record.update(published=current, published_at=self.wall(), cycle=(self.cycle + self.attempted) % MAX_POSITION)
                     record.pop("staged", None)
                 else:
                     record["staged"] = current

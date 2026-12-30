@@ -454,10 +454,12 @@ class WorkdayBoardScan:
             listing.reject(offset, "empty page before the reported total", rows, total)
             return
         hint = self.progress.hint(listing.key) if self.progress else None
-        if not postings and not offset and hint and hint.next_position > 0:
-            listing.reject(offset, "empty page after a nonempty listing", rows, 0)
-            listing.total_missing = True
-            return
+        if not postings and not offset and self.progress:
+            prior = self.progress.hint(listing.key, replay=True)
+            if prior and prior.next_position > 0:
+                listing.reject(offset, "empty page after a nonempty listing", rows, 0)
+                listing.total_missing = True
+                return
         if not postings and listing.rejected.get(offset):
             # The rejected answer held jobs, so this is not the end of the list.
             listing.reject(offset, "page came back empty on retry", rows, total)

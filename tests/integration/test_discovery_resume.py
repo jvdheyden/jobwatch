@@ -523,7 +523,7 @@ def test_longest_skipped_term_keeps_priority_without_discarding_its_progress(tmp
         run.publish()
     run = progress()
     assert run.prioritize(terms) == terms
-    hint = run.hint("third")
+    hint = run.hint("third", replay=True)
     assert hint.next_position == 60
     assert hint.holes == [0, 20]
 
@@ -533,18 +533,22 @@ def test_longest_skipped_term_keeps_priority_without_discarding_its_progress(tmp
     run.publish()
     run = progress()
     assert run.prioritize(terms) == ["second", "third", "first"]
-    assert run.hint("third").next_position == 60
-    assert run.hint("third").holes == [0, 20]
+    assert run.hint("third", replay=True).next_position == 60
+    assert run.hint("third", replay=True).holes == [0, 20]
 
 
-@pytest.mark.parametrize("pages", [2, 3])
+@pytest.mark.parametrize(("term_count", "pages", "deadline_only"), [
+    (3, 2, False), (3, 3, False), (3, 4, False), (4, 3, False), (6, 4, True),
+])
 @pytest.mark.parametrize(("mode", "host", "code", "size"), [
     ("workday_api", "example.wd1.myworkdayjobs.com", 429, 20),
     ("eightfold_api", "apply.careers.microsoft.com", 503, 10),
     ("eightfold_api", "jobs.example.test", 429, 10),
     ("infineon_api", "jobs.example.test", 503, 10),
 ])
-def test_unfinished_term_tails_take_turns_after_fresh_heads(tmp_path, monkeypatch, mode, host, code, size, pages):
+def test_unfinished_term_tails_take_turns_after_fresh_heads(
+    tmp_path, monkeypatch, mode, host, code, size, term_count, pages, deadline_only,
+):
     from email.message import Message
     from io import BytesIO
     from urllib.error import HTTPError
@@ -553,10 +557,13 @@ def test_unfinished_term_tails_take_turns_after_fresh_heads(tmp_path, monkeypatc
     from discover import http, runner
 
     source = SourceConfig("Example", f"https://{host}/Example", mode, None, "every_run")
-    terms = ["engineer", "designer", "developer"]
+    terms = ["engineer", "designer", "developer", "analyst", "architect", "director"][:term_count]
     calls = []
     clock = [1800000000.0]
     workday = mode == "workday_api"
+    listing_limit = len(terms) + min(2, pages - 1) + workday
+    request_duration = 3
+    budget_args = ["--discovery-budget-seconds", str(listing_limit * request_duration + 2)] if deadline_only else []
 
     def transport(request, **kwargs):
         parts = urlsplit(request.full_url)
@@ -568,7 +575,9 @@ def test_unfinished_term_tails_take_turns_after_fresh_heads(tmp_path, monkeypatc
                 params = parse_qs(parts.query)
                 term, offset = params["query"][0], int(params["start"][0])
             calls.append((term, offset))
-            if len(calls) == len(terms) + pages + workday:
+            if deadline_only:
+                clock[0] += request_duration
+            elif len(calls) == listing_limit + 1:
                 headers = Message()
                 headers["Retry-After"] = "180"
                 raise HTTPError(request.full_url, code, "Try later", headers, None)
@@ -596,25 +605,29 @@ def test_unfinished_term_tails_take_turns_after_fresh_heads(tmp_path, monkeypatc
     monkeypatch.setattr(http, "urlopen", transport)
     monkeypatch.setattr(http, "ssl_context", lambda: None)
     monkeypatch.setattr(http.time, "time", lambda: clock[0])
+    monkeypatch.setattr(http.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(http.time, "sleep", lambda wait: clock.__setitem__(0, clock[0] + wait))
 
     observed = set()
-    for _ in range(2 * len(terms)):
+    for _ in range(12 * len(terms)):
         calls.clear()
         clock[0] += 300
         runner.main(
             ["--track", "test", "--today", "2026-12-30", "--runtime-dir", str(tmp_path / "state"),
-             "--output", str(tmp_path / "dated.json"), "--latest-output", str(tmp_path / "latest.json")],
+             "--output", str(tmp_path / "dated.json"), "--latest-output", str(tmp_path / "latest.json"), *budget_args],
             load_track_config_func=lambda _: ([source], terms, {}),
             filter_coverage_func=lambda _, coverage: coverage,
         )
         snapshot = json.loads((tmp_path / "latest.json").read_text())["sources"][0]
         assert snapshot["status"] == "partial"
+        assert len(calls) == listing_limit + (not deadline_only)
         assert {term for term, offset in calls if term and offset == 0} == set(terms)
         for candidate in snapshot["candidates"]:
             term = candidate["title"].removesuffix(" tail")
-            assert (term, size * (pages - 1)) in calls
+            offset = size * (pages - 1)
+            assert (term, offset) in calls[:listing_limit]
+            assert candidate["url"].endswith(f"/job/{term}-{offset}")
             observed.add(candidate["title"])
         if len(observed) == len(terms):
             break
-    assert observed == {"engineer tail", "designer tail", "developer tail"}
+    assert observed == {f"{term} tail" for term in terms}

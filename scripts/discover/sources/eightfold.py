@@ -380,7 +380,6 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
             requests_left = page_limit + MICROSOFT_MAX_OFFSET_DEFERRALS - search.requests
             if requests_left <= 0:
                 search.outcome = EnumerationOutcome.INTERRUPTED
-                search.holes.add(search.start)
                 limitations.append(f"Eightfold PCSx search for '{term}' hit its listing request ceiling")
                 break
             start = search.start
@@ -426,7 +425,7 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
                         cause = f"HTTP {exc.code}"
                     search.error = f"{term} (offset {start}: {cause})"
                     search.outcome = EnumerationOutcome.INTERRUPTED if deferred else EnumerationOutcome.MISSING_PAGE
-                search.holes.add(start)
+                    search.holes.add(start)
                 if isinstance(exc, RequestLimitReached):
                     search.outcome = EnumerationOutcome.INTERRUPTED
                     limitations.append(f"Eightfold PCSx search for '{term}' hit its listing request ceiling")
@@ -456,7 +455,8 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
             successful_responses += 1
             search.total = max(search.total, reported_total)
             if not positions:
-                if not start and reported_count is not None and not search.total and not (hint and hint.next_position):
+                prior = progress.hint(term, replay=True) if progress else None
+                if not start and reported_count is not None and not search.total and not (prior and prior.next_position):
                     search.outcome = EnumerationOutcome.EMPTY
                     search.holes.discard(start)
                     break
@@ -540,7 +540,6 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
                 rewind = max(start - len(positions), 0)
                 if rewind and rewind not in search.visited and search.pages + 1 < page_limit:
                     # Include the preceding page in this scan, then move beyond the saved boundary.
-                    search.holes.add(rewind)
                     search.resume_targets.extend((rewind, following))
                 elif not search.resume_targets:
                     search.resume_targets.append(following)
@@ -595,7 +594,6 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
                 search.start = search.visited[search.start]
             if search.pages >= page_limit:
                 search.outcome = EnumerationOutcome.INTERRUPTED
-                search.holes.add(search.start)
                 limitations.append(f"Eightfold PCSx search for '{term}' hit the page cap ({page_limit})")
                 break
             # Refresh all heads first. Once we validate an overlap, give its
@@ -619,12 +617,12 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
         if outcome == EnumerationOutcome.UNVERIFIED and search.continued:
             limitations.append(f"Eightfold search for '{search.term}' needs a fresh scan of the earlier pages")
         outstanding = sorted(search.holes | set(search.resume_targets))
-        if outcome == EnumerationOutcome.INTERRUPTED:
+        if outcome in {EnumerationOutcome.INTERRUPTED, EnumerationOutcome.SKIPPED}:
             outstanding = sorted(set(outstanding + [search.start]))
         if len(enumeration) < 64:
             enumeration.append(Enumeration(search.term, outcome, outstanding[:64]))
         if progress:
-            progress.finish(search.term, outcome, outstanding,
+            progress.finish(search.term, outcome, sorted(search.holes),
                             reconcile=search.reached_end and search.continued and not outstanding)
 
     if throttle_stop:
