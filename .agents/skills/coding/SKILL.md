@@ -114,13 +114,30 @@ Progress tracking rules:
   2. Delegate an independent review to a fresh-context subagent (fork_turns="none"), explicitly selecting the strongest available model with very high reasoning effort. 
   3. Explicitly instruct the reviewer to use the reviewing skill, review the published PR head, publish its findings and verdict on GitHub, and return the published review URL and reviewed SHA. 
   4. Independently verify through GitHub that the review was published against the current PR head. 
-  5. Address justified blockers and repeat the review cycle after pushing revisions, subject to the existing revision limit. Stop after approval, three revision rounds, or when further progress requires human input.
-- When addressing an existing PR, fetch its remote branch and create a dedicated worktree, reusing an existing one if available.
+  5. Evaluate review findings independently. Address justified blockers and repeat the review cycle after pushing revisions. Nonblocking findings alone do not require another revision unless the user requests one.
+  6. Allow up to three automatic revision rounds following the initial review. Count a revision round as one implementation revision followed by an independent review of its published head.
+  7. If blocking findings remain after three revision rounds, assess convergence before continuing. Record the assessment in the implementation plan.
+   - For a localized, well-understood remaining defect with a clear regression test, allow one additional automatic revision.
+   - For recurring defects in the same subsystem, interacting fixes or regressions introduced by earlier revisions, reassess the underlying design and obtain an independent implementation plan review before further implementation.
+   - For unresolved requirements, material scope changes or disagreements requiring a product decision, stop and consult the user.
+  8. After a successful architectural reassessment, allow up to two additional automatic revisions, subject to an overall limit of five automatic revision rounds following the initial review.
+  9. Stop earlier when approval is recommended, further progress requires human input, or another revision is unlikely to resolve the underlying problem.
+  10. If blockers remain at the automatic revision limit, stop and report:
+    - Outstanding findings and their practical consequences.
+    - Which earlier findings were resolved.
+    - Whether the review is converging.
+    - The recommended next action, including further revision, redesign, splitting the PR or accepting a documented limitation.
+    - The smallest additional authorization needed to proceed.
+
+    Further revisions require explicit user authorization. Retain the worktree and branch while awaiting a decision.
 - After completing the review cycle, verify that all changes have been published before safely removing the worktree and local branch. Preserve valuable local data.
+- When addressing an existing PR, fetch its remote branch and create a dedicated worktree, reusing an existing one if available.
 - Retain the remote branch until the PR is merged.
 - Do not merge the PR unless explicitly requested.
 - If publication fails or work is paused, retain the worktree.
 - Report the PR URL and cleanup outcome.
+
+- For the agent review workflow, approval means an explicit independent reviewer recommendation to approve the current published PR head, with no outstanding blocking findings. A GitHub COMMENT review containing that recommendation is sufficient when GitHub prevents formal self-approval. This does not satisfy or override any separate repository protection or merge requirements.
 
 ## Skill mirroring
 - Canonical skill files live in `.agents/skills/`.
