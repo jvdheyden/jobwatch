@@ -376,8 +376,6 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
                 if microsoft:
                     payload = http.fetch_json(endpoint, timeout_seconds, raise_on_rate_limit=True,
                                               interval=MICROSOFT_LISTING_INTERVAL)
-                elif infineon:
-                    payload = http.fetch_json(endpoint, timeout_seconds, raise_on_rate_limit=True)
                 else:
                     payload = http.fetch_json(endpoint, timeout_seconds)
                 if term not in attempted_terms:
@@ -398,9 +396,9 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
                     if isinstance(exc, HTTPError):
                         cause = f"HTTP {exc.code}"
                     search.error = f"{term} (offset {start}: {cause})"
-                if deferred or http.is_denied(exc):
+                if http.is_suspended(exc):
                     throttle_stop = str(exc)
-                elif (microsoft or infineon) and isinstance(exc, HTTPError) and exc.code == 429:
+                elif microsoft and isinstance(exc, HTTPError) and exc.code == 429:
                     consecutive_throttles += 1
                     if consecutive_throttles >= MICROSOFT_MAX_CONSECUTIVE_THROTTLES:
                         throttle_stop = "three consecutive listing requests returned HTTP 429"

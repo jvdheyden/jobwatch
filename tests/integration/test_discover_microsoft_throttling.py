@@ -159,3 +159,20 @@ def test_transient_retries_do_not_consume_the_listing_page_limit(monkeypatch, so
     assert coverage.listing_pages_scanned == 10
     assert [job.posting_id for job in coverage.candidates] == ["99"]
     assert coverage.status == "complete"
+
+
+def test_infineon_recovers_each_throttled_term_before_starting_the_next(monkeypatch):
+    terms = ["engineer", "designer", "analyst"]
+
+    def result(key, attempt):
+        term, offset = key
+        assert offset == 0
+        return "1" if attempt == 1 else (1, [posting(10 + terms.index(term), f"{term.title()} Vacancy")])
+
+    calls, _ = install_transport(monkeypatch, result)
+    coverage = discover_source(INFINEON, terms, 5)
+
+    assert calls == [(term, 0) for term in terms for _ in range(2)]
+    assert coverage.search_terms_tried == terms
+    assert [job.posting_id for job in coverage.candidates] == ["10", "11", "12"]
+    assert coverage.status == "complete"

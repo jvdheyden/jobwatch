@@ -39,12 +39,19 @@ def discover_workable_api(source: SourceConfig, terms: list[str], timeout_second
     seen_shortcodes: set[str] = set()
     reported_total = 0
     pages_scanned = 0
+    limitations: list[str] = []
     payload: dict[str, str] = {"query": ""}
     # The board returns 10 jobs per page plus a `nextPage` token. The token is
     # still present after the last page, so stop on the reported total, on a
     # page that adds nothing new, or at the page cap.
     while pages_scanned < MAX_PAGES:
-        response = http.post_json(endpoint, payload, timeout_seconds, headers=headers, read_only=True)
+        try:
+            response = http.post_json(endpoint, payload, timeout_seconds, headers=headers, read_only=True)
+        except Exception as exc:
+            if not pages_scanned or not http.is_suspended(exc):
+                raise
+            limitations.append(f"Workable jobs page {pages_scanned + 1} was suspended: {exc}")
+            break
         pages_scanned += 1
         # An empty board still returns `results: []` and `total: 0`; a page
         # without both is an unexpected response, not an empty board.
@@ -134,13 +141,9 @@ def discover_workable_api(source: SourceConfig, terms: list[str], timeout_second
             ),
         )
 
-    limitations: list[str] = []
-    status = "complete"
     if missing_shortcode:
-        status = "partial"
         limitations.append(f"{missing_shortcode} matching Workable job(s) had no shortcode and were skipped.")
     if reported_total > len(jobs):
-        status = "partial"
         limitations.append(
             f"Workable reported {reported_total} openings but {len(jobs)} were enumerated within {pages_scanned} page(s)."
         )
@@ -152,7 +155,7 @@ def discover_workable_api(source: SourceConfig, terms: list[str], timeout_second
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status=status,
+        status="partial" if limitations else "complete",
         listing_pages_scanned=pages_scanned,
         search_terms_tried=terms,
         result_pages_scanned=f"api_pages={pages_scanned}",

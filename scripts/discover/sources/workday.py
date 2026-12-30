@@ -395,7 +395,7 @@ class WorkdayBoardScan:
 
     def _count_failure(self, exc: Exception) -> None:
         self.consecutive_failures += 1
-        if isinstance(exc, RequestDeferred) or http.is_denied(exc):
+        if http.is_suspended(exc):
             self.stop_reason = f"listing suspended: {exc}"
             self.suspended = True
         if self.stopped or self.consecutive_failures < WORKDAY_MAX_CONSECUTIVE_FAILURES:

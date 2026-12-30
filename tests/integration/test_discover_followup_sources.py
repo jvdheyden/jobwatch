@@ -350,7 +350,7 @@ def test_discover_infineon_api_enriches_kept_candidates_from_detail_pages(monkey
         ),
     }
 
-    def fake_fetch_json(url: str, timeout_seconds: int, **kwargs):
+    def fake_fetch_json(url: str, timeout_seconds: int):
         query = parse_qs(urlparse(url).query)
         assert query["domain"] == ["infineon.com"]
         if query["query"] != ["security"]:
@@ -435,7 +435,7 @@ def test_infineon_checks_past_page_ten_and_reports_early_termination(monkeypatch
     offsets = []
     detail_requests = []
 
-    def search(url, timeout, **kwargs):
+    def search(url, timeout):
         offset = int(parse_qs(urlparse(url).query)["start"][0])
         offsets.append(offset)
         if offset == 100 and final_page == "error":
@@ -486,7 +486,7 @@ def test_infineon_admits_url_only_and_untruncated_detail_matches(monkeypatch):
     source = discover_jobs.SourceConfig("Infineon", "https://jobs.infineon.com/careers", "infineon_api", None, "every_run")
     fetched = []
 
-    def search(url, timeout, **kwargs):
+    def search(url, timeout):
         term = parse_qs(urlparse(url).query)["query"][0]
         url_only = {"name": "Engineering Intern", "positionUrl": "/careers/job/451"}
         if term == "privacy":

@@ -183,27 +183,34 @@ def discover_notion_site(source: SourceConfig, terms: list[str], timeout_seconds
 
     rows: list[tuple[str, dict[str, Any], dict[str, str]]] = []
     seen_row_ids: set[str] = set()
+    collections_scanned = 0
     limitations: list[str] = []
     if has_more:
         limitations.append(
             f"Notion page {page_id} has more than {MAX_PAGE_CHUNKS} loadPageChunk chunks; databases on later chunks may be missing."
         )
     for collection_id, view_id, space_id in views:
-        result = http.post_json(
-            f"{api_base}/queryCollection",
-            {
-                "collection": {"id": collection_id, "spaceId": space_id},
-                "collectionView": {"id": view_id, "spaceId": space_id},
-                "loader": {
-                    "type": "reducer",
-                    "reducers": {"collection_group_results": {"type": "results", "limit": ROW_LIMIT}},
-                    "searchQuery": "",
-                    "userTimeZone": "UTC",
+        try:
+            result = http.post_json(
+                f"{api_base}/queryCollection",
+                {
+                    "collection": {"id": collection_id, "spaceId": space_id},
+                    "collectionView": {"id": view_id, "spaceId": space_id},
+                    "loader": {
+                        "type": "reducer",
+                        "reducers": {"collection_group_results": {"type": "results", "limit": ROW_LIMIT}},
+                        "searchQuery": "",
+                        "userTimeZone": "UTC",
+                    },
                 },
-            },
-            timeout_seconds,
-            read_only=True,
-        )
+                timeout_seconds,
+                read_only=True,
+            )
+        except Exception as exc:
+            if not collections_scanned or not http.is_suspended(exc):
+                raise
+            limitations.append(f"Notion collection {collection_id} was suspended: {exc}")
+            break
         # A valid empty database still returns `blockIds: []`; a response without
         # that list is an unexpected shape and must not read as "no jobs".
         group = _nested_dict(result, "result", "reducerResults", "collection_group_results")
@@ -212,6 +219,7 @@ def discover_notion_site(source: SourceConfig, terms: list[str], timeout_seconds
         if not isinstance(block_ids, list) or not isinstance(record_map, dict):
             limitations.append(f"Notion collection {collection_id} returned an unexpected queryCollection response.")
             continue
+        collections_scanned += 1
         collection = _record_value((record_map.get("collection") or {}).get(collection_id, {}))
         schema = {key: spec.get("name", key) for key, spec in (collection.get("schema") or {}).items() if isinstance(spec, dict)}
         if len(block_ids) >= ROW_LIMIT:
@@ -272,7 +280,7 @@ def discover_notion_site(source: SourceConfig, terms: list[str], timeout_seconds
         status="partial" if limitations else "complete",
         listing_pages_scanned=1,
         search_terms_tried=terms,
-        result_pages_scanned=f"collections={len(views)}",
+        result_pages_scanned=f"collections={collections_scanned}",
         direct_job_pages_opened=0,
         enumerated_jobs=len(rows),
         matched_jobs=len(candidates_by_url),

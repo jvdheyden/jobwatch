@@ -142,3 +142,130 @@ def test_discovery_deadline_bounds_enrichment_after_a_slow_listing(tmp_path, mon
     assert calls == [(source.url, 4.5)]
     assert artifact["http_requests"] == 1
     assert artifact["sources"][0]["candidates"][0]["url"] == "https://example.test/jobs/1"
+
+
+@pytest.mark.parametrize("mode", ["workable_api", "getro_api", "ultipro_api", "knds_jobboard", "notion_site"])
+@pytest.mark.parametrize("stop", ["cooldown", "deadline"])
+def test_runner_keeps_accepted_jobs_and_does_not_advance_cadence_after_pacing_stop(
+    tmp_path, monkeypatch, mode, stop,
+):
+    import sys
+    from functools import partial
+    from pathlib import Path
+
+    import update_source_state
+
+    fixture = Path(__file__).resolve().parents[1] / "fixtures" / "sources" / mode / "contract.json"
+    url = json.loads(fixture.read_text())["source"]["url"]
+    track = tmp_path / "tracks" / "fixture"
+    track.mkdir(parents=True)
+    terms = ["engineer", "developer", "designer"]
+    (track / "sources.json").write_text(json.dumps({
+        "schema_version": 1,
+        "track": "fixture",
+        "track_terms": terms,
+        "sources": [{"name": "Board", "id": "board", "url": url, "discovery_mode": mode,
+                     "cadence_group": "every_month"}],
+    }))
+    output = tmp_path / "snapshot.json"
+    elapsed = 0.0
+    calls = []
+    interrupt = True
+
+    def reply(body):
+        response = BytesIO((json.dumps(body) if isinstance(body, dict) else body).encode())
+        response.headers = Message()
+        return response
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def transport(request, **_):
+        parsed = urlsplit(request.full_url)
+        if not request.data:
+            if mode == "getro_api" and parsed.path == "/jobs":
+                return reply('<script id="__NEXT_DATA__">{"props":{"pageProps":{"network":{"id":123}}}}</script>')
+            return reply("<p>Build and test tools.</p>")
+        payload = json.loads(request.data)
+        if mode == "notion_site" and parsed.path.endswith("/loadPageChunk"):
+            if payload["pageId"].startswith("0123"):
+                return reply({"recordMap": {"block": {
+                    f"view-{i}": {"value": {"type": "collection_view", "space_id": "space",
+                                            "collection_id": f"collection-{i}", "view_ids": [f"view-{i}"]}}
+                    for i in range(2)
+                }}})
+            return reply({"recordMap": {"block": {payload["pageId"]: {"value": {
+                "type": "page", "content": ["text"]}}, "text": {"value": {
+                "type": "text", "properties": {"title": [["Build and test tools."]]}}}}}})
+        keys = {
+            "workable_api": lambda: payload.get("token", "first"),
+            "getro_api": lambda: payload["page"],
+            "ultipro_api": lambda: payload["opportunitySearch"]["Skip"],
+            "knds_jobboard": lambda: payload["search"][3:-3],
+            "notion_site": lambda: payload["collection"]["id"],
+        }
+        key = keys[mode]()
+        calls.append(key)
+        if interrupt and stop == "cooldown" and len(calls) == 2:
+            headers = Message()
+            headers["Retry-After"] = "60"
+            raise HTTPError(request.full_url, 429, "Try later", headers, None)
+        if interrupt and stop == "deadline" and len(calls) == 1:
+            advance(18 - elapsed)
+
+        if mode == "workable_api":
+            return reply({"total": 2, "nextPage": "second" if key == "first" else "", "results": [
+                {"shortcode": "first" if key == "first" else "second",
+                 "title": "Engineer" if key == "first" else "Developer"}
+            ]})
+        if mode in {"getro_api", "ultipro_api"}:
+            start = key * 100 if mode == "getro_api" else key
+            jobs = [(i, "Engineer" if i == 0 else "Developer" if i == 100 else "Treasurer")
+                    for i in range(start, min(start + 100, 101))]
+            if mode == "getro_api":
+                return reply({"results": {"count": 101, "jobs": [
+                    {"id": str(i), "title": title, "url": f"https://example.test/jobs/{i}"} for i, title in jobs
+                ]}})
+            return reply({"totalCount": 101, "opportunities": [{"Id": str(i), "Title": title} for i, title in jobs]})
+        if mode == "knds_jobboard":
+            return reply({"value": [{"jobId": 100 + terms.index(key), "title": key.title()}]})
+        number = key.rsplit("-", 1)[-1]
+        row = f"aaaaaaaa-0000-0000-0000-00000000000{number}"
+        return reply({"result": {"reducerResults": {"collection_group_results": {"blockIds": [row]}}},
+                      "recordMap": {"block": {row: {"value": {"properties": {
+                          "title": [["Engineer" if number == "0" else "Developer"]]
+                      }}}}}})
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    monkeypatch.setattr(http.time, "time", lambda: 1800000000 + elapsed)
+    monkeypatch.setattr(http.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(http.time, "sleep", advance)
+
+    def run(day):
+        assert runner.main(
+            ["--track", "fixture", "--today", day, "--due-only", "--runtime-dir", str(tmp_path / "state"),
+             "--output", str(output), "--discovery-budget-seconds", "20"],
+            load_track_config_func=partial(runner.load_track_config, root=tmp_path),
+            filter_coverage_func=partial(runner.filter_coverage_for_track, tracks_root=tmp_path / "tracks"),
+        ) == 0
+        return json.loads(output.read_text())["sources"]
+
+    partial_coverage, = run("2026-12-01")
+    assert partial_coverage["status"] == "partial"
+    assert [job["title"] for job in partial_coverage["candidates"]] == ["Engineer"]
+    assert len(calls) == (2 if stop == "cooldown" else 1)
+
+    monkeypatch.setattr(update_source_state, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["update_source_state.py", "--track", "fixture", "--date", "2026-12-01",
+                                      "--artifact", str(output)])
+    assert update_source_state.main() == 0
+
+    advance(86400)
+    interrupt = False
+    calls.clear()
+    complete, = run("2026-12-02")
+    expected = {"Engineer", "Developer", "Designer"} if mode == "knds_jobboard" else {"Engineer", "Developer"}
+    assert complete["status"] == "complete"
+    assert {job["title"] for job in complete["candidates"]} == expected
+    assert len(calls) == len(expected)
