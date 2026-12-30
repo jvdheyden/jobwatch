@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
 
@@ -41,6 +42,22 @@ class Candidate:
     identity_ambiguous: bool = False
 
 
+class EnumerationOutcome(StrEnum):
+    EXHAUSTED = "exhausted"
+    EMPTY = "empty"
+    SKIPPED = "skipped"
+    MISSING_PAGE = "missing_page"
+    INTERRUPTED = "interrupted"
+    UNVERIFIED = "unverified"
+
+
+@dataclass
+class Enumeration:
+    query: str
+    outcome: EnumerationOutcome
+    pending: list[int] = field(default_factory=list)
+
+
 @dataclass
 class Coverage:
     source: str
@@ -61,6 +78,7 @@ class Coverage:
     source_id: str = ""
     filters: dict[str, list[str]] = field(default_factory=dict)
     filter_rejections: list[dict[str, str]] = field(default_factory=list)
+    enumeration: list[Enumeration] = field(default_factory=list)
 
 
 @dataclass
@@ -283,11 +301,16 @@ def discover_source(source: SourceConfig, terms: list[str], timeout_seconds: int
     """Dispatch a source through the provider registry with legacy failure semantics."""
 
     from discover.registry import load_registry
+    from discover.pacing import RequestPolicy, policy_context
 
     adapter = load_registry().get(source.discovery_mode)
     if not adapter:
         return failed_coverage(source, terms, f"Unsupported discovery_mode: {source.discovery_mode}")
+    token = policy_context.set(RequestPolicy()) if policy_context.get() is None else None
     try:
         return attach_source_identity(source, adapter.discover(source, terms, timeout_seconds))
     except Exception as exc:  # pragma: no cover - defensive output for live runs
         return failed_coverage(source, terms, f"{type(exc).__name__}: {exc}")
+    finally:
+        if token is not None:
+            policy_context.reset(token)

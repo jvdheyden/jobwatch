@@ -1,0 +1,178 @@
+from datetime import datetime, timezone
+from email.message import Message
+from email.utils import format_datetime
+from io import BytesIO
+from urllib.error import HTTPError
+
+import pytest
+
+from discover import http
+from discover.pacing import RequestDeferred, RequestPolicy, RouteDenied, policy_context, request_budget
+
+
+LISTING = "https://board.example.test/search"
+DETAIL = "https://board.example.test/job/1"
+OTHER = "https://other.example.test/search"
+
+
+class Clock:
+    elapsed = 0.0
+
+    def wall(self):
+        return 1800000000 + self.elapsed
+
+    def monotonic(self):
+        return self.elapsed
+
+    def sleep(self, seconds):
+        self.elapsed += seconds
+
+    def policy(self, path=None):
+        return RequestPolicy(path, wall=self.wall, monotonic=self.monotonic, sleep=self.sleep, jitter=lambda: 1)
+
+
+def reply():
+    response = BytesIO(b'{"jobs": []}')
+    response.headers = Message()
+    return response
+
+
+def error(url, code, **headers):
+    message = Message()
+    for key, value in headers.items():
+        message[key] = value
+    return HTTPError(url, code, "test response", message, None)
+
+
+@pytest.fixture
+def use_policy():
+    token = policy_context.set(None)
+    try:
+        yield policy_context.set
+    finally:
+        policy_context.reset(token)
+
+
+@pytest.mark.parametrize("header", ["seconds", "date"])
+def test_restart_defers_same_origin_details_and_allows_other_origin(tmp_path, monkeypatch, use_policy, header):
+    clock = Clock()
+    calls = []
+
+    def transport(request, **kwargs):
+        url = request.full_url
+        calls.append((url, clock.elapsed))
+        if url == LISTING:
+            value = "90" if header == "seconds" else format_datetime(
+                datetime.fromtimestamp(clock.wall() + 90, timezone.utc), usegmt=True)
+            raise error(url, 429, **{"Retry-After": value})
+        return reply()
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    use_policy(clock.policy(tmp_path))
+    with pytest.raises(HTTPError, match="429"):
+        http.fetch_json(LISTING, 5, raise_on_rate_limit=True)
+    use_policy(clock.policy(tmp_path))  # No timing is shared in memory.
+    with pytest.raises(RequestDeferred, match="cooldown"):
+        http.fetch_text(DETAIL, 5)
+    assert http.fetch_json(OTHER, 5) == {"jobs": []}
+    assert clock.elapsed == 0
+    clock.sleep(90)
+    assert http.fetch_json(DETAIL, 5) == {"jobs": []}
+    assert calls == [(LISTING, 0), (OTHER, 0), (DETAIL, 90)]
+
+
+@pytest.mark.parametrize(("hint", "delay"), [("0", 0.1), ("invalid", 0.5)])
+def test_retry_delay_and_physical_request_budget(monkeypatch, use_policy, hint, delay):
+    clock = Clock()
+    policy = clock.policy()
+    use_policy(policy)
+    attempts = []
+
+    def transport(request, **kwargs):
+        attempts.append(clock.elapsed)
+        raise error(request.full_url, 429, **{"Retry-After": hint})
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    with request_budget(requests=2), pytest.raises(RequestDeferred, match="budget"):
+        http.fetch_json(LISTING, 5)
+    assert attempts == pytest.approx([0, delay], abs=1e-6)
+    assert policy.requests == 2
+
+
+def test_access_denial_is_path_scoped_and_never_retried(monkeypatch, use_policy):
+    clock = Clock()
+    use_policy(clock.policy())
+    requests = []
+
+    def transport(request, **kwargs):
+        requests.append(request.full_url)
+        if request.full_url == LISTING:
+            raise error(LISTING, 403, **{"Cf-Mitigated": "challenge"})
+        return reply()
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    with pytest.raises(HTTPError, match="403"):
+        http.fetch_text(LISTING, 5)
+    with pytest.raises(RouteDenied):
+        http.fetch_text(LISTING + "?offset=7", 5)
+    http.fetch_text(DETAIL, 5)
+    assert requests == [LISTING, DETAIL]
+
+
+def test_transport_and_service_retries_are_limited_to_reads(monkeypatch, use_policy):
+    clock = Clock()
+    use_policy(clock.policy())
+    calls = []
+
+    def transport(request, **kwargs):
+        calls.append((request.get_method(), clock.elapsed))
+        if len(calls) <= 2:
+            raise error(LISTING, 503)
+        if len(calls) == 3:
+            raise TimeoutError
+        return reply()
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    with pytest.raises(HTTPError, match="503"):
+        http.post_json(LISTING, {}, 5)
+    assert calls == [("POST", 0)]
+    assert http.post_json(LISTING, {}, 5, read_only=True) == {"jobs": []}
+    assert [time for _, time in calls] == [0, 0.5, 1.5, 3.5]
+
+
+def test_late_success_does_not_clear_newer_cooldown(tmp_path, monkeypatch, use_policy):
+    clock = Clock()
+    early, late = clock.policy(tmp_path), clock.policy(tmp_path)
+    use_policy(early)
+    seen = []
+
+    def transport(request, **kwargs):
+        seen.append((request.full_url, clock.elapsed))
+        if request.full_url == LISTING:
+            token = policy_context.set(late)
+            try:
+                with pytest.raises(HTTPError, match="429"):
+                    http.fetch_text(DETAIL, 5, raise_on_rate_limit=True)
+            finally:
+                policy_context.reset(token)
+        else:
+            raise error(DETAIL, 429, **{"Retry-After": "100"})
+        return reply()
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    http.fetch_text(LISTING, 5)
+    with pytest.raises(RequestDeferred):
+        http.fetch_text(DETAIL, 5)
+    assert [url for url, _ in seen] == [LISTING, DETAIL]
+    assert seen[1][1] == pytest.approx(0.1, abs=1e-6)
+
+
+def test_healthy_spacing_has_a_small_fixed_cost(monkeypatch, use_policy):
+    clock = Clock()
+    policy = clock.policy()
+    use_policy(policy)
+    monkeypatch.setattr(http, "urlopen", lambda *a, **k: reply())
+    for _ in range(10):
+        http.fetch_json(LISTING, 5)
+    assert policy.requests == 10
+    assert policy.waited == pytest.approx(0.9, abs=1e-5)

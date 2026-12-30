@@ -14,11 +14,12 @@
       "url": "https://www.rheinmetall.com/de/job/security_engineer__m_w_d_/123456"
     }
   ],
-  "empty_status": "complete",
+  "empty_status": "partial",
+  "empty_reason": "An HTML response without cards or an explicit empty marker cannot establish a zero-result board.",
   "capabilities": {
     "pagination": {
-      "tests": [],
-      "note": "Single catalog/feed/page strategy; does not promise multi-page enumeration."
+      "tests": ["integration/test_discover_public_service_sources.py", "integration/test_discovery_resume.py"],
+      "note": "Numbered pages support direct continuation. An empty HTML shell does not establish an empty board."
     },
     "details": {
       "tests": [

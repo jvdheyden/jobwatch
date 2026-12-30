@@ -1,0 +1,187 @@
+"""Track-scoped hints from published enumeration, with an unpublished journal."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+from uuid import uuid4
+
+from discover.core import EnumerationOutcome, SourceConfig
+from source_config import file_lock, write_json_atomic
+
+
+MAX_QUERIES = 64
+MAX_HOLES = 64
+MAX_POSITION = 200_000
+MAX_AGE = 7 * 86400
+VERSION = 1
+
+active_progress: ContextVar[Progress | None] = ContextVar("discovery_progress", default=None)
+
+
+def digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+@dataclass
+class QueryProgress:
+    next_position: int
+    overlap: int
+    boundary: str
+    total: int | None
+    outcome: EnumerationOutcome
+    holes: list[int] = field(default_factory=list)
+    rounds: int = 0
+    observed_at: float = 0
+
+
+def read_record(path: Path) -> dict:
+    try:
+        if path.stat().st_size <= 256 * 1024:
+            data = json.loads(path.read_text())
+            if isinstance(data, dict) and data.get("version") == VERSION:
+                return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def read_queries(queries, now: float) -> dict[str, QueryProgress]:
+    result = {}
+    if not isinstance(queries, dict) or len(queries) > MAX_QUERIES:
+        return result
+    for key, value in queries.items():
+        try:
+            query = QueryProgress(**value)
+            query.outcome = EnumerationOutcome(query.outcome)
+            if not isinstance(query.holes, list) or len(query.holes) > MAX_HOLES:
+                continue
+            positions = [query.next_position, query.overlap, query.rounds, *query.holes]
+            if (not all(type(n) is int and 0 <= n <= MAX_POSITION for n in positions)
+                    or query.overlap > query.next_position
+                    or not 0 <= now - query.observed_at <= MAX_AGE
+                    or not isinstance(query.boundary, str) or len(query.boundary) > 64
+                    or (query.total is not None and (type(query.total) is not int or not 0 <= query.total <= MAX_POSITION))):
+                continue
+        except (ValueError, TypeError):
+            continue
+        result[key] = query
+    return result
+
+
+class Progress:
+    """Only snapshots that made it to both output paths may advance continuation."""
+
+    def __init__(self, root: Path, track: str, source: SourceConfig, terms: list[str], match_rules: bytes,
+                 *, wall=time.time):
+        self.path = root / "progress" / digest(track) / (digest(source.source_id or source.source) + ".json")
+        self.fingerprint = digest([VERSION, source.discovery_mode, source.url, terms, source.filters,
+                                   hashlib.sha256(match_rules).hexdigest()])
+        self.wall = wall
+        self.generation = uuid4().hex
+        self.previous: dict[str, QueryProgress] = {}
+        self.current: dict[str, QueryProgress] = {}
+        self.finished: set[str] = set()
+        self.error = ""
+        self.started = False
+
+    def begin(self) -> None:
+        if self.started:
+            return
+        self.started = True
+        try:
+            with file_lock(self.path):
+                record = read_record(self.path)
+                now = self.wall()
+                stamp = record.get("published_at")
+                if (record.get("fingerprint") == self.fingerprint and type(stamp) in (float, int)
+                        and 0 <= now - stamp <= MAX_AGE):
+                    self.previous = read_queries(record.get("published"), now)
+                write_json_atomic(self.path, {
+                    "version": VERSION, "fingerprint": self.fingerprint, "generation": self.generation,
+                    "published_at": stamp if self.previous else now,
+                    "published": {key: asdict(value) for key, value in self.previous.items()},
+                })
+        except OSError as exc:
+            self.error = type(exc).__name__
+
+    def hint(self, query: str, *, replay: bool = False) -> QueryProgress | None:
+        self.begin()
+        hint = self.previous.get(digest(query))
+        # Give mutable boards a clean reconciliation attempt every fourth run.
+        return hint if hint and (replay or hint.rounds < 3) else None
+
+    def prioritize(self, queries: list[str], *, replay: bool = False) -> list[str]:
+        self.begin()
+
+        def priority(query: str) -> int:
+            hint = self.hint(query, replay=replay)
+            if hint and hint.outcome == EnumerationOutcome.SKIPPED:
+                return 0
+            return 1 if hint and replay else 2
+
+        return sorted(queries, key=priority)
+
+    def observe(self, query: str, position: int, following: int, ids, total: int | None) -> None:
+        key = digest(query)
+        previous = self.current.get(key) or self.hint(query)
+        if previous and following <= previous.next_position:
+            return
+        hint = self.hint(query)
+        rounds = hint.rounds + 1 if hint else 0
+        self._save(key, QueryProgress(following, position, digest(list(ids)), total,
+                                     EnumerationOutcome.INTERRUPTED, rounds=rounds, observed_at=self.wall()))
+
+    def finish(self, query: str, outcome: EnumerationOutcome, holes: list[int], *, reconcile=False) -> None:
+        self.begin()
+        key = digest(query)
+        self.finished.add(key)
+        if outcome in {EnumerationOutcome.EMPTY, EnumerationOutcome.EXHAUSTED} or reconcile:
+            self.current.pop(key, None)
+            self._write()
+            return
+        if outcome == EnumerationOutcome.SKIPPED and key in self.previous:
+            self._save(key, self.previous[key])
+            return
+        current = self.current.get(key)
+        previous = current or self.hint(query)
+        holes = sorted(set(holes))[:MAX_HOLES]
+        if previous:
+            progress = replace(previous, outcome=outcome, holes=holes, rounds=previous.rounds + (current is None))
+        else:
+            progress = QueryProgress(0, 0, "", None, outcome, holes, observed_at=self.wall())
+        self._save(key, progress)
+
+    def publish(self) -> None:
+        if self.finished:
+            self._write(publish=True)
+
+    def _save(self, key: str, value: QueryProgress) -> None:
+        if (key in self.current or len(self.current) < MAX_QUERIES) and value.next_position <= MAX_POSITION:
+            self.current[key] = value
+            self._write()
+
+    def _write(self, *, publish=False) -> None:
+        if self.error:
+            return
+        try:
+            with file_lock(self.path):
+                record = read_record(self.path)
+                if record.get("generation") != self.generation:
+                    return
+                current = {key: asdict(value) for key, value in self.current.items()}
+                if publish:
+                    for key, hint in self.previous.items():
+                        if key not in self.finished and len(current) < MAX_QUERIES:
+                            current[key] = asdict(hint)
+                    record.update(published=current, published_at=self.wall())
+                    record.pop("staged", None)
+                else:
+                    record["staged"] = current
+                write_json_atomic(self.path, record)
+        except OSError as exc:
+            self.error = type(exc).__name__

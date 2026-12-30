@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -20,8 +19,10 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode, urljoin, urlparse
 
 from discover import helpers, http
-from discover.core import Candidate, Coverage, SourceConfig
+from discover.core import Candidate, Coverage, Enumeration, EnumerationOutcome, SourceConfig
 from discover.registry import SourceAdapter
+from discover.pacing import RequestDeferred, RequestLimitReached, RouteDenied, policy_context, request_budget
+from discover.progress import MAX_POSITION, active_progress, digest
 
 
 INFINEON_RESULTS_PAGE_SIZE = 10
@@ -330,12 +331,25 @@ class EightfoldSearch:
     ids: set[str] = field(default_factory=set)
     error: str = ""
     deferrals_at_offset: int = 0
+    requests: int = 0
+    holes: set[int] = field(default_factory=set)
+    resume_targets: deque[int] = field(default_factory=deque)
+    visited: dict[int, int] = field(default_factory=dict)
+    continued: bool = False
+    reached_end: bool = False
+    outcome: EnumerationOutcome = EnumerationOutcome.SKIPPED
 
 
 def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
+    with request_budget(MICROSOFT_THROTTLE_WAIT_BUDGET):
+        return _discover_eightfold(source, terms, timeout_seconds)
+
+
+def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     candidates_by_url: dict[str, Candidate] = {}
     raw_seen_ids: set[str] = set()
     limitations: list[str] = []
+    policy = policy_context.get()
     successful_responses = 0
     total_pages_scanned = 0
     parsed_source = urlparse(source.url)
@@ -347,11 +361,11 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
     queries_by_key: dict[str, list[str]] = {}
 
     microsoft = not infineon and parsed_source.hostname == "apply.careers.microsoft.com"
-    searches = [EightfoldSearch(term) for term in terms]
+    progress = active_progress.get()
+    search_order = progress.prioritize(terms) if progress else terms
+    searches = [EightfoldSearch(term) for term in search_order]
     pending = deque(searches)
     attempted_terms: list[str] = []
-    next_request_at = 0.0
-    cooldown_remaining = MICROSOFT_THROTTLE_WAIT_BUDGET
     consecutive_throttles = 0
     deferrals = 0
     throttle_stop = ""
@@ -359,9 +373,16 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
     while pending and not throttle_stop:
         search = pending.popleft()
         term = search.term
-        if term not in attempted_terms:
-            attempted_terms.append(term)
+        hint = progress.hint(term) if progress else None
+        if hint and not search.requests:
+            search.holes.update(hint.holes)
         while True:
+            requests_left = page_limit + MICROSOFT_MAX_OFFSET_DEFERRALS - search.requests
+            if requests_left <= 0:
+                search.outcome = EnumerationOutcome.INTERRUPTED
+                search.holes.add(search.start)
+                limitations.append(f"Eightfold PCSx search for '{term}' hit its listing request ceiling")
+                break
             start = search.start
             query = urlencode(
                 {
@@ -373,46 +394,58 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
                 }
             )
             endpoint = f"{base_url}/api/pcsx/search?{query}&"
+            requests_before = policy.requests
             try:
-                if microsoft:
-                    delay = next_request_at - time.monotonic()
-                    if delay > 0:
-                        time.sleep(delay)
-                    next_request_at = time.monotonic() + MICROSOFT_LISTING_INTERVAL
-                    payload = http.fetch_json(endpoint, timeout_seconds, raise_on_rate_limit=True)
-                else:
-                    payload = http.fetch_json(endpoint, timeout_seconds)
+                with request_budget(requests=requests_left):
+                    if microsoft:
+                        payload = http.fetch_json(endpoint, timeout_seconds, raise_on_rate_limit=True,
+                                                  interval=MICROSOFT_LISTING_INTERVAL)
+                    elif infineon:
+                        payload = http.fetch_json(endpoint, timeout_seconds, raise_on_rate_limit=True)
+                    else:
+                        payload = http.fetch_json(endpoint, timeout_seconds)
+                if term not in attempted_terms:
+                    attempted_terms.append(term)
                 data = payload.get("data") if isinstance(payload, dict) else None
                 positions = data.get("positions") if isinstance(data, dict) else None
                 if not isinstance(positions, list):
                     raise ValueError("invalid Eightfold listings response")
-                reported_total = int(data.get("count", search.total))
-                if reported_total < 0:
+                reported_count = data.get("count")
+                if isinstance(reported_count, str) and reported_count.isascii() and reported_count.isdecimal():
+                    reported_count = int(reported_count)
+                reported_total = search.total if reported_count is None else reported_count
+                if type(reported_total) is not int or not 0 <= reported_total <= MAX_POSITION:
                     raise ValueError("invalid Eightfold result count")
             except Exception as exc:
                 cause = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
-                search.error = f"{term} (offset {start}: {cause})"
-                if microsoft and isinstance(exc, HTTPError) and exc.code == 429:
+                if not isinstance(exc, (RequestDeferred, RouteDenied)):
+                    if term not in attempted_terms:
+                        attempted_terms.append(term)
+                    search.error = f"{term} (offset {start}: {cause})"
+                    search.outcome = EnumerationOutcome.MISSING_PAGE
+                search.holes.add(start)
+                if isinstance(exc, RequestLimitReached):
+                    search.outcome = EnumerationOutcome.INTERRUPTED
+                    limitations.append(f"Eightfold PCSx search for '{term}' hit its listing request ceiling")
+                elif isinstance(exc, (RequestDeferred, RouteDenied)) or http.is_denied(exc):
+                    throttle_stop = str(exc)
+                elif (microsoft or infineon) and isinstance(exc, HTTPError) and exc.code == 429:
                     consecutive_throttles += 1
-                    delay = http.retry_after_seconds(exc, 2 ** consecutive_throttles)
                     if consecutive_throttles >= MICROSOFT_MAX_CONSECUTIVE_THROTTLES:
                         throttle_stop = "three consecutive listing requests returned HTTP 429"
-                    elif delay > cooldown_remaining:
-                        throttle_stop = "Retry-After exceeds the remaining Microsoft wait budget"
                     elif deferrals >= MICROSOFT_MAX_DEFERRALS:
-                        throttle_stop = "the Microsoft deferred request budget was exhausted"
+                        throttle_stop = "the deferred listing request budget was exhausted"
                     else:
                         if search.deferrals_at_offset < MICROSOFT_MAX_OFFSET_DEFERRALS:
                             # Keep offset and IDs intact and let the next configured term go first.
                             search.deferrals_at_offset += 1
                             deferrals += 1
                             pending.append(search)
-                        if pending and delay:
-                            cooldown_remaining -= delay
-                            time.sleep(delay)
                 else:
                     consecutive_throttles = 0
                 break
+            finally:
+                search.requests += max(1, policy.requests - requests_before)
 
             search.error = ""
             search.deferrals_at_offset = 0
@@ -420,16 +453,27 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
             successful_responses += 1
             search.total = max(search.total, reported_total)
             if not positions:
+                if not start and reported_count is not None and not search.total and not (hint and hint.next_position):
+                    search.outcome = EnumerationOutcome.EMPTY
+                    search.holes.discard(start)
+                    break
+                if start and search.continued and reported_total and start >= reported_total:
+                    search.reached_end = True
+                    search.outcome = EnumerationOutcome.UNVERIFIED
+                    break
+                search.outcome = EnumerationOutcome.UNVERIFIED
+                search.holes.add(start)
                 if len(search.ids) < search.total:
                     limitations.append(
                         f"{source.source} search for '{term}' returned an empty page at offset {start} before its reported total"
                     )
+                else:
+                    limitations.append(f"{source.source} search for '{term}' returned an unverified empty page at offset {start}")
                 break
-
-            search.pages += 1
-            total_pages_scanned += 1
+            search.visited[start] = start + len(positions)
             previous_term_count = len(search.ids)
             malformed_rows = 0
+            page_ids: list[str] = []
             for position in positions:
                 if not isinstance(position, dict):
                     malformed_rows += 1
@@ -460,6 +504,7 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
                     continue
                 raw_seen_ids.add(key)
                 search.ids.add(key)
+                page_ids.append(key)
                 if infineon:
                     matched_queries = queries_by_key.setdefault(key, [])
                     if term not in matched_queries:
@@ -486,27 +531,99 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
                 else:
                     detail_only.setdefault(key, candidate)
 
-            if malformed_rows:
-                limitations.append(
-                    f"{source.source} search for '{term}' skipped {malformed_rows} malformed positions at offset {start}"
-                )
+            following = start + len(positions)
+            if hint and search.continued and start == hint.overlap and digest(page_ids) != hint.boundary:
+                limitations.append(f"{source.source} search for '{term}' moved at the saved boundary")
+                rewind = max(start - len(positions), 0)
+                if rewind and rewind not in search.visited and search.pages + 1 < page_limit:
+                    # Include the preceding page in this scan, then move beyond the saved boundary.
+                    search.holes.add(rewind)
+                    search.resume_targets.extend((rewind, following))
+                elif not search.resume_targets:
+                    search.resume_targets.append(following)
             if len(search.ids) == previous_term_count:
                 limitations.append(f"{source.source} search for '{term}' made no progress at offset {start}")
+                search.outcome = EnumerationOutcome.MISSING_PAGE
+                search.holes.add(start)
+                if search.resume_targets:
+                    search.start = search.resume_targets.popleft()
+                    continue
                 break
-            search.start += len(positions)
-            if search.total and len(search.ids) >= search.total:
+            search.pages += 1
+            total_pages_scanned += 1
+            if malformed_rows or len(set(page_ids)) < len(page_ids) or (
+                not search.continued and len(search.ids) - previous_term_count < len(page_ids)
+            ):
+                search.holes.add(start)
+                if malformed_rows:
+                    limitations.append(
+                        f"{source.source} search for '{term}' skipped {malformed_rows} malformed positions at offset {start}"
+                    )
+            else:
+                search.holes.discard(start)
+                if progress:
+                    progress.observe(term, start, following, page_ids, search.total or None)
+            if hint and start == 0:
+                upper_bound = search.total or hint.total or MAX_POSITION
+                search.holes.intersection_update(offset for offset in search.holes if offset < upper_bound)
+                search.resume_targets.extend(sorted({
+                    *[offset for offset in hint.holes[:4] if following <= offset < min(upper_bound, hint.next_position)],
+                    *([hint.overlap] if following <= hint.overlap < upper_bound else []),
+                }))
+                search.continued = bool(search.resume_targets and search.resume_targets[-1] > following)
+                if hint.total and search.total and hint.total != search.total:
+                    search.continued |= bool(search.resume_targets)
+            if following >= MAX_POSITION:
+                search.outcome = EnumerationOutcome.UNVERIFIED
+                limitations.append(f"Eightfold PCSx search for '{term}' reached the supported offset limit")
                 break
-            if len(positions) < INFINEON_RESULTS_PAGE_SIZE and not search.total:
+            # A known total can close a contiguous fresh scan. A jumped scan ends provisionally.
+            if not search.resume_targets and (
+                (search.total and (following >= search.total if search.continued else len(search.ids) >= search.total))
+                or (len(positions) < INFINEON_RESULTS_PAGE_SIZE and not search.total)
+            ):
+                search.reached_end = True
+                search.outcome = EnumerationOutcome.EXHAUSTED
+                if search.continued or search.holes or reported_count is None and not search.total:
+                    search.outcome = EnumerationOutcome.UNVERIFIED
                 break
+            search.start = search.resume_targets.popleft() if search.resume_targets else following
+            while search.start in search.visited:
+                search.start = search.visited[search.start]
             if search.pages >= page_limit:
+                search.outcome = EnumerationOutcome.INTERRUPTED
+                search.holes.add(search.start)
                 limitations.append(f"Eightfold PCSx search for '{term}' hit the page cap ({page_limit})")
                 break
+            if progress and pending:
+                # Take turns with other configured queries before paging further.
+                search.outcome = EnumerationOutcome.INTERRUPTED
+                pending.append(search)
+                break
+
+    enumeration = []
+    for search in searches:
+        outcome = search.outcome
+        if outcome == EnumerationOutcome.SKIPPED and search.term in attempted_terms:
+            outcome = EnumerationOutcome.INTERRUPTED
+        if outcome in {EnumerationOutcome.UNVERIFIED, EnumerationOutcome.MISSING_PAGE} and not search.error:
+            limitations.append(f"Eightfold enumeration remains unverified for '{search.term}'")
+        if outcome == EnumerationOutcome.UNVERIFIED and search.continued:
+            limitations.append(f"Eightfold search for '{search.term}' needs a fresh scan of the earlier pages")
+        outstanding = sorted(search.holes | set(search.resume_targets))
+        if outcome == EnumerationOutcome.INTERRUPTED:
+            outstanding = sorted(set(outstanding + [search.start]))
+        if len(enumeration) < 64:
+            enumeration.append(Enumeration(search.term, outcome, outstanding[:64]))
+        if progress:
+            progress.finish(search.term, outcome, outstanding,
+                            reconcile=search.reached_end and search.continued and not outstanding)
 
     if throttle_stop:
-        limitations.append(f"Microsoft stopped listing recovery because {throttle_stop}")
+        limitations.append(f"{source.source} stopped listing recovery because {throttle_stop}")
         skipped = [search.term for search in pending if search.term not in attempted_terms]
         if skipped:
-            limitations.append("Microsoft terms skipped after throttling: " + ", ".join(skipped))
+            limitations.append(f"{source.source} terms skipped after suspension: " + ", ".join(skipped))
 
     errored_terms = [search.error for search in searches if search.error]
     if errored_terms:
@@ -544,6 +661,7 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
         matched_jobs=len(candidates_by_url),
         limitations=limitations,
         candidates=list(candidates_by_url.values()),
+        enumeration=enumeration,
     )
 
 

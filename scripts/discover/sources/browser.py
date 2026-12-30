@@ -10,6 +10,8 @@ from urllib.parse import urlencode, urljoin
 from discover import helpers, http
 from discover.constants import DEFAULT_BROWSER_TIMEOUT_MS, MAX_BROWSER_PAGES
 from discover.core import (
+    Enumeration,
+    EnumerationOutcome,
     BrowserEnrichmentResult,
     BrowserPageResult,
     BrowserStrategy,
@@ -19,6 +21,8 @@ from discover.core import (
     partial_browser_unavailable_coverage,
 )
 from discover.registry import SourceAdapter
+from discover.pacing import RequestDeferred, budget_context, policy_context
+from discover.progress import active_progress
 
 
 GOOGLE_RESULTS_PAGE_SIZE = 20
@@ -39,6 +43,7 @@ META_PAGE_LABEL = re.compile(r"^Page (\d+) of (\d+)$", flags=re.MULTILINE)
 META_NEXT_PAGE_SELECTOR = '[role="button"][aria-label="Button to select next week"]:not([aria-disabled="true"])'
 META_COOKIE_DIALOG_SELECTOR = '[role="dialog"]:visible:has-text("Accept cookies from Meta Careers on this browser?")'
 META_MAX_RESULT_PAGES = 25
+META_PROGRESS_PREFIX = "meta-replay:"
 
 META_TASK_HEADINGS = (
     "Responsibilities",
@@ -502,7 +507,11 @@ def enrich_meta_candidates(
     try:
         for candidate in sorted(candidates_by_url.values(), key=lambda item: item.url):
             try:
-                detail_page.goto(candidate.url, wait_until="domcontentloaded", timeout=timeout_ms)
+                response = detail_page.goto(candidate.url, wait_until="domcontentloaded",
+                                            timeout=meta_timeout(timeout_ms))
+                if meta_access_denied(response):
+                    missing_detail_urls.append(candidate.url)
+                    continue
             except Exception:
                 missing_detail_urls.append(candidate.url)
                 continue
@@ -518,12 +527,12 @@ def enrich_meta_candidates(
                         || text.includes('not logged in');
                     }
                     """,
-                    timeout=5000,
+                    timeout=meta_timeout(5000),
                 )
             except Exception:
-                detail_page.wait_for_timeout(1000)
+                pass
             try:
-                detail_text = detail_page.locator("body").inner_text(timeout=5000)
+                detail_text = detail_page.locator("body").inner_text(timeout=meta_timeout(5000))
             except Exception:
                 missing_detail_urls.append(candidate.url)
                 continue
@@ -760,6 +769,23 @@ def extract_google_jobs(page: Any, source: SourceConfig, term: str, terms: list[
     )
 
 
+def meta_access_denied(response: Any) -> bool:
+    return response is not None and (
+        getattr(response, "status", None) in {401, 403, 429}
+        or getattr(response, "headers", {}).get("cf-mitigated") == "challenge"
+    )
+
+
+def meta_timeout(milliseconds: float) -> float:
+    budget, policy = budget_context.get(), policy_context.get()
+    if budget and policy:
+        remaining = (budget.deadline - policy.monotonic()) * 1000
+        if remaining <= 0:
+            raise RequestDeferred("Meta browser deadline reached")
+        return min(milliseconds, remaining)
+    return milliseconds
+
+
 def extract_meta_jobs(page: Any, source: SourceConfig, term: str, terms: list[str], page_num: int) -> BrowserPageResult:
     links = page.locator(META_CARD_SELECTOR)
     if not links.count():
@@ -768,13 +794,13 @@ def extract_meta_jobs(page: Any, source: SourceConfig, term: str, terms: list[st
                 """([selector, empty]) => Boolean(document.querySelector(selector))
                     || (document.body?.innerText || '').includes(empty)""",
                 arg=[META_CARD_SELECTOR, META_EMPTY_MESSAGE],
-                timeout=5000,
+                timeout=meta_timeout(5000),
             )
         except Exception:
             pass
         links = page.locator(META_CARD_SELECTOR)
     visible_count = links.count()
-    text = page.locator("body").inner_text(timeout=5000)
+    text = page.locator("body").inner_text(timeout=meta_timeout(5000))
     count_match = re.search(r"^([0-9][0-9,]*) Items?$", text, flags=re.MULTILINE)
     declared_total = int(count_match[1].replace(",", "")) if count_match else None
     page_label = META_PAGE_LABEL.search(text)
@@ -1059,8 +1085,8 @@ def advance_meta_results(page: Any, source: SourceConfig, term: str, page_num: i
     # Consent is confined to the browser's temporary, unauthenticated context.
     dialog = page.locator(META_COOKIE_DIALOG_SELECTOR).first
     if dialog.count():
-        dialog.get_by_role("button", name="Accept All", exact=True).first.click(timeout=4000)
-        dialog.wait_for(state="hidden", timeout=4000)
+        dialog.get_by_role("button", name="Accept All", exact=True).first.click(timeout=meta_timeout(4000))
+        dialog.wait_for(state="hidden", timeout=meta_timeout(4000))
 
     cards = page.locator(META_CARD_SELECTOR)
     page_label = page.get_by_text(re.compile(rf"^Page {page_num - 1} of \d+$")).first
@@ -1071,7 +1097,7 @@ def advance_meta_results(page: Any, source: SourceConfig, term: str, page_num: i
         if not button.count():
             return False
         before = cards.evaluate_all("cards => cards.map(card => card.getAttribute('href'))")
-        button.click(timeout=5000)
+        button.click(timeout=meta_timeout(5000))
         page.wait_for_function(
             r"""([selector, number, before]) =>
                 (document.body?.innerText || '').includes('Page ' + number + ' of ')
@@ -1079,7 +1105,7 @@ def advance_meta_results(page: Any, source: SourceConfig, term: str, page_num: i
                     card => !before.includes(card.getAttribute('href'))
                 )""",
             arg=[META_CARD_SELECTOR, page_num, before],
-            timeout=8000,
+            timeout=meta_timeout(8000),
         )
         return True
 
@@ -1088,11 +1114,11 @@ def advance_meta_results(page: Any, source: SourceConfig, term: str, page_num: i
     if not button.count():
         return False
     before_count = cards.count()
-    button.click(timeout=5000)
+    button.click(timeout=meta_timeout(5000))
     page.wait_for_function(
         "([selector, count]) => document.querySelectorAll(selector).length > count",
         arg=[META_CARD_SELECTOR, before_count],
-        timeout=8000,
+        timeout=meta_timeout(8000),
     )
     return page.locator(META_CARD_SELECTOR).count() > before_count
 
@@ -1728,14 +1754,32 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
     status = "complete"
     attempted_terms: list[str] = []
     direct_job_pages_opened = 0
+    enumeration: list[Enumeration] = []
+    meta = source.source == "Meta"
+    progress = active_progress.get() if meta else None
+    ordered_terms = terms
+    if progress:
+        ordered_terms = [
+            key.removeprefix(META_PROGRESS_PREFIX)
+            for key in progress.prioritize([META_PROGRESS_PREFIX + term for term in terms], replay=True)
+        ]
+    listing_suspended = False
 
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
             page = browser.new_page(viewport={"width": 1440, "height": 2200})
             timeout_ms = max(timeout_seconds * 1000, DEFAULT_BROWSER_TIMEOUT_MS)
-            for term in terms:
+            for term in ordered_terms:
+                key = META_PROGRESS_PREFIX + term
+                hint = progress.hint(key, replay=True) if progress else None
+                if listing_suspended:
+                    enumeration.append(Enumeration(term, EnumerationOutcome.SKIPPED, [1]))
+                    if progress:
+                        progress.finish(key, EnumerationOutcome.SKIPPED, [1])
+                    continue
                 attempted_terms.append(term)
+                limitation_start = len(limitations)
                 term_page_signatures: set[str] = set()
                 term_pages_scanned = 0
                 term_visible_total = 0
@@ -1749,15 +1793,21 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                     try:
                         if page_num == 1 or strategy.advance_page is None:
                             search_url = strategy.search_url_builder(source, term, page_num)
-                            page.goto(search_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                            response = page.goto(search_url, wait_until="domcontentloaded",
+                                                 timeout=meta_timeout(timeout_ms) if meta else timeout_ms)
+                            if meta and meta_access_denied(response):
+                                listing_suspended = True
+                                limitations.append(f"Meta browser access denied or throttled at page {page_num}")
+                                break
                             if strategy.prepare_page:
                                 strategy.prepare_page(page)
                             if source.source != "Google":
-                                page.wait_for_timeout(1000)
+                                page.wait_for_timeout(meta_timeout(1000) if meta else 1000)
                         elif not strategy.advance_page(page, source, term, page_num):
                             break
                         result = strategy.extract_page(page, source, term, terms, page_num)
                     except Exception as exc:
+                        listing_suspended = meta and isinstance(exc, RequestDeferred)
                         status = "partial"
                         limitations.append(
                             f"{source.source} browser search for '{term}' failed on page {page_num}: {type(exc).__name__}: {exc}"
@@ -1795,6 +1845,8 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                         if result.declared_total is not None:
                             term_declared_total = result.declared_total
                         term_count_conflict = term_declared_total is not None and term_declared_total < term_visible_total
+                    if progress and result.raw_ids and not result.limitations:
+                        progress.observe(key, page_num, page_num + 1, result.raw_ids, result.page_count)
                     if result.visible_results == 0:
                         break
                     if source.source == "Meta":
@@ -1846,7 +1898,28 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                 elif meta_has_more:
                     status = "partial"
                     limitations.append(f"Meta browser search for '{term}' did not advance through the results pager")
-            if strategy.enrich_candidates:
+                if meta:
+                    unverified = len(limitations) > limitation_start
+                    if hint and hint.next_position > 1 and not term_seen_ids and not unverified:
+                        unverified = True
+                        limitations.append(f"Meta browser search for '{term}' showed an empty result after a nonempty listing")
+                    if hint and term_hit_page_cap and term_pages_scanned + 1 <= hint.next_position:
+                        limitations.append(f"Meta replay for '{term}' reached the same page cap without advancing")
+                    if listing_suspended or term_hit_page_cap:
+                        outcome = EnumerationOutcome.INTERRUPTED
+                    elif unverified:
+                        outcome = EnumerationOutcome.UNVERIFIED
+                    else:
+                        outcome = EnumerationOutcome.EXHAUSTED if term_seen_ids else EnumerationOutcome.EMPTY
+                    if outcome not in {EnumerationOutcome.EXHAUSTED, EnumerationOutcome.EMPTY}:
+                        status = "partial"
+                    outstanding = [term_pages_scanned + 1] if outcome not in {
+                        EnumerationOutcome.EXHAUSTED, EnumerationOutcome.EMPTY
+                    } else []
+                    enumeration.append(Enumeration(term, outcome, outstanding))
+                    if progress:
+                        progress.finish(key, outcome, outstanding)
+            if strategy.enrich_candidates and not listing_suspended:
                 enrichment = strategy.enrich_candidates(page, candidates_by_url, terms, timeout_ms)
                 direct_job_pages_opened += enrichment.direct_job_pages_opened
                 if enrichment.limitations:
@@ -1892,6 +1965,7 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
         matched_jobs=len(candidates_by_url),
         limitations=deduped_limitations,
         candidates=list(candidates_by_url.values()),
+        enumeration=enumeration[:64],
     )
 
 

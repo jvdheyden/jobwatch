@@ -192,7 +192,7 @@ def test_enbw_enriched_role_ignores_template_token_and_skips_closed_vacancy(tmp_
 @pytest.mark.parametrize("changed_section", ["unstructured", "work_arrangement", "preferred_qualifications"])
 def test_infineon_html_posting_changes_reopen_review(tmp_path, monkeypatch, changed_section):
     source = SourceConfig("Infineon", "https://jobs.infineon.com/careers", "infineon_api", None, "every_run")
-    monkeypatch.setattr(http, "fetch_json", lambda *_: {"data": {"count": 1, "positions": [{
+    monkeypatch.setattr(http, "fetch_json", lambda *_, **kwargs: {"data": {"count": 1, "positions": [{
         "id": 123, "name": "Security Engineer", "positionUrl": "/careers/job/123",
     }]}})
 

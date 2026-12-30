@@ -27,15 +27,16 @@ descriptions.
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
 from itertools import chain
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 
 from discover import helpers, http
-from discover.core import Candidate, Coverage, SourceConfig
+from discover.core import Candidate, Coverage, Enumeration, EnumerationOutcome, SourceConfig
 from discover.registry import SourceAdapter
+from discover.pacing import RequestDeferred, RouteDenied, policy_context, request_budget
+from discover.progress import active_progress, digest
 from discover.sources.eightfold import extract_eightfold_json_ld_description
 
 
@@ -50,9 +51,9 @@ WORKDAY_MAX_BOARD_PAGES = 50
 WORKDAY_MAX_CONSECUTIVE_FAILURES = 5
 WORKDAY_PAUSE_SECONDS = 30
 WORKDAY_LISTING_ATTEMPTS = 3
-WORKDAY_DEFAULT_THROTTLE_DELAY = 1
 # Seconds one scan may wait in total: up to three pauses plus the cooldowns around them.
 WORKDAY_THROTTLE_WAIT_BUDGET = 120
+WORKDAY_LISTING_REQUEST_LIMIT = 1000
 WORKDAY_MAX_NAMED_TERMS = 5
 WORKDAY_TASK_HEADINGS = (
     "Responsibilities",
@@ -245,6 +246,18 @@ class WorkdayListing:
     valid_responses: int = 0
     total_missing: bool = False
     error: str = ""
+    accepted_offsets: set[int] = field(default_factory=set)
+    boundary_changed: bool = False
+
+    @property
+    def key(self) -> str:
+        return f"workday-term:{self.query}" if self.query else "workday-board"
+
+    @property
+    def gaps(self) -> list[int]:
+        return sorted(set(self.failed + self.pending) | (
+            set(range(0, self.expected, WORKDAY_RESULTS_PAGE_SIZE)) - self.accepted_offsets
+        ))
 
     @property
     def label(self) -> str:
@@ -299,8 +312,8 @@ class WorkdayBoardScan:
         self.pages = 0
         self.consecutive_failures = 0
         self.paused_since_success = False
-        self.cooldown = 0.0
-        self.wait_remaining = float(WORKDAY_THROTTLE_WAIT_BUDGET)
+        self.suspended = False
+        self.progress = active_progress.get()
         self.stop_reason = ""
 
     @property
@@ -342,28 +355,24 @@ class WorkdayBoardScan:
                 listing.queue_pages_after(offset, 0, 0)
 
     def _request_page(self, listing: WorkdayListing, offset: int) -> None:
-        listing.requested = True
         payload = {"limit": WORKDAY_RESULTS_PAGE_SIZE, "offset": offset, "searchText": listing.query}
         try:
             response = self._request(payload)
         except Exception as exc:
-            listing.mark_failed(offset, describe_workday_error(exc))
+            listing.requested |= not isinstance(exc, (RequestDeferred, RouteDenied))
+            listing.mark_failed(offset, str(exc) if isinstance(exc, RequestDeferred) else describe_workday_error(exc))
             self._count_failure(exc)
         else:
             # The host answered, so an unusable page counts against its listing and not the scan.
             self.consecutive_failures = 0
             self.paused_since_success = False
+            listing.requested = True
             self._read_page(listing, offset, response)
 
     def _request(self, payload: dict) -> object:
         """Post one search, retrying after the cooldown a 429 asks for; after a failed page only probe once."""
         attempts = 1 if self.consecutive_failures else WORKDAY_LISTING_ATTEMPTS
-        while True:
-            if self.cooldown:
-                time.sleep(self.cooldown)
-                self.wait_remaining -= self.cooldown
-                self.cooldown = 0.0
-            attempts -= 1
+        for attempt in range(attempts):
             try:
                 return http.post_json(
                     self.endpoint,
@@ -373,30 +382,28 @@ class WorkdayBoardScan:
                     raise_on_rate_limit=True,
                 )
             except HTTPError as exc:
-                if exc.code != 429:
-                    raise
-                self.cooldown = http.retry_after_seconds(exc, WORKDAY_DEFAULT_THROTTLE_DELAY)
-                if self.cooldown > self.wait_remaining:
-                    self.stop_reason = f"the cooldown after {describe_workday_error(exc)} exceeds the remaining wait budget"
-                if self.stopped or not attempts:
+                if exc.code != 429 or http.is_denied(exc) or attempt + 1 == attempts:
                     raise
 
     def _count_failure(self, exc: Exception) -> None:
         self.consecutive_failures += 1
+        if isinstance(exc, RequestDeferred) or http.is_denied(exc):
+            self.stop_reason = f"listing suspended: {exc}"
+            self.suspended = True
         if self.stopped or self.consecutive_failures < WORKDAY_MAX_CONSECUTIVE_FAILURES:
             return
         if self.paused_since_success or not is_temporary_workday_error(exc):
             self.stop_reason = f"requests kept failing with {describe_workday_error(exc)}"
-        elif self.wait_remaining < WORKDAY_PAUSE_SECONDS:
-            self.stop_reason = f"a pause after {describe_workday_error(exc)} exceeds the remaining wait budget"
         else:
-            self.cooldown = max(self.cooldown, WORKDAY_PAUSE_SECONDS)
+            policy = policy_context.get()
+            if policy:
+                policy.backoff(self.endpoint, WORKDAY_PAUSE_SECONDS, increase=False)
             self.paused_since_success = True
             self.consecutive_failures = 0
 
     def resume(self) -> None:
-        """Allow requests after a stop, unless the host asked for a longer wait than the budget holds."""
-        if self.cooldown <= self.wait_remaining:
+        """Allow term fallback after a run of broken pages."""
+        if not self.suspended:
             self.stop_reason = ""
             self.consecutive_failures = 0
 
@@ -433,6 +440,11 @@ class WorkdayBoardScan:
         if not postings and offset < max(total, listing.expected):
             listing.reject(offset, "empty page before the reported total", rows, total)
             return
+        hint = self.progress.hint(listing.key) if self.progress else None
+        if not postings and not offset and hint and hint.next_position > 0:
+            listing.reject(offset, "empty page after a nonempty listing", rows, 0)
+            listing.total_missing = True
+            return
         if not postings and listing.rejected.get(offset):
             # The rejected answer held jobs, so this is not the end of the list.
             listing.reject(offset, "page came back empty on retry", rows, total)
@@ -458,6 +470,31 @@ class WorkdayBoardScan:
                 listing.mark_failed(offset, "page repeated")
             return
         listing.unusable_in_a_row = 0
+        if len(page_ids) == rows and not page_ids & listing.ids and (
+            rows >= WORKDAY_RESULTS_PAGE_SIZE or offset + rows >= listing.expected
+        ):
+            listing.accepted_offsets.add(offset)
+            if self.progress and (listing.query or offset):
+                self.progress.observe(listing.key, offset, offset + WORKDAY_RESULTS_PAGE_SIZE,
+                                      [workday_posting_id(posting) for posting in postings], listing.expected or None)
+        if hint and offset == hint.overlap and hint.boundary != digest(
+            [workday_posting_id(posting) for posting in postings]
+        ):
+            listing.boundary_changed = True
+            rewind = offset - WORKDAY_RESULTS_PAGE_SIZE
+            if rewind in listing.pending:
+                listing.pending.remove(rewind)
+                listing.pending.insert(0, rewind)
+        if hint and offset == 0:
+            upper_bound = listing.expected or hint.total or hint.next_position
+            holes = [offset for offset in hint.holes if offset < hint.next_position]
+            targets = [
+                target for target in [*holes[:4], hint.overlap]
+                if 0 < target < upper_bound and target % WORKDAY_RESULTS_PAGE_SIZE == 0
+            ]
+            targets.extend(target for target in listing.pending if target >= hint.next_position)
+            listing.pending = list(dict.fromkeys([*targets, *listing.pending]))
+            listing.queued.update(targets)
         listing.page_signatures.add(signature)
         listing.pages += 1
         self.pages += 1
@@ -483,6 +520,11 @@ def scan_workday_board(scan: WorkdayBoardScan, terms: list[str]) -> list[Workday
         scan.retry_failed(board)
     max_board_pages = min(WORKDAY_MAX_BOARD_PAGES, WORKDAY_BOARD_PAGES_PER_TERM * len(terms))
     list_board = bool(board.ids) and board.total > 0 and board.expected <= max_board_pages * WORKDAY_RESULTS_PAGE_SIZE
+    if list_board and scan.progress and 0 in board.accepted_offsets:
+        scan.progress.observe(board.key, 0, WORKDAY_RESULTS_PAGE_SIZE, list(board.ids), board.expected or None)
+    if not list_board and scan.progress:
+        prioritized = scan.progress.prioritize([f"workday-term:{term}" for term in terms])
+        terms = [key.removeprefix("workday-term:") for key in prioritized]
     listings = [board] if list_board else [WorkdayListing(query=term) for term in terms]
     while any(listing.has_next_page for listing in listings) and not scan.stopped:
         for listing in listings:
@@ -492,8 +534,10 @@ def scan_workday_board(scan: WorkdayBoardScan, terms: list[str]) -> list[Workday
     if list_board and board.incomplete:
         # Each term's first page recovers the likeliest jobs from missing pages.
         scan.resume()
+        progress, scan.progress = scan.progress, None
         for term in terms:
             scan.scan(WorkdayListing(query=term), max_requests=1)
+        scan.progress = progress
     return listings
 
 
@@ -561,8 +605,30 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
     site = path_bits[0]
     endpoint = f"{parsed_source.scheme}://{parsed_source.netloc}/wday/cxs/{tenant}/{site}/jobs"
     scan = WorkdayBoardScan(endpoint, source.url, timeout_seconds)
-    listings = scan_workday_board(scan, terms)
+    with request_budget(WORKDAY_THROTTLE_WAIT_BUDGET, requests=WORKDAY_LISTING_REQUEST_LIMIT):
+        listings = scan_workday_board(scan, terms)
     limitations = workday_listing_limitations(listings, scan.stop_reason)
+    enumeration = []
+    for listing in listings[:64]:
+        pending = listing.gaps[:64]
+        if not listing.requested:
+            outcome = EnumerationOutcome.SKIPPED
+        elif scan.stopped and pending:
+            outcome = EnumerationOutcome.INTERRUPTED
+        elif pending:
+            outcome = EnumerationOutcome.MISSING_PAGE
+        elif listing.incomplete or listing.total_missing:
+            outcome = EnumerationOutcome.UNVERIFIED
+        else:
+            outcome = EnumerationOutcome.EXHAUSTED if listing.ids else EnumerationOutcome.EMPTY
+        if listing.boundary_changed:
+            outcome = EnumerationOutcome.UNVERIFIED
+            limitations.append(f"Workday listing boundary moved for {listing.label}")
+        if pending and scan.progress and not limitations and outcome != EnumerationOutcome.SKIPPED:
+            limitations.append(f"Workday enumeration has unverified offsets for {listing.label}")
+        enumeration.append(Enumeration(listing.query, outcome, pending))
+        if scan.progress:
+            scan.progress.finish(listing.key, outcome, pending)
 
     postings = merge_corrected_workday_rows(scan.postings)
     candidates_by_url: dict[str, Candidate] = {}
@@ -643,7 +709,7 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
 
     covered = bool(candidates_by_url) or any(listing.valid_responses for listing in listings)
     # A whole-board listing covers every term, since terms are matched locally.
-    tried_terms = [term for term, listing in zip(terms, listings) if listing.requested] if listings and listings[0].query else terms
+    tried_terms = [listing.query for listing in listings if listing.requested] if listings and listings[0].query else terms
 
     return Coverage(
         source=source.source,
@@ -661,6 +727,7 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
         matched_jobs=len(candidates_by_url),
         limitations=limitations,
         candidates=list(candidates_by_url.values()),
+        enumeration=enumeration,
     )
 
 
