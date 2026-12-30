@@ -334,17 +334,17 @@ class WorkdayBoardScan:
                 return
             listing.failed.remove(offset)
             listing.retried.add(offset)
-            self._request_page(listing, offset, retry_transient=True)
+            self._request_page(listing, offset, recovering=True)
             if offset in listing.failed and offset in listing.rejected:
                 # The page stays failed, but the jobs it did show must not hide the pages after it.
                 listing.queue_pages_after(offset, 0, 0)
 
-    def _request_page(self, listing: WorkdayListing, offset: int, *, retry_transient: bool = False) -> None:
+    def _request_page(self, listing: WorkdayListing, offset: int, *, recovering: bool = False) -> None:
         payload = {"limit": WORKDAY_RESULTS_PAGE_SIZE, "offset": offset, "searchText": listing.query}
         policy = policy_context.get()
         requests_before = policy.requests
         try:
-            response = self._request(payload, retry_transient=retry_transient)
+            response = self._request(payload, recovering=recovering)
         except Exception as exc:
             if not isinstance(exc, (RequestDeferred, RouteDenied)) or policy.requests > requests_before:
                 listing.requested = True
@@ -362,9 +362,10 @@ class WorkdayBoardScan:
             listing.requested = True
             self._read_page(listing, offset, response)
 
-    def _request(self, payload: dict, *, retry_transient: bool) -> object:
+    def _request(self, payload: dict, *, recovering: bool) -> object:
         """Own listing retries and leave all waiting to the shared policy."""
         throttle_attempts = 1 if self.consecutive_failures else WORKDAY_LISTING_ATTEMPTS
+        transient_attempts = 1 if recovering else WORKDAY_LISTING_ATTEMPTS
         last_error = None
         while True:
             try:
@@ -384,12 +385,12 @@ class WorkdayBoardScan:
                     throttle_attempts -= 1
                     if not throttle_attempts:
                         raise
-                elif retry_transient:
-                    # Preserve a third chance for a transient page failure
-                    # without multiplying retries on every first-pass request.
-                    retry_transient = False
                 else:
-                    raise
+                    # Exhaust the short retry sequence before the scan counts
+                    # a failed page. Deferred page recovery only probes once.
+                    transient_attempts -= 1
+                    if not transient_attempts:
+                        raise
                 last_error = exc
 
     def _count_failure(self, exc: Exception) -> None:

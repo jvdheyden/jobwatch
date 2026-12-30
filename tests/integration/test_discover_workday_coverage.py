@@ -104,25 +104,27 @@ def _titles(coverage) -> list[str]:
     return [candidate.title for candidate in coverage.candidates]
 
 
-def test_recovery_keeps_a_third_chance_for_a_transient_later_page(monkeypatch):
+@pytest.mark.parametrize(("total", "transient_failures"), [(21, 2), (421, 1)])
+def test_transient_errors_do_not_end_workday_before_the_later_match(monkeypatch, total, transient_failures):
     term = "security engineer"
     calls = []
 
     def post(url, payload, _timeout):
         key = (payload["searchText"], payload["offset"])
         calls.append(key)
+        _, offset = key
         if key == ("", 0):
-            return {"total": 100, "jobPostings": _jobs(*range(20))}
-        if key == (term, 0):
-            return {"total": 21, "jobPostings": _jobs(*range(20))}
-        assert key == (term, 20)
-        if calls.count(key) <= 2:
+            return {"total": 1000, "jobPostings": _jobs(*range(20))}
+        if offset and calls.count(key) <= transient_failures:
             raise HTTPError(url, 503, "Service unavailable", Message(), None)
-        return {"total": 0, "jobPostings": [MATCH]}
+        rows = [MATCH] if offset == total - 1 else _jobs(*range(offset, offset + 20))
+        return {"total": total if not offset else 0, "jobPostings": rows}
 
     coverage = _discover_transport(monkeypatch, post, [term])
 
-    assert calls == [("", 0), (term, 0), (term, 20), (term, 20), (term, 20)]
+    assert calls == [("", 0), (term, 0)] + [
+        (term, offset) for offset in range(20, total, 20) for _ in range(transient_failures + 1)
+    ]
     assert coverage.status == "complete"
     assert _titles(coverage) == ["Security Engineer, Platform"]
 
@@ -322,7 +324,7 @@ def test_term_searches_take_turns_so_a_stop_leaves_no_term_behind(monkeypatch):
     ids=["server_error", "timeout"],
 )
 def test_burst_of_other_errors_pauses_before_the_scan_goes_on(monkeypatch, waits, error):
-    board = FakeBoard(180, refuse=lambda query, offset, attempt: 40 <= offset < 140 and attempt == 1, error=error)
+    board = FakeBoard(180, refuse=lambda query, offset, attempt: 40 <= offset < 140 and attempt <= 3, error=error)
 
     coverage = _discover_transport(monkeypatch, board.post)
 
@@ -337,7 +339,7 @@ def test_pause_lasts_as_long_as_the_host_asks(monkeypatch, waits):
     # Four pages fail with another error; the fifth asks for 45 seconds.
     board = FakeBoard(
         180,
-        refuse=lambda query, offset, attempt: 40 <= offset < 140 and attempt == 1,
+        refuse=lambda query, offset, attempt: 40 <= offset < 140 and attempt <= (1 if offset == 120 else 3),
         error=lambda offset: HTTPError(SOURCE.url, 429 if offset == 120 else 500, "Error", headers if offset == 120 else None, None),
     )
 
