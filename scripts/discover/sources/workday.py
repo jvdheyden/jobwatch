@@ -250,6 +250,7 @@ class WorkdayListing:
     accepted_offsets: set[int] = field(default_factory=set)
     head_ids: list[str] = field(default_factory=list)
     boundary_changed: bool = False
+    terminal: int | None = None
 
     @property
     def key(self) -> str:
@@ -257,15 +258,10 @@ class WorkdayListing:
 
     @property
     def gaps(self) -> list[int]:
+        extent = max(self.expected, max(self.accepted_offsets, default=-1) + 1)
         return sorted(set(self.failed + self.pending) | (
-            set(range(0, self.expected, WORKDAY_RESULTS_PAGE_SIZE)) - self.accepted_offsets
+            set(range(0, extent, WORKDAY_RESULTS_PAGE_SIZE)) - self.accepted_offsets
         ))
-
-    def durable_holes(self, previous: list[int]) -> list[int]:
-        # A continuation omits parts of the old prefix by design. Only requeue
-        # actual failed observations, keeping any previously known holes.
-        holes = set(self.gaps) & self.attempted_offsets
-        return sorted(holes | (set(previous) - self.accepted_offsets))
 
     @property
     def label(self) -> str:
@@ -381,6 +377,9 @@ class WorkdayBoardScan:
             listing.requested = True
             listing.attempted_offsets.add(offset)
             self._read_page(listing, offset, response)
+        finally:
+            if offset and self.progress and policy and policy.requests > requests_before:
+                self.progress.page_attempted()
 
     def _request(self, payload: dict) -> object:
         """Post one search, retrying after the cooldown a 429 asks for; after a failed page only probe once."""
@@ -454,12 +453,10 @@ class WorkdayBoardScan:
             listing.reject(offset, "empty page before the reported total", rows, total)
             return
         hint = self.progress.hint(listing.key) if self.progress else None
-        if not postings and not offset and self.progress:
-            prior = self.progress.hint(listing.key, replay=True)
-            if prior and prior.next_position > 0:
-                listing.reject(offset, "empty page after a nonempty listing", rows, 0)
-                listing.total_missing = True
-                return
+        if not postings and not offset and hint and hint.next_position > 0:
+            listing.reject(offset, "empty page after a nonempty listing", rows, 0)
+            listing.total_missing = True
+            return
         if not postings and listing.rejected.get(offset):
             # The rejected answer held jobs, so this is not the end of the list.
             listing.reject(offset, "page came back empty on retry", rows, total)
@@ -469,6 +466,8 @@ class WorkdayBoardScan:
         if not postings:
             listing.unusable_in_a_row = 0
             listing.accepted_offsets.add(offset)
+            if offset and offset - WORKDAY_RESULTS_PAGE_SIZE in listing.accepted_offsets:
+                listing.terminal = offset
             return
         listing.queue_pages_after(offset, total, rows)
         ordered_ids = [workday_posting_id(posting) for posting in postings]
@@ -493,6 +492,11 @@ class WorkdayBoardScan:
             listing.accepted_offsets.add(offset)
             if offset == 0:
                 listing.head_ids = ordered_ids
+                if hint and total and hint.next_position >= total:
+                    self.progress.restart(listing.key)
+                    hint = None
+            if offset + rows == listing.expected and (total or rows < WORKDAY_RESULTS_PAGE_SIZE and rows == shown):
+                listing.terminal = offset + rows
             if self.progress and (listing.query or offset):
                 self.progress.observe(listing.key, offset, offset + WORKDAY_RESULTS_PAGE_SIZE,
                                       ordered_ids, listing.expected or None, first_page=offset == 0)
@@ -501,15 +505,21 @@ class WorkdayBoardScan:
             rewind = offset - WORKDAY_RESULTS_PAGE_SIZE
             if rewind in listing.pending:
                 listing.pending.remove(rewind)
-                listing.pending.insert(0, rewind)
-        if hint and offset == 0:
-            upper_bound = listing.expected or hint.total or hint.next_position
-            holes = [offset for offset in hint.holes if offset < hint.next_position]
+                after = listing.pending.index(hint.next_position) + 1 if hint.next_position in listing.pending else 0
+                listing.pending.insert(after, rewind)
+        if hint and offset == 0 and 0 in listing.accepted_offsets:
+            upper_bound = listing.expected or WORKDAY_MAX_TOTAL
+            forward = [hint.next_position]
+            if not hint.successor_first(ordered_ids, listing.expected or None):
+                forward.insert(0, hint.overlap)
+            holes = [position for position in hint.holes if position < hint.next_position][:2]
             targets = [
-                target for target in [*holes[:2], hint.overlap]
-                if 0 < target < upper_bound and target % WORKDAY_RESULTS_PAGE_SIZE == 0
+                position for position in [*forward, *holes]
+                if 0 < position < upper_bound and position % WORKDAY_RESULTS_PAGE_SIZE == 0
             ]
-            targets.extend(target for target in listing.pending if target >= hint.next_position)
+            # An unknown total may only have queued the immediate page after
+            # the head. A saved successor still needs an explicit slot.
+            targets.extend(position for position in listing.pending if position >= hint.next_position)
             listing.pending = list(dict.fromkeys([*targets, *listing.pending]))
             listing.queued.update(targets)
         listing.page_signatures.add(signature)
@@ -651,8 +661,9 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
             limitations.append(f"Workday enumeration has unverified offsets for {listing.label}")
         enumeration.append(Enumeration(listing.query, outcome, pending))
         if scan.progress:
-            hint = scan.progress.hint(listing.key, replay=True)
-            scan.progress.finish(listing.key, outcome, listing.durable_holes(hint.holes if hint else []))
+            reached_end = listing.terminal is not None and listing.terminal >= listing.expected
+            holes = sorted(set(listing.gaps) & listing.attempted_offsets)
+            scan.progress.finish(listing.key, outcome, holes, reached_end=reached_end)
 
     postings = merge_corrected_workday_rows(scan.postings)
     candidates_by_url: dict[str, Candidate] = {}

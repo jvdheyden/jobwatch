@@ -1761,7 +1761,7 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
     if progress:
         ordered_terms = [
             key.removeprefix(META_PROGRESS_PREFIX)
-            for key in progress.prioritize([META_PROGRESS_PREFIX + term for term in terms])
+            for key in progress.prioritize([META_PROGRESS_PREFIX + term for term in terms], replay=True)
         ]
     listing_suspended = False
 
@@ -1772,7 +1772,7 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
             timeout_ms = max(timeout_seconds * 1000, DEFAULT_BROWSER_TIMEOUT_MS)
             for term in ordered_terms:
                 key = META_PROGRESS_PREFIX + term
-                hint = progress.hint(key, replay=True) if progress else None
+                hint = progress.hint(key) if progress else None
                 if listing_suspended:
                     enumeration.append(Enumeration(term, EnumerationOutcome.SKIPPED, [1]))
                     if progress:
@@ -1795,6 +1795,8 @@ def discover_browser(source: SourceConfig, terms: list[str], timeout_seconds: in
                             search_url = strategy.search_url_builder(source, term, page_num)
                             response = page.goto(search_url, wait_until="domcontentloaded",
                                                  timeout=meta_timeout(timeout_ms) if meta else timeout_ms)
+                            if progress:
+                                progress.page_attempted()
                             if meta and meta_access_denied(response):
                                 listing_suspended = True
                                 limitations.append(f"Meta browser access denied or throttled at page {page_num}")

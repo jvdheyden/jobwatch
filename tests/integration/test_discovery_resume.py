@@ -115,7 +115,7 @@ def test_restart_refreshes_head_and_finds_late_jobs_under_same_cap(tmp_path, mod
     assert ids(baseline) == {"99", "2", "3", "4", "5", "6"}
 
     recovered, requests = run_board(tmp_path, mode, board)
-    assert requests == [0, 5, 4, 6, 7, 8]
+    assert requests == [0, 5, 6, 4, 7, 8]
     assert ids(recovered) == {"99", "5", "6", "7", "8", "9"}
     assert recovered["http_requests"] == baseline["http_requests"] == 12
     assert recovered["http_wait_seconds"] == baseline["http_wait_seconds"] == pytest.approx(1.1)
@@ -381,23 +381,37 @@ def test_superseded_invocation_cannot_overwrite_a_newer_snapshot(tmp_path, capsy
         assert json.loads((tmp_path / name).read_text())["sources"][0]["limitations"] == ["newer result"]
 
 
-def test_periodic_reconciliation_does_not_reset_unfinished_frontier(tmp_path):
+def test_sweep_restarts_after_reaching_end_without_fresh_coverage(tmp_path):
     board = list(range(1, 21))
-    for offsets in ([0, 1, 2, 3], [0, 3, 4, 5], [0, 5, 6, 7], [0, 7, 8, 9], [0, 1, 2, 3]):
+    for offsets in ([0, 1, 2, 3], [0, 3, 4, 5], [0, 5, 6, 7], [0, 7, 8, 9],
+                    [0, 9, 10, 11], [0, 11, 12, 13], [0, 13, 14, 15], [0, 15, 16, 17],
+                    [0, 17, 18, 19], [0, 1, 2, 3]):
         snapshot, requests = run_board(tmp_path, "eightfold", board, cap=4)
         assert requests == offsets
         assert snapshot["sources"][0]["status"] == "partial"
-    reconciliation_attempts = 1
-    for _ in range(12):
-        snapshot, requests = run_board(tmp_path, "eightfold", board, cap=4)
-        assert snapshot["sources"][0]["status"] == "partial"
-        assert ids(snapshot) == {str(board[offset]) for offset in requests}
-        if requests == [0, 1, 2, 3]:
-            reconciliation_attempts += 1
-        if "20" in ids(snapshot):
-            break
-    assert "20" in ids(snapshot)
-    assert reconciliation_attempts >= 2
+        assert ids(snapshot) == {str(board[offset]) for offset in offsets}
+
+
+def test_changed_overlap_leaves_room_for_successor_with_two_post_head_calls(tmp_path):
+    board = list(range(1, 11))
+    _, calls = run_board(tmp_path, "eightfold", board, cap=3)
+    assert calls == [0, 1, 2]
+    board[1], board[2] = board[2], board[1]
+    recovered, calls = run_board(tmp_path, "eightfold", board, cap=3)
+    assert calls == [0, 2, 3]
+    assert ids(recovered) == {"1", "2", "4"}
+    assert recovered["sources"][0]["status"] == "partial"
+
+
+def test_empty_overlap_does_not_hide_its_known_successor(tmp_path):
+    board = list(range(1, 11))
+    _, calls = run_board(tmp_path, "eightfold", board, cap=3)
+    assert calls == [0, 1, 2]
+    recovered, calls = run_board(tmp_path, "eightfold", board, cap=3, fail=2)
+    assert calls == [0, 2, 3, 4]
+    assert ids(recovered) == {"1", "4", "5"}
+    assert recovered["sources"][0]["status"] == "partial"
+    assert 2 in recovered["sources"][0]["enumeration"][0]["pending"]
 
 
 def test_read_only_workable_search_retries_a_transient_later_page(monkeypatch):
@@ -523,7 +537,7 @@ def test_longest_skipped_term_keeps_priority_without_discarding_its_progress(tmp
         run.publish()
     run = progress()
     assert run.prioritize(terms) == terms
-    hint = run.hint("third", replay=True)
+    hint = run.hint("third")
     assert hint.next_position == 60
     assert hint.holes == [0, 20]
 
@@ -533,14 +547,16 @@ def test_longest_skipped_term_keeps_priority_without_discarding_its_progress(tmp
     run.publish()
     run = progress()
     assert run.prioritize(terms) == ["second", "third", "first"]
-    assert run.hint("third", replay=True).next_position == 60
-    assert run.hint("third", replay=True).holes == [0, 20]
+    assert run.hint("third").next_position == 60
+    assert run.hint("third").holes == [0, 20]
 
 
-@pytest.mark.parametrize(("term_count", "pages", "deadline_only", "run_interval"), [
-    (3, 2, False, 300), (3, 3, False, 300), (3, 4, False, 300), (4, 3, False, 300), (6, 4, True, 300),
-    pytest.param(7, 4, False, 86400, id="daily-throttle"),
-    pytest.param(7, 4, True, 86400, id="daily-deadline"),
+@pytest.mark.parametrize(("term_count", "pages", "deadline_only", "run_interval", "alternate"), [
+    (3, 2, False, 300, False), (3, 3, False, 300, False), (3, 4, False, 300, False),
+    (4, 3, False, 300, False), (6, 4, True, 300, False),
+    pytest.param(7, 4, False, 86400, False, id="daily-throttle"),
+    pytest.param(7, 4, True, 86400, False, id="daily-deadline"),
+    pytest.param(4, 5, True, 86400, True, id="daily-alternating-capacity"),
 ])
 @pytest.mark.parametrize(("mode", "host", "code", "size"), [
     ("workday_api", "example.wd1.myworkdayjobs.com", 429, 20),
@@ -549,7 +565,7 @@ def test_longest_skipped_term_keeps_priority_without_discarding_its_progress(tmp
     ("infineon_api", "jobs.example.test", 503, 10),
 ])
 def test_unfinished_term_tails_take_turns_after_fresh_heads(
-    tmp_path, monkeypatch, mode, host, code, size, term_count, pages, deadline_only, run_interval,
+    tmp_path, monkeypatch, mode, host, code, size, term_count, pages, deadline_only, run_interval, alternate,
 ):
     from datetime import datetime, timezone
     from email.message import Message
@@ -565,9 +581,7 @@ def test_unfinished_term_tails_take_turns_after_fresh_heads(
     calls = []
     clock = [1800000000.0]
     workday = mode == "workday_api"
-    listing_limit = len(terms) + min(2, pages - 1) + workday
-    request_duration = 3
-    budget_args = ["--discovery-budget-seconds", str(listing_limit * request_duration + 2)] if deadline_only else []
+    request_duration = 8
 
     def transport(request, **kwargs):
         parts = urlsplit(request.full_url)
@@ -591,7 +605,7 @@ def test_unfinished_term_tails_take_turns_after_fresh_heads(
                 for index in range(offset, min(offset + size, total))
             ]
             if workday:
-                payload = {"total": total if not offset else 0,
+                payload = {"total": total if not offset and (not alternate or not term) else 0,
                            "jobPostings": [{"title": title, "externalPath": f"/job/{job_id}"} for job_id, title in jobs]}
             else:
                 payload = {"data": {"count": total, "positions": [
@@ -615,7 +629,10 @@ def test_unfinished_term_tails_take_turns_after_fresh_heads(
     monkeypatch.setattr(runner, "Progress", partial(Progress, wall=lambda: clock[0]))
 
     observed = set()
-    for _ in range(12 * len(terms)):
+    for day in range(12 * len(terms)):
+        post_head = 1 + day % 2 if alternate else min(2, pages - 1)
+        listing_limit = len(terms) + post_head + workday
+        budget_args = ["--discovery-budget-seconds", str(listing_limit * request_duration + 2)] if deadline_only else []
         calls.clear()
         clock[0] += run_interval
         today = datetime.fromtimestamp(clock[0], timezone.utc).date().isoformat()
@@ -667,7 +684,7 @@ def test_only_a_matching_head_keeps_a_frontier_across_daily_runs(tmp_path, head_
         run.finish("engineer", EnumerationOutcome.INTERRUPTED, [])
         run.publish()
 
-    hint = progress().hint("engineer", replay=True)
+    hint = progress().hint("engineer")
     assert hint.next_position == expected
     assert hint.overlap == max(0, expected - 1)
 
@@ -684,15 +701,253 @@ def test_expired_offsets_keep_their_turn_in_an_active_source(tmp_path):
     for term in terms:
         initial.observe(term, 0, 10, [term], 30)
         initial.finish(term, EnumerationOutcome.INTERRUPTED, [])
+    initial.page_attempted()
     initial.publish()
 
     now += MAX_AGE
     before_expiry = progress()
     for term in terms:
         before_expiry.finish(term, EnumerationOutcome.INTERRUPTED, [])
+    before_expiry.page_attempted()
     before_expiry.publish()
 
     now += 1
     after_expiry = progress()
     assert after_expiry.prioritize(terms) == ["developer", "engineer", "designer"]
-    assert all(after_expiry.hint(term, replay=True) is None for term in terms)
+    assert all(after_expiry.hint(term) is None for term in terms)
+
+
+def test_longest_skipped_heads_keep_priority_past_checkpoint_expiry(tmp_path):
+    now = 1800000000
+    terms = [f"term-{i}" for i in range(10)]
+    source = SourceConfig("Example", "https://example.test", "eightfold_api", None, "every_run")
+    initial = Progress(tmp_path, "test", source, terms, b"", wall=lambda: now)
+    initial.observe(terms[-1], 0, 10, ["old-head"], 30, first_page=True)
+    initial.observe(terms[-1], 10, 20, ["old-boundary"], 30)
+    initial.finish(terms[-1], EnumerationOutcome.INTERRUPTED, [10])
+    initial.publish()
+
+    visited = []
+    for day in range(len(terms)):
+        now += 86400
+        invocation = Progress(tmp_path, "test", source, terms, b"", wall=lambda: now)
+        available, *skipped = invocation.prioritize(terms)
+        visited.append(available)
+        if day == len(terms) - 1:
+            hint = invocation.hint(available)
+            assert hint.next_position == 0
+            assert hint.holes == []
+        invocation.finish(available, EnumerationOutcome.EMPTY, [])
+        for term in skipped:
+            invocation.finish(term, EnumerationOutcome.SKIPPED, [])
+        invocation.publish()
+
+    assert visited == terms
+
+
+@pytest.mark.parametrize(("strategy", "size", "pages", "capacity", "interval", "throttle"), [
+    ("workday-board", 20, 12, 6, 86400, False),
+    ("workday-board", 20, 12, 6, 300, True),
+    ("workday-term", 20, 12, 6, 86400, True),
+    ("workday-term", 20, 12, 6, 300, False),
+    ("eightfold", 10, 9, 3, 300, False),
+    ("microsoft", 10, 12, 6, 86400, False),
+    ("infineon", 10, 10, 4, 86400, True),
+    ("rheinmetall", 1, 12, 6, 86400, False),
+    ("rheinmetall", 1, 12, 6, 300, False),
+])
+def test_middle_changes_are_observed_over_repeated_bounded_traversals(
+    tmp_path, monkeypatch, strategy, size, pages, capacity, interval, throttle,
+):
+    from datetime import date, timedelta
+    from email.message import Message
+    from functools import partial
+    from io import BytesIO
+    from urllib.error import HTTPError
+    from urllib.parse import parse_qs, urlsplit
+
+    from discover import http, runner
+
+    workday = strategy.startswith("workday")
+    term_mode = strategy == "workday-term"
+    numbered = strategy == "rheinmetall"
+    mode, host = {
+        "workday-board": ("workday_api", "example.wd1.myworkdayjobs.com"),
+        "workday-term": ("workday_api", "example.wd1.myworkdayjobs.com"),
+        "microsoft": ("eightfold_api", "apply.careers.microsoft.com"),
+        "infineon": ("infineon_api", "jobs.example.test"),
+        "rheinmetall": ("rheinmetall_html", "jobs.example.test"),
+    }.get(strategy, ("eightfold_api", "jobs.example.test"))
+    source = SourceConfig("Example", f"https://{host}/Example", mode, None, "every_run")
+    terms = ["engineer", "designer", "developer", "analyst", "architect"] if strategy == "workday-board" else ["engineer"]
+    total = size * pages
+    middle = size * (pages - 4)
+    board = [(f"job-{index}", "Other") for index in range(total)]
+    board[0] = ("head", "Engineer current head")
+    board[2 * size] = ("retry", "Engineer behind an empty response")
+    board[-1] = ("tail", "Engineer tail")
+    calls, fresh = [], set()
+    wall, mono = [1800000000.0], [0.0]
+    run_number = 0
+    missing_once = True
+    listing_limit = capacity + term_mode
+    request_duration = 8
+
+    def advance(seconds):
+        wall[0] += seconds
+        mono[0] += seconds
+
+    def transport(request, **kwargs):
+        nonlocal missing_once
+        parts = urlsplit(request.full_url)
+        params = parse_qs(parts.query)
+        probe = False
+        if request.data:
+            data = json.loads(request.data)
+            offset = data["offset"]
+            probe = term_mode and not data["searchText"]
+        elif parts.path.endswith("/search"):
+            offset = int(params["start"][0])
+        elif numbered and "/job/" not in parts.path:
+            offset = int(params.get("page", ["1"])[0]) - 1
+        else:
+            offset = None
+        advance(request_duration)
+        if offset is None:
+            body = '{"jobPostingInfo":{"jobDescription":"<p>Build tools.</p>"}}' if workday else "<p>Build tools.</p>"
+        else:
+            calls.append(offset)
+            if throttle and len(calls) > listing_limit:
+                headers = Message()
+                headers["Retry-After"] = "180"
+                raise HTTPError(request.full_url, 429, "Try later", headers, None)
+            rows = [(f"probe-{index}", "Other") for index in range(size)] if probe else board[offset:offset + size]
+            reported = 1000 if probe else len(board)
+            if missing_once and not probe and offset == 2 * size:
+                # An HTTP success with no cards/jobs before a known end is a real retry hole.
+                rows = []
+                missing_once = False
+            fresh.update(rows)
+            if workday:
+                body = json.dumps({"total": reported if not offset else 0, "jobPostings": [
+                    {"externalPath": f"/job/{key}", "title": title} for key, title in rows
+                ]})
+            elif numbered:
+                cards = ''.join(
+                    '<div class="flex gap-0.5 group">'
+                    f'<a href="/de/job/example/{key}" class="print-avoid-page-break flex-grow pr-8">'
+                    f'<div class="text-sm font-bold md:text-xl mb-2">{title}</div></a></div>' for key, title in rows
+                )
+                body = cards + f'<a class="cursor-pointer inline-flex">{reported}</a>'
+            else:
+                body = json.dumps({"data": {"count": reported, "positions": [
+                    {"id": key, "positionUrl": f"/job/{key}", "name": title} for key, title in rows
+                ]}})
+        reply = BytesIO(body.encode())
+        reply.headers = Message()
+        return reply
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    monkeypatch.setattr(http, "ssl_context", lambda: None)
+    monkeypatch.setattr(http.time, "time", lambda: wall[0])
+    monkeypatch.setattr(http.time, "monotonic", lambda: mono[0])
+    monkeypatch.setattr(http.time, "sleep", advance)
+    monkeypatch.setattr(runner, "Progress", partial(Progress, wall=lambda: wall[0]))
+    budget = listing_limit * request_duration + 2
+
+    def run():
+        nonlocal run_number
+        run_number += 1
+        wall[0] = 1800000000 + run_number * interval
+        mono[0] = 0.0
+        calls.clear()
+        fresh.clear()
+        today = str(date(2027, 1, 15) + timedelta(seconds=run_number * interval))
+        budget_args = [] if throttle else ["--discovery-budget-seconds", str(budget)]
+        assert runner.main(
+            ["--track", "test", "--today", today, "--runtime-dir", str(tmp_path / "state"),
+             "--output", str(tmp_path / "dated.json"), "--latest-output", str(tmp_path / "latest.json"), *budget_args],
+            load_track_config_func=lambda _: ([source], terms, {}), filter_coverage_func=lambda _, coverage: coverage,
+        ) == 0
+        latest = (tmp_path / "latest.json").read_text()
+        assert latest == (tmp_path / "dated.json").read_text()
+        snapshot = json.loads(latest)["sources"][0]
+        observed = {(row["url"].rsplit("/", 1)[-1], row["title"]) for row in snapshot["candidates"]}
+        assert observed <= fresh
+        assert (board[0][0], board[0][1]) in observed
+        assert snapshot["status"] == "partial"
+        assert calls[:1 + term_mode] == [0] * (1 + term_mode)
+        assert len(calls) <= listing_limit + throttle
+        assert all(entry["outcome"] != "exhausted" for entry in snapshot["enumeration"])
+        return observed
+
+    def find(expected, max_runs):
+        found = set()
+        for elapsed in range(1, max_runs + 1):
+            found.update(run() & expected)
+            if found == expected:
+                return elapsed
+        pytest.fail(f"Missing {expected - found} after {max_runs} runs")
+
+    find({("retry", "Engineer behind an empty response")}, pages + 2)
+    find({("tail", "Engineer tail")}, pages + 2)
+    assert not missing_once and calls.count(0) == 1 + term_mode
+    board[middle] = ("replacement", "Engineer new in the middle")
+    first_revisit = find({("replacement", "Engineer new in the middle")}, pages + 2)
+    # Reach the tail again before changing only the title. This rules out
+    # writing the correction while the middle page is still the overlap.
+    find({("tail", "Engineer tail")}, pages + 2)
+    board[middle] = ("replacement", "Engineer corrected title")
+    second_revisit = find({("replacement", "Engineer corrected title")}, pages + 2)
+    assert first_revisit > 1 and second_revisit > 1
+    board.pop(0)
+    board.pop(size + 1)
+    board.insert(0, ("new-head", "Engineer inserted at the beginning"))
+    board[middle], board[middle + 1] = board[middle + 1], board[middle]
+    board[middle + 1] = ("moved", "Engineer moved after removals")
+    changed = run()
+    assert ("new-head", "Engineer inserted at the beginning") in changed
+    assert ("head", "Engineer current head") not in changed
+    find({("moved", "Engineer moved after removals")}, pages + 2)
+
+
+def test_terminal_publication_keeps_real_holes_and_drops_the_old_cursor(tmp_path):
+    source = SourceConfig("Example", "https://example.test", "eightfold_api", None, "every_run")
+
+    def make_progress():
+        return Progress(tmp_path, "test", source, ["engineer"], b"")
+
+    initial = make_progress()
+    initial.observe("engineer", 0, 10, ["head"], 50, first_page=True)
+    initial.observe("engineer", 30, 40, ["before-end"], 50)
+    initial.finish("engineer", EnumerationOutcome.INTERRUPTED, [20])
+    initial.publish()
+
+    interrupted = make_progress()
+    interrupted.observe("engineer", 40, 50, ["end"], 50)
+    interrupted.finish("engineer", EnumerationOutcome.MISSING_PAGE, [], reached_end=True)
+    # Simulate termination before both artifact paths get published.
+    restarted = make_progress()
+    assert restarted.hint("engineer").next_position == 40
+    assert restarted.hint("engineer").holes == [20]
+    restarted.observe("engineer", 40, 50, ["end"], 50)
+    restarted.finish("engineer", EnumerationOutcome.MISSING_PAGE, [], reached_end=True)
+    restarted.publish()
+
+    next_sweep = make_progress()
+    hint = next_sweep.hint("engineer")
+    assert hint.next_position == 0
+    assert not hint.overlap_checked
+    assert hint.holes == [20]
+    next_sweep.observe("engineer", 0, 10, ["new-head"], 50, first_page=True)
+    next_sweep.observe("engineer", 10, 20, ["next"], 50)
+    next_sweep.finish("engineer", EnumerationOutcome.INTERRUPTED, [])
+    next_sweep.publish()
+    resumed = make_progress()
+    hint = resumed.hint("engineer")
+    assert hint.next_position == 20
+    assert hint.holes == [20]
+    resumed.observe("engineer", 20, 30, ["repaired"], 50)
+    resumed.finish("engineer", EnumerationOutcome.INTERRUPTED, [])
+    resumed.publish()
+    assert make_progress().hint("engineer").holes == []

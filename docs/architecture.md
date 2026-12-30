@@ -657,19 +657,22 @@ and match rules. Page records store offsets or page numbers, bounded holes,
 totals and hashes of the boundary and first page. Each source retains at most
 64 queries and 64 holes per query. A paging hint expires after seven days
 without a new accepted frontier or a validated first page that matches its
-saved IDs and total. A resumed offset scan still checks the overlap. An
-expired hint loses its offset and keeps its turn in the search rotation.
+saved IDs and total. A resumed scan checks the overlap and can carry that
+check into the next compatible run when it runs out of budget before the
+successor. Expiry clears the position and its overlap check. While a source
+is active, rotation and the priority of skipped heads survive their offsets.
 Only pages observed in the current invocation contribute to its counts and
 candidates. A continuation can find jobs further down while still leaving
 earlier pages unverified.
-After refreshing search heads, offset scans give unfinished queries a turn
-and can request the next unseen page immediately after validating its overlap.
-Offset scans periodically make a clean attempt through ordinary cadence.
-Clean scans leave the continuation rotation in place and retain the saved
-position if they confirm only an earlier prefix. Eightfold keeps unattempted
-pages visible in snapshot diagnostics and saves retry priorities for pages
-whose requests failed or could not establish coverage. Large boards, repeated
-pages, and jobs moving outside the overlap can still leave gaps.
+After refreshing search heads, direct continuation scans rotate queries and
+give the next unseen page priority over older retry holes. An accepted end
+closes a traversal even if the snapshot is partial. The next ordinary run
+starts another traversal from the head, so changed vacancies in the middle
+can be seen again. Dispatched requests that failed or returned unusable pages
+remain eligible for retry. Pages omitted for budget stay visible in snapshot
+diagnostics. Continued coverage depends on recurring capacity beyond the
+heads and usable responses at each position. Repeated pages, moving results,
+and provider caps can still leave gaps.
 
 Page progress is staged with atomic replacement. Promotion requires publishing
 both the dated and latest discovery snapshots. Following an interruption

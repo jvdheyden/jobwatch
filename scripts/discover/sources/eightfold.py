@@ -337,6 +337,7 @@ class EightfoldSearch:
     visited: dict[int, int] = field(default_factory=dict)
     continued: bool = False
     reached_end: bool = False
+    frontier: int = 0
     outcome: EnumerationOutcome = EnumerationOutcome.SKIPPED
 
 
@@ -445,9 +446,16 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
                             pending.append(search)
                 else:
                     consecutive_throttles = 0
+                    if hint and start == hint.overlap and search.resume_targets:
+                        limitations.append(search.error)
+                        search.start = search.resume_targets.popleft()
+                        continue
                 break
             finally:
-                search.requests += max(1, policy.requests - requests_before)
+                dispatched = policy.requests - requests_before
+                search.requests += max(1, dispatched)
+                if start and progress and dispatched:
+                    progress.page_attempted()
 
             search.error = ""
             search.deferrals_at_offset = 0
@@ -455,14 +463,10 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
             successful_responses += 1
             search.total = max(search.total, reported_total)
             if not positions:
-                prior = progress.hint(term, replay=True) if progress else None
+                prior = progress.hint(term) if progress else None
                 if not start and reported_count is not None and not search.total and not (prior and prior.next_position):
                     search.outcome = EnumerationOutcome.EMPTY
                     search.holes.discard(start)
-                    break
-                if start and search.continued and reported_total and start >= reported_total:
-                    search.reached_end = True
-                    search.outcome = EnumerationOutcome.UNVERIFIED
                     break
                 search.outcome = EnumerationOutcome.UNVERIFIED
                 search.holes.add(start)
@@ -472,6 +476,9 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
                     )
                 else:
                     limitations.append(f"{source.source} search for '{term}' returned an unverified empty page at offset {start}")
+                if hint and start == hint.overlap and search.resume_targets:
+                    search.start = search.resume_targets.popleft()
+                    continue
                 break
             search.visited[start] = start + len(positions)
             previous_term_count = len(search.ids)
@@ -535,14 +542,16 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
                     detail_only.setdefault(key, candidate)
 
             following = start + len(positions)
-            if hint and search.continued and start == hint.overlap and digest(page_ids) != hint.boundary:
+            moved_boundary = hint and start > 0 and start == hint.overlap and digest(page_ids) != hint.boundary
+            if moved_boundary:
                 limitations.append(f"{source.source} search for '{term}' moved at the saved boundary")
                 rewind = max(start - len(positions), 0)
                 if rewind and rewind not in search.visited and search.pages + 1 < page_limit:
-                    # Include the preceding page in this scan, then move beyond the saved boundary.
-                    search.resume_targets.extend((rewind, following))
-                elif not search.resume_targets:
-                    search.resume_targets.append(following)
+                    if len(search.ids) == previous_term_count:
+                        search.resume_targets.appendleft(rewind)
+                    else:
+                        # Keep a usable overlap's successor ahead of the rewind.
+                        search.resume_targets.append(rewind)
             if len(search.ids) == previous_term_count:
                 limitations.append(f"{source.source} search for '{term}' made no progress at offset {start}")
                 search.outcome = EnumerationOutcome.MISSING_PAGE
@@ -553,9 +562,10 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
                 break
             search.pages += 1
             total_pages_scanned += 1
-            if malformed_rows or len(set(page_ids)) < len(page_ids) or (
-                not search.continued and len(search.ids) - previous_term_count < len(page_ids)
-            ):
+            valid_page = not malformed_rows and len(set(page_ids)) == len(page_ids) and (
+                search.continued or len(search.ids) - previous_term_count == len(page_ids)
+            )
+            if not valid_page:
                 search.holes.add(start)
                 if malformed_rows:
                     limitations.append(
@@ -563,33 +573,47 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
                     )
             else:
                 search.holes.discard(start)
+                search.frontier = max(search.frontier, following)
+                if start == 0 and reported_total:
+                    search.holes.intersection_update(offset for offset in search.holes if offset < reported_total)
+                    if hint and hint.next_position >= reported_total:
+                        progress.restart(term)
+                        hint = None
                 if progress:
                     progress.observe(term, start, following, page_ids, search.total or None, first_page=start == 0)
-            if hint and start == 0:
-                upper_bound = search.total or hint.total or MAX_POSITION
-                search.holes.intersection_update(offset for offset in search.holes if offset < upper_bound)
-                search.resume_targets.extend(sorted({
-                    *[offset for offset in hint.holes[:4] if following <= offset < min(upper_bound, hint.next_position)],
-                    *([hint.overlap] if following <= hint.overlap < upper_bound else []),
-                }))
-                search.continued = bool(search.resume_targets and search.resume_targets[-1] > following)
+            if hint and start == 0 and valid_page:
+                upper_bound = search.total or MAX_POSITION
+                forward = [hint.next_position]
+                if not hint.successor_first(page_ids, search.total or None):
+                    forward.insert(0, hint.overlap)
+                holes = [offset for offset in hint.holes if offset < hint.next_position][:4]
+                search.resume_targets.extend(dict.fromkeys(
+                    offset for offset in [*forward, *holes] if following <= offset < upper_bound
+                ))
+                search.continued = bool(search.resume_targets and search.resume_targets[0] > following)
                 if hint.total and search.total and hint.total != search.total:
                     search.continued |= bool(search.resume_targets)
+            if (hint and valid_page and start == hint.overlap and search.resume_targets
+                    and search.resume_targets[0] == hint.next_position):
+                search.resume_targets[0] = following
             if following >= MAX_POSITION:
                 search.outcome = EnumerationOutcome.UNVERIFIED
                 limitations.append(f"Eightfold PCSx search for '{term}' reached the supported offset limit")
                 break
-            # A known total can close a contiguous fresh scan. A jumped scan ends provisionally.
-            if not search.resume_targets and (
-                (search.total and (following >= search.total if search.continued else len(search.ids) >= search.total))
+            # Reaching the end closes a sweep. Current coverage still
+            # depends on the pages accepted in this invocation.
+            extent = following if valid_page or search.continued else len(search.ids)
+            if (
+                (search.total and extent >= search.total)
                 or (len(positions) < INFINEON_RESULTS_PAGE_SIZE and not search.total)
             ):
-                search.reached_end = True
+                search.reached_end = valid_page
                 search.outcome = EnumerationOutcome.EXHAUSTED
-                if search.continued or search.holes or reported_count is None and not search.total:
+                if (search.continued or search.holes or len(search.ids) < search.total
+                        or reported_count is None and not search.total):
                     search.outcome = EnumerationOutcome.UNVERIFIED
                 break
-            search.start = search.resume_targets.popleft() if search.resume_targets else following
+            search.start = search.resume_targets.popleft() if search.resume_targets else max(following, search.frontier)
             while search.start in search.visited:
                 search.start = search.visited[search.start]
             if search.pages >= page_limit:
@@ -600,7 +624,7 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
             # immediately following unseen page the same turn before yielding.
             paired = (
                 hint and start > 0 and start == hint.overlap
-                and start not in search.holes and search.start == hint.next_position
+                and start not in search.holes and search.start == following
             )
             if progress and pending and not paired:
                 search.outcome = EnumerationOutcome.INTERRUPTED
@@ -622,8 +646,7 @@ def _discover_eightfold(source: SourceConfig, terms: list[str], timeout_seconds:
         if len(enumeration) < 64:
             enumeration.append(Enumeration(search.term, outcome, outstanding[:64]))
         if progress:
-            progress.finish(search.term, outcome, sorted(search.holes),
-                            reconcile=search.reached_end and search.continued and not outstanding)
+            progress.finish(search.term, outcome, sorted(search.holes), reached_end=search.reached_end)
 
     if throttle_stop:
         limitations.append(f"{source.source} stopped listing recovery because {throttle_stop}")

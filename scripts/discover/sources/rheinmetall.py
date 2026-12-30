@@ -9,7 +9,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 from discover import helpers, http
 from discover.core import Candidate, Coverage, Enumeration, EnumerationOutcome, SourceConfig
 from discover.registry import SourceAdapter
-from discover.pacing import RequestDeferred
+from discover.pacing import RequestDeferred, policy_context
 from discover.progress import MAX_POSITION, active_progress, digest
 from discover.sources.service_bund import should_keep_service_bund_candidate
 
@@ -59,14 +59,13 @@ def discover_rheinmetall_html(source: SourceConfig, terms: list[str], timeout_se
     limitations: list[str] = []
 
     page_order = range(1, total_pages + 1)
-    if hint:
-        focus = [*hint.holes[:4], hint.overlap, *range(hint.next_position, total_pages + 1)]
-        page_order = list(dict.fromkeys([1, *(n for n in focus if 1 < n <= total_pages), *page_order]))
     accepted: set[int] = set()
     denied = False
     attempted: set[int] = set()
-    for page_num in page_order[:pages_to_scan]:
-        attempted.add(page_num)
+    policy = policy_context.get()
+    for index in range(pages_to_scan):
+        page_num = page_order[index]
+        requests_before = policy.requests if policy else 0
         try:
             html = (
                 first_page_html
@@ -75,10 +74,16 @@ def discover_rheinmetall_html(source: SourceConfig, terms: list[str], timeout_se
             )
         except Exception as exc:
             limitations.append(f"page {page_num}: {exc}")
+            if not isinstance(exc, RequestDeferred) or (policy and policy.requests > requests_before):
+                attempted.add(page_num)
             if isinstance(exc, RequestDeferred) or http.is_denied(exc):
                 denied = True
                 break
             continue
+        finally:
+            if page_num > 1 and progress and policy and policy.requests > requests_before:
+                progress.page_attempted()
+        attempted.add(page_num)
         card_starts = [match.start() for match in RHEINMETALL_CARD_START_RE.finditer(html)]
         result_summaries.append(f"{page_num}:{len(card_starts)}")
         page_ids: list[str] = []
@@ -130,7 +135,17 @@ def discover_rheinmetall_html(source: SourceConfig, terms: list[str], timeout_se
             accepted.add(page_num)
             listing_pages_scanned += 1
             if progress:
+                if page_num == 1 and hint and hint.next_position > total_pages:
+                    progress.restart(key)
+                    hint = None
                 progress.observe(key, page_num, page_num + 1, page_ids, total_pages, first_page=page_num == 1)
+            if page_num == 1 and hint and hint.next_position:
+                forward = [hint.next_position]
+                if not hint.successor_first(page_ids, total_pages):
+                    forward.insert(0, hint.overlap)
+                holes = [page for page in hint.holes if page < hint.next_position][:4]
+                focus = [*forward, *holes, *range(hint.next_position, total_pages + 1)]
+                page_order = list(dict.fromkeys([1, *(n for n in focus if 1 < n <= total_pages), *page_order]))
         if hint and page_num == hint.overlap and digest(page_ids) != hint.boundary:
             limitations.append(f"Rheinmetall IDs moved at page {page_num}")
         raw_urls.update(unique_ids)
@@ -142,9 +157,8 @@ def discover_rheinmetall_html(source: SourceConfig, terms: list[str], timeout_se
                EnumerationOutcome.MISSING_PAGE if gaps else
                EnumerationOutcome.UNVERIFIED if limitations else EnumerationOutcome.EXHAUSTED)
     if progress:
-        holes = [page for page in gaps if page in attempted or page in (hint.holes if hint else ())]
-        reconcile = bool(hint and total_pages in accepted and not holes)
-        progress.finish(key, outcome, holes, reconcile=reconcile)
+        holes = [page for page in gaps if page in attempted]
+        progress.finish(key, outcome, holes, reached_end=total_pages in accepted)
 
     return Coverage(
         source=source.source,
