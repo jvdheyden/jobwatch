@@ -63,9 +63,16 @@ def discover_smartrecruiters_api(source: SourceConfig, terms: list[str], timeout
     postings: list[dict] = []
     reported_total = 0
     pages_scanned = 0
+    limitations: list[str] = []
 
     for page in range(MAX_PAGES):
-        payload = http.fetch_json(f"{endpoint}?limit={PAGE_SIZE}&offset={page * PAGE_SIZE}", timeout_seconds)
+        try:
+            payload = http.fetch_json(f"{endpoint}?limit={PAGE_SIZE}&offset={page * PAGE_SIZE}", timeout_seconds)
+        except Exception as exc:
+            if not pages_scanned or not http.is_suspended(exc):
+                raise
+            limitations.append(f"SmartRecruiters postings page {page + 1} was suspended: {exc}")
+            break
         pages_scanned += 1
         # A legitimate empty board still carries `content: []` and `totalFound: 0`;
         # a page without both is an unexpected response, not an empty board.
@@ -134,13 +141,9 @@ def discover_smartrecruiters_api(source: SourceConfig, terms: list[str], timeout
             ),
         )
 
-    limitations: list[str] = []
-    status = "complete"
     if missing_id:
-        status = "partial"
         limitations.append(f"{missing_id} matching SmartRecruiters posting(s) had no posting id and were skipped.")
     if reported_total > len(postings):
-        status = "partial"
         limitations.append(
             f"SmartRecruiters reported {reported_total} postings but {len(postings)} were enumerated "
             f"within {pages_scanned} page(s) of {PAGE_SIZE}."
@@ -153,7 +156,7 @@ def discover_smartrecruiters_api(source: SourceConfig, terms: list[str], timeout
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status=status,
+        status="partial" if limitations else "complete",
         listing_pages_scanned=pages_scanned,
         search_terms_tried=terms,
         result_pages_scanned=f"api_pages={pages_scanned}",

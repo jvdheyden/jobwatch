@@ -256,10 +256,11 @@ keeps per-offset retries in the transport. Workday owns listing POST retries
 and uses the shared policy for waits. Generic stages allow ten
 seconds of cooldown waiting. Eightfold listings can spend 30 seconds, and
 Workday listings retain the 120-second allowance with a ceiling of 1,000
-physical listing requests per source attempt. When pacing suspends an API
-listing, accepted matches stay available with partial coverage. Enumeration
-starts from the first page on each run. Playwright navigation uses its
-existing browser transport.
+physical listing requests per source attempt. When pacing suspends a listing
+request or a request needed to match jobs, adapters report partial coverage
+and retain accepted matches. Optional enrichment reports its own limitations.
+Enumeration starts from the first page on each run. Playwright navigation
+uses its existing browser transport.
 
 To roll back, stop active runs and revert the pacing change. Earlier code
 ignores the origin timing directory. Retain active cooldown files until

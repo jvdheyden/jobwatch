@@ -104,10 +104,14 @@ def extract_personio_jobs_from_xml(xml_text: str, base_url: str) -> list[dict[st
     return jobs
 
 
-def _fetch_personio_xml_jobs(base_url: str, timeout_seconds: int) -> list[dict[str, Any]] | None:
+def _fetch_personio_xml_jobs(
+    base_url: str, timeout_seconds: int, *, raise_on_suspension: bool = False,
+) -> list[dict[str, Any]] | None:
     try:
         xml_text = http.fetch_text(_personio_xml_feed_url(base_url), timeout_seconds)
-    except Exception:
+    except Exception as exc:
+        if raise_on_suspension and http.is_suspended(exc):
+            raise
         return None
     return extract_personio_jobs_from_xml(xml_text, base_url)
 
@@ -235,8 +239,19 @@ def discover_personio_page(source: SourceConfig, terms: list[str], timeout_secon
                 candidates=[],
             )
 
+    matching_suspended = False
     if xml_jobs is None and jobs:
-        xml_jobs = _fetch_personio_xml_jobs(source.url, timeout_seconds)
+        try:
+            xml_jobs = _fetch_personio_xml_jobs(source.url, timeout_seconds, raise_on_suspension=True)
+        except Exception as exc:
+            if not http.is_suspended(exc):
+                raise
+            limitations.append(f"Personio supplemental XML feed was suspended: {exc}")
+            matching_suspended = any(
+                isinstance(job, dict)
+                and not helpers.join_text(job.get("office") or job.get("location") or job.get("locations"))
+                for job in jobs
+            )
 
     xml_jobs_by_id, xml_jobs_by_title = _personio_xml_job_lookup(xml_jobs or [])
 
@@ -305,7 +320,7 @@ def discover_personio_page(source: SourceConfig, terms: list[str], timeout_secon
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="complete",
+        status="partial" if matching_suspended else "complete",
         listing_pages_scanned=1,
         search_terms_tried=terms,
         result_pages_scanned=f"jobs={len(jobs)}",

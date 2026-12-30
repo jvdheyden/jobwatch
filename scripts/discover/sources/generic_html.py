@@ -896,14 +896,15 @@ def discover_knds_jobboard(source: SourceConfig, terms: list[str], timeout_secon
             listing_urls.append(absolute_url)
 
     limitations: list[str] = []
+    listing_suspended = False
     for listing_url in listing_urls[:1]:
         try:
             pages_by_url[listing_url] = http.fetch_text(listing_url, timeout_seconds)
         except Exception as exc:
             limitations.append(f"KNDS listing page fetch failed for {listing_url}: {exc}")
+            listing_suspended = http.is_suspended(exc)
 
     api_queries_scanned = 0
-    api_suspended = False
     raw_urls: set[str] = set()
     candidates_by_url: dict[str, Candidate] = {}
     for page_url, html in pages_by_url.items():
@@ -938,7 +939,7 @@ def discover_knds_jobboard(source: SourceConfig, terms: list[str], timeout_secon
             except Exception as exc:
                 limitations.append(f"KNDS API search failed for {term}: {exc}")
                 if http.is_suspended(exc):
-                    api_suspended = True
+                    listing_suspended = True
                     break
                 continue
 
@@ -965,7 +966,7 @@ def discover_knds_jobboard(source: SourceConfig, terms: list[str], timeout_secon
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="partial" if api_suspended else "complete",
+        status="partial" if listing_suspended else "complete",
         listing_pages_scanned=len(pages_by_url),
         search_terms_tried=terms,
         result_pages_scanned=(

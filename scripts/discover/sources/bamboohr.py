@@ -194,6 +194,7 @@ def discover_bamboohr_jobs(source: SourceConfig, terms: list[str], timeout_secon
     candidates_by_url: dict[str, Candidate] = {}
     direct_job_pages_opened = 0
     limitations: list[str] = []
+    matching_suspended = False
 
     for job in jobs:
         if not isinstance(job, dict):
@@ -214,6 +215,7 @@ def discover_bamboohr_jobs(source: SourceConfig, terms: list[str], timeout_secon
             direct_job_pages_opened += 1
         except Exception as exc:
             limitations.append(f"Could not fetch detail for {share_url}: {type(exc).__name__}: {exc}")
+            matching_suspended |= http.is_suspended(exc)
             detail_payload = None
         if isinstance(detail_payload, dict):
             job_opening = (detail_payload.get("result") or {}).get("jobOpening") if isinstance(detail_payload.get("result"), dict) else None
@@ -260,7 +262,7 @@ def discover_bamboohr_jobs(source: SourceConfig, terms: list[str], timeout_secon
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="complete",
+        status="partial" if matching_suspended else "complete",
         listing_pages_scanned=1,
         search_terms_tried=terms,
         result_pages_scanned="local_filter=1",

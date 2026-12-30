@@ -18,6 +18,7 @@ class SapODataScan:
     declared_total: int
     pages_scanned: int
     stopped_early: bool = False
+    suspended: bool = False
 
 
 def sap_odata_string_literal(value: str) -> str:
@@ -149,6 +150,8 @@ def fetch_sap_odata_all(
     timeout_seconds: int,
     text_fetcher: TextFetcher,
     json_fetcher: JsonFetcher,
+    *,
+    is_suspended: Callable[[Exception], bool] | None = None,
 ) -> SapODataScan:
     declared_total = fetch_sap_odata_count(
         service_root,
@@ -161,16 +164,21 @@ def fetch_sap_odata_all(
     pages_scanned = 0
     skip = 0
     while len(rows) < declared_total:
-        page_rows = fetch_sap_odata_page(
-            service_root,
-            entity_set,
-            filter_expression,
-            select_fields,
-            page_size,
-            skip,
-            timeout_seconds,
-            json_fetcher,
-        )
+        try:
+            page_rows = fetch_sap_odata_page(
+                service_root,
+                entity_set,
+                filter_expression,
+                select_fields,
+                page_size,
+                skip,
+                timeout_seconds,
+                json_fetcher,
+            )
+        except Exception as exc:
+            if not pages_scanned or is_suspended is None or not is_suspended(exc):
+                raise
+            return SapODataScan(rows, declared_total, pages_scanned, stopped_early=True, suspended=True)
         pages_scanned += 1
         if not page_rows:
             return SapODataScan(rows=rows, declared_total=declared_total, pages_scanned=pages_scanned, stopped_early=True)
