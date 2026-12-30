@@ -26,9 +26,14 @@ def _transport(name):
     if name.startswith(("discover.http.socket.", "discover.http.http.client.")):
         name = name.removeprefix("discover.http.")
     parts = name.split(".")
-    if parts[0] in CLIENTS and len(parts) > 1:
-        return not any(p in {"exceptions", "errors", "URL", "URLTypes", "QueryParams", "Headers"}
-                       or p.endswith(("Error", "Exception")) for p in parts)
+    if (parts[0] in CLIENTS or parts[0] == "<client>") and len(parts) > 1:
+        # These libraries also export URL tools and exception types.
+        return parts[-1] in {
+            "get", "head", "post", "put", "delete", "patch", "options", "request", "urlopen",
+            "stream", "send", "session", "connect", "create_connection", "connection_from_url",
+            "fetch", "open", "new_context", "ws_connect", "proxy_from_url",
+            "Http", "Curl", "WebSocket", "WebSocketApp",
+        } or parts[-1].endswith(("Client", "Session", "Pool", "Manager", "Connection", "Transport"))
     if any(name.startswith(module + ".") and name[len(module) + 1:].split(".")[0] in attrs
            for module, attrs in NETWORK.items()):
         return True
@@ -39,21 +44,17 @@ def _transport(name):
 
 
 def _imports(node, package):
+    """Yield the imported path, local identifier and what that identifier denotes."""
     if isinstance(node, ast.Import):
         for item in node.names:
-            yield item.asname or item.name.split(".")[0], item.name
+            # import http.client binds http, but import http.client as http binds the submodule.
+            root = item.name.split(".")[0]
+            yield item.name, item.asname or root, item.name if item.asname else root
     if isinstance(node, ast.ImportFrom):
         module = resolve_name("." * node.level + (node.module or ""), package)
         for item in node.names:
-            yield item.asname or item.name, f"{module}.{item.name}"
-
-
-def _bindings(node, package):
-    for local, target in _imports(node, package):
-        # "import urllib.parse" also binds urllib.
-        if isinstance(node, ast.Import) and local == target.split(".")[0]:
-            target = local
-        yield local, target
+            path = f"{module}.{item.name}"
+            yield path, item.asname or item.name, path
 
 
 def _name(node, names):
@@ -64,17 +65,27 @@ def _name(node, names):
     return ""
 
 
-def _references(node, names, package):
-    """Keep local imports and simple client aliases within their lexical scope."""
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-        names = names.copy()
+def _bind(node, names, package):
     if isinstance(node, (ast.Import, ast.ImportFrom)):
-        names.update(_bindings(node, package))
+        for _, local, target in _imports(node, package):
+            names[local] = target
     if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, (ast.Name, ast.Attribute)):
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
         for target in targets:
             if isinstance(target, ast.Name):
                 names[target.id] = _name(node.value, names)
+
+
+def _references(node, names, package):
+    """Keep local imports and simple client aliases within their lexical scope."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        names = names.copy()
+    if isinstance(node, ast.arg):
+        # A typed client may be passed around. Flag the request method, not the type.
+        annotation = _name(node.annotation, names)
+        client = annotation.endswith(".APIRequestContext") or _transport(annotation)
+        names[node.arg] = "<client>" if client else f"<local>.{node.arg}"
+    _bind(node, names, package)
     yield node, names
     for field, value in ast.iter_fields(node):
         if field in {"annotation", "returns"}:
@@ -100,12 +111,14 @@ def _violations(scripts):
         path = modules[module]
         package = module if path.stem == "__init__" else module.rpartition(".")[0]
         tree = ast.parse(path.read_text())
-        imports = {local: target for node in tree.body for local, target in _bindings(node, package)}
+        imports = {}
+        for node in tree.body:
+            _bind(node, imports, package)
         trees[module] = tree, package, imports
         for local, target in imports.items():
             aliases[f"{module}.{local}"] = target
         for node in ast.walk(tree):
-            for _, target in _imports(node, package):
+            for target, _, _ in _imports(node, package):
                 while target:
                     if target in modules:
                         pending.add(target)
@@ -152,6 +165,10 @@ def test_discovery_uses_shared_http(repo_root):
 
 @pytest.mark.parametrize("snippet", [
     "import urllib.request as web; web.urlopen(url)",
+    "import urllib.request as urllib; urllib.urlopen(url)",
+    "import http.client as http; http.HTTPSConnection(host)",
+    "from playwright.sync_api import APIRequestContext as API\ndef load(ctx: API): return ctx.get(url)",
+    "from helper import client; client.urlopen(url)",
     "import urllib.request; urllib.request.urlretrieve(url)",
     "from urllib import request as r; r.build_opener().open(url)",
     "from urllib.request import urlopen as read; fetch = read; fetch(url)",
@@ -181,6 +198,8 @@ def test_transport_bypass_is_rejected(tmp_path, snippet):
     (tmp_path / "discover/browser.py").write_text(snippet)
     helper = ("from urllib.request import urlopen as fetch" if "fetch as read" in snippet
               else "def download(url):\n    import requests\n    return requests.get(url)")
+    if "from helper import client" in snippet:
+        helper = "import urllib.request\nclient = urllib.request"
     if "nested.network" in snippet:
         (tmp_path / "nested").mkdir()
         (tmp_path / "nested/network.py").write_text("import httpx; load = httpx.get")
@@ -196,9 +215,19 @@ from urllib.error import HTTPError
 import http.client as client
 from discover import http
 from playwright.sync_api import sync_playwright
+import requests
 from requests.exceptions import HTTPError as RequestError
+from httpx import Client, ReadTimeout
+from urllib3.util import parse_url
 def record(requests):
     requests.append("GET")
+def inspect_headers(session: Client):
+    return session.headers
+try:
+    parse_url(url)
+    requests.utils.urlparse(url)
+except (requests.Timeout, ReadTimeout, RequestError):
+    pass
 def lookup(response: client.HTTPResponse) -> client.HTTPConnection | None:
     try:
         page.goto(urls.urljoin(base, path))

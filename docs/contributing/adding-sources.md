@@ -173,6 +173,7 @@ mode, including DOM providers.
 | `listing` | A board, feed or first search, with expected vacancies |
 | `setup` | A prerequisite such as a catalog ID lookup before jobs are knowable |
 | `page` | Another listing page with a different vacancy and an earlier match to retain |
+| `fallback` | An alternative listing after a failed prerequisite that only gives partial coverage. Also supply a complete primary example. |
 | `cursor` | A continuation before vacancies are available, such as another Notion page chunk |
 | `search`, `section` | A different term or independently requested part of a listing |
 | `identity` | A lookup needed for a distinct job URL alongside a known identity |

@@ -17,7 +17,7 @@
   ],
   "empty_status": "partial",
   "transport": "http",
-  "pacing": ["setup", "listing", "page", "detail", "section"],
+  "pacing": ["setup", "listing", "page", "detail", "section", "fallback"],
   "capabilities": {
     "pagination": {
       "tests": [
@@ -29,7 +29,7 @@
       "tests": [
         "integration/test_discover_public_service_sources.py"
       ],
-      "note": "Provider-specific role content or enrichment; common fallback is tested in unit/test_enrich_candidate_descriptions.py."
+      "note": "OData and public profile details. The profile catalog only provides partial coverage when OData fails."
     },
     "browser": {
       "tests": [],
