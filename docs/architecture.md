@@ -659,7 +659,8 @@ totals and hashes of boundary IDs. Each source retains at most 64 queries and
 the current invocation contribute to its counts and candidates. A continuation
 can find jobs further down while still leaving earlier pages unverified.
 Offset scans periodically make a clean attempt through ordinary cadence. A
-board that remains too large, a page that keeps repeating, and jobs that move
+bounded reconciliation that confirms only an earlier prefix retains the
+previous continuation point. Large boards, repeated pages, and jobs moving
 outside the overlap can still leave gaps.
 
 Page progress is staged with atomic replacement. Promotion requires publishing

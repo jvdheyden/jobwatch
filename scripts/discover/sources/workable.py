@@ -44,7 +44,7 @@ def discover_workable_api(source: SourceConfig, terms: list[str], timeout_second
     # still present after the last page, so stop on the reported total, on a
     # page that adds nothing new, or at the page cap.
     while pages_scanned < MAX_PAGES:
-        response = http.post_json(endpoint, payload, timeout_seconds, headers=headers)
+        response = http.post_json(endpoint, payload, timeout_seconds, headers=headers, read_only=True)
         pages_scanned += 1
         # An empty board still returns `results: []` and `total: 0`; a page
         # without both is an unexpected response, not an empty board.

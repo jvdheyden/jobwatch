@@ -1,6 +1,6 @@
 """Listing recovery through the real HTTP helper, without live requests."""
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from email.message import Message
 from email.utils import format_datetime
@@ -28,11 +28,18 @@ def install_transport(monkeypatch, response_for):
     calls = []
 
     def urlopen(request, **kwargs):
-        query = parse_qs(urlparse(request.full_url).query)
+        url = urlparse(request.full_url)
+        if url.path.startswith("/careers/job/"):
+            response = BytesIO(b"<h2>Responsibilities</h2><p>Design and test engineering systems.</p>")
+            response.headers = Message()
+            return response
+        query = parse_qs(url.query)
         key = (query["query"][0], int(query["start"][0]))
         calls.append(key)
         result = response_for(key, calls.count(key))
         headers = Message()
+        if result == 503:
+            raise HTTPError(request.full_url, 503, "Service unavailable", headers, None)
         if isinstance(result, str):
             if result == "http-date":
                 result = format_datetime(now + timedelta(seconds=sum(waits) + 3), usegmt=True)
@@ -107,3 +114,24 @@ def test_microsoft_bounds_sustained_throttling_and_keeps_cadence_due(monkeypatch
     assert any("offset 1: HTTP 429" in note for note in coverage.limitations)
     assert sum(waits) < 30
     assert complete_source_ids({"sources": [asdict(coverage)]}, {"microsoft"}) == set()
+
+
+@pytest.mark.parametrize("source", [
+    MICROSOFT,
+    replace(MICROSOFT, source="Infineon", url="https://jobs.infineon.com/careers", discovery_mode="infineon_api"),
+], ids=["microsoft", "infineon"])
+def test_adapter_recovers_first_page_after_503(monkeypatch, source):
+    attempt_times = []
+
+    def result(key, attempt):
+        attempt_times.append(sum(waits))
+        return 503 if attempt == 1 else (1, [posting(91, "Security Engineer")])
+
+    calls, waits = install_transport(monkeypatch, result)
+    monkeypatch.setattr("discover.pacing.random.uniform", lambda *args: 1.0)
+    coverage = discover_source(source, ["security engineer"], 5)
+
+    assert calls == [("security engineer", 0)] * 2
+    assert attempt_times == pytest.approx([0, 1.0 if source is MICROSOFT else 0.5])
+    assert [job.posting_id for job in coverage.candidates] == ["91"]
+    assert coverage.enumeration[0].outcome == "exhausted"

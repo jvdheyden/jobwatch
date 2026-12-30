@@ -370,3 +370,116 @@ def test_superseded_invocation_cannot_overwrite_a_newer_snapshot(tmp_path, capsy
     assert "superseded" in capsys.readouterr().err
     for name in ("dated.json", "latest.json"):
         assert json.loads((tmp_path / name).read_text())["sources"][0]["limitations"] == ["newer result"]
+
+
+def test_periodic_reconciliation_does_not_reset_unfinished_frontier(tmp_path):
+    board = list(range(1, 21))
+    for offsets in ([0, 1, 2, 3], [0, 3, 4, 5], [0, 5, 6, 7], [0, 7, 8, 9], [0, 1, 2, 3]):
+        snapshot, requests = run_board(tmp_path, "eightfold", board, cap=4)
+        assert requests == offsets
+        assert snapshot["sources"][0]["status"] == "partial"
+    reconciliation_attempts = 1
+    for _ in range(12):
+        snapshot, requests = run_board(tmp_path, "eightfold", board, cap=4)
+        assert snapshot["sources"][0]["status"] == "partial"
+        assert ids(snapshot) == {str(board[offset]) for offset in requests}
+        if requests == [0, 1, 2, 3]:
+            reconciliation_attempts += 1
+        if "20" in ids(snapshot):
+            break
+    assert "20" in ids(snapshot)
+    assert reconciliation_attempts >= 2
+
+
+def test_read_only_workable_search_retries_a_transient_later_page(monkeypatch):
+    from email.message import Message
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    from discover import http
+    from discover.core import discover_source
+
+    source = SourceConfig("Example", "https://apply.workable.com/example/", "workable_api", None, "every_run")
+    requests = []
+    clock = [1800000000.0]
+
+    def transport(request, **kwargs):
+        token = json.loads(request.data).get("token")
+        requests.append(token)
+        if requests == [None, "second-page"]:
+            raise HTTPError(request.full_url, 503, "Service unavailable", Message(), None)
+        page = {"total": 2, "results": [{"title": "Engineer 2", "shortcode": "2"}]}
+        if token is None:
+            page = {"total": 2, "results": [{"title": "Engineer 1", "shortcode": "1"}], "nextPage": "second-page"}
+        response = BytesIO(json.dumps(page).encode())
+        response.headers = Message()
+        return response
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    monkeypatch.setattr(http.time, "time", lambda: clock[0])
+    monkeypatch.setattr(http.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+
+    coverage = discover_source(source, ["engineer"], 5)
+
+    assert requests == [None, "second-page", "second-page"]
+    assert {candidate.posting_id for candidate in coverage.candidates} == {"1", "2"}
+    assert coverage.status == "complete"
+
+
+def test_workday_reorders_unattempted_terms_after_cooldown_deferral(tmp_path, monkeypatch):
+    from email.message import Message
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    from discover import http, runner
+
+    source = SourceConfig("Example", "https://example.wd1.myworkdayjobs.com/Example", "workday_api", None, "every_run")
+    requests = []
+    clock = [1800000000.0]
+    terms = ["first", "second", "third"]
+
+    def transport(request, **kwargs):
+        headers = Message()
+        if request.data:
+            term = json.loads(request.data)["searchText"]
+            requests.append(term)
+            if term == "first":
+                headers["Retry-After"] = "180"
+                raise HTTPError(request.full_url, 429, "Rate limited", headers, None)
+            if term:
+                page = {"total": 1, "jobPostings": [{"title": term, "externalPath": f"/job/{term}"}]}
+            else:
+                page = {"total": 1000, "jobPostings": [
+                    {"title": "Other", "externalPath": f"/job/other-{n}"} for n in range(20)
+                ]}
+        else:
+            page = {"jobPostingInfo": {"jobDescription": "<p>Build tools.</p>"}}
+        reply = BytesIO(json.dumps(page).encode())
+        reply.headers = headers
+        return reply
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    monkeypatch.setattr(http, "ssl_context", lambda: None)
+    monkeypatch.setattr(http.time, "time", lambda: clock[0])
+    monkeypatch.setattr(http.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+
+    def run():
+        runner.main(
+            ["--track", "test", "--today", "2026-12-30", "--runtime-dir", str(tmp_path / "state"),
+             "--output", str(tmp_path / "dated.json"), "--latest-output", str(tmp_path / "latest.json")],
+            load_track_config_func=lambda _: ([source], terms, {}),
+            filter_coverage_func=lambda _, coverage: coverage,
+        )
+        return json.loads((tmp_path / "latest.json").read_text())["sources"][0]
+
+    first = run()
+    assert requests == ["", "first"]
+    assert first["search_terms_tried"] == ["first"]
+    assert [query["outcome"] for query in first["enumeration"]] == ["interrupted", "skipped", "skipped"]
+
+    requests.clear()
+    clock[0] += 300
+    second = run()
+    assert requests == ["", "second", "third", "first"]
+    assert {candidate["title"] for candidate in second["candidates"]} == {"second", "third"}
+    assert second["status"] == "partial"

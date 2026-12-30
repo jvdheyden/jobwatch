@@ -247,6 +247,7 @@ class WorkdayListing:
     total_missing: bool = False
     error: str = ""
     accepted_offsets: set[int] = field(default_factory=set)
+    head_ids: list[str] = field(default_factory=list)
     boundary_changed: bool = False
 
     @property
@@ -356,10 +357,13 @@ class WorkdayBoardScan:
 
     def _request_page(self, listing: WorkdayListing, offset: int) -> None:
         payload = {"limit": WORKDAY_RESULTS_PAGE_SIZE, "offset": offset, "searchText": listing.query}
+        policy = policy_context.get()
+        requests_before = policy.requests if policy else 0
         try:
             response = self._request(payload)
         except Exception as exc:
-            listing.requested |= not isinstance(exc, (RequestDeferred, RouteDenied))
+            if not isinstance(exc, (RequestDeferred, RouteDenied)) or (policy and policy.requests > requests_before):
+                listing.requested = True
             listing.mark_failed(offset, str(exc) if isinstance(exc, RequestDeferred) else describe_workday_error(exc))
             self._count_failure(exc)
         else:
@@ -455,8 +459,9 @@ class WorkdayBoardScan:
             listing.unusable_in_a_row = 0
             return
         listing.queue_pages_after(offset, total, rows)
-        signature = ",".join(workday_posting_id(posting) for posting in postings)
-        page_ids = {workday_posting_id(posting) for posting in postings}
+        ordered_ids = [workday_posting_id(posting) for posting in postings]
+        signature = ",".join(ordered_ids)
+        page_ids = set(ordered_ids)
         repeated = signature in listing.page_signatures
         nothing_new = not total and rows == WORKDAY_RESULTS_PAGE_SIZE and page_ids <= listing.ids
         if repeated or nothing_new:
@@ -474,12 +479,12 @@ class WorkdayBoardScan:
             rows >= WORKDAY_RESULTS_PAGE_SIZE or offset + rows >= listing.expected
         ):
             listing.accepted_offsets.add(offset)
+            if offset == 0:
+                listing.head_ids = ordered_ids
             if self.progress and (listing.query or offset):
                 self.progress.observe(listing.key, offset, offset + WORKDAY_RESULTS_PAGE_SIZE,
-                                      [workday_posting_id(posting) for posting in postings], listing.expected or None)
-        if hint and offset == hint.overlap and hint.boundary != digest(
-            [workday_posting_id(posting) for posting in postings]
-        ):
+                                      ordered_ids, listing.expected or None)
+        if hint and offset == hint.overlap and hint.boundary != digest(ordered_ids):
             listing.boundary_changed = True
             rewind = offset - WORKDAY_RESULTS_PAGE_SIZE
             if rewind in listing.pending:
@@ -521,7 +526,7 @@ def scan_workday_board(scan: WorkdayBoardScan, terms: list[str]) -> list[Workday
     max_board_pages = min(WORKDAY_MAX_BOARD_PAGES, WORKDAY_BOARD_PAGES_PER_TERM * len(terms))
     list_board = bool(board.ids) and board.total > 0 and board.expected <= max_board_pages * WORKDAY_RESULTS_PAGE_SIZE
     if list_board and scan.progress and 0 in board.accepted_offsets:
-        scan.progress.observe(board.key, 0, WORKDAY_RESULTS_PAGE_SIZE, list(board.ids), board.expected or None)
+        scan.progress.observe(board.key, 0, WORKDAY_RESULTS_PAGE_SIZE, board.head_ids, board.expected or None)
     if not list_board and scan.progress:
         prioritized = scan.progress.prioritize([f"workday-term:{term}" for term in terms])
         terms = [key.removeprefix("workday-term:") for key in prioritized]

@@ -130,7 +130,10 @@ def urlopen(request, *, timeout, context):
     return build_opener(HTTPSHandler(context=context), _NoRedirect()).open(request, timeout=timeout)
 
 
-def _fetch(request: Request, timeout_seconds: int, *, attempts: int, ipv4: bool = False, interval: float = 0.1) -> str:
+def _fetch(
+    request: Request, timeout_seconds: int, *, attempts: int, ipv4: bool = False, interval: float = 0.1,
+    defer_rate_limit: bool = False,
+) -> str:
     policy = policy_context.get() or RequestPolicy()
     if budget_context.get() is None:
         budget = RequestBudget(deadline=policy.monotonic() + 3 * timeout_seconds + 10)
@@ -138,9 +141,10 @@ def _fetch(request: Request, timeout_seconds: int, *, attempts: int, ipv4: bool 
         budget = budget_context.get()
     context = opener = None
     redirects = 0
+    redirect_until = 0.0
     while True:
         url = request.full_url
-        generation, timeout = policy.reserve(url, timeout_seconds, budget, interval)
+        generation, timeout = policy.reserve(url, timeout_seconds, budget, interval, not_before=redirect_until)
         try:
             if context is None:
                 context = ssl_context()
@@ -158,11 +162,10 @@ def _fetch(request: Request, timeout_seconds: int, *, attempts: int, ipv4: bool 
         except Exception as exc:
             if isinstance(exc, HTTPError):
                 exc.close()
+            hint = retry_after_seconds(exc, None, now=policy.wall()) if isinstance(exc, HTTPError) else None
             if is_denied(exc):
-                if isinstance(exc, HTTPError) and exc.code == 429:
-                    hint = retry_after_seconds(exc, None, now=policy.wall())
-                    if hint is not None:
-                        policy.backoff(url, hint)
+                if hint is not None:
+                    policy.backoff(url, hint)
                 policy.deny(url)
                 raise
             if isinstance(exc, HTTPError) and exc.code in {301, 302, 303, 307, 308} and exc.headers and redirects < 5:
@@ -173,6 +176,9 @@ def _fetch(request: Request, timeout_seconds: int, *, attempts: int, ipv4: bool 
                 can_get = request.get_method() == "GET" or exc.code in {301, 302, 303}
                 if safe_scheme and can_get:
                     redirects += 1
+                    if hint is not None:
+                        redirect_until = policy.wall() + hint
+                        policy.backoff(url, hint, increase=False)
                     headers = {"User-Agent": USER_AGENT}
                     if origin_key(target) == origin_key(url):
                         headers = dict(request.header_items())
@@ -181,10 +187,9 @@ def _fetch(request: Request, timeout_seconds: int, *, attempts: int, ipv4: bool 
                     continue
             if not is_retryable(exc):
                 raise
-            hint = retry_after_seconds(exc, None, now=policy.wall()) if isinstance(exc, HTTPError) else None
             policy.backoff(url, hint)
             attempts -= 1
-            if not attempts:
+            if not attempts or defer_rate_limit and isinstance(exc, HTTPError) and exc.code == 429:
                 raise
         else:
             policy.success(url, generation)
@@ -196,7 +201,7 @@ def fetch_text(
     raise_on_rate_limit: bool = False, interval: float = 0.1,
 ) -> str:
     request = Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
-    return _fetch(request, timeout_seconds, attempts=1 if raise_on_rate_limit else 3, interval=interval)
+    return _fetch(request, timeout_seconds, attempts=3, interval=interval, defer_rate_limit=raise_on_rate_limit)
 
 
 def fetch_text_ipv4(url: str, timeout_seconds: int) -> str:
@@ -221,4 +226,5 @@ def post_json(
     request_headers = {"User-Agent": USER_AGENT, "Content-Type": "application/json", "Accept": "application/json"}
     request_headers.update(headers or {})
     request = Request(url, data=json.dumps(payload).encode(), headers=request_headers)
-    return json.loads(_fetch(request, timeout_seconds, attempts=3 if read_only and not raise_on_rate_limit else 1))
+    return json.loads(_fetch(request, timeout_seconds, attempts=3 if read_only else 1,
+                             defer_rate_limit=raise_on_rate_limit))

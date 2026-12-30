@@ -713,7 +713,7 @@ def test_discover_knds_jobboard_uses_native_api_when_jobs_are_not_static(monkeyp
 
     monkeypatch.setattr(discover_http, "fetch_text", fake_fetch_text)
 
-    def fake_post_json(url: str, payload: dict[str, object], timeout_seconds: int, headers: dict[str, str] | None = None):
+    def fake_post_json(url: str, payload: dict[str, object], timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         assert url == "https://production.api.recruiting-solutions.org/search"
         assert headers is not None
         assert headers["customerId"] == "knds-prod"

@@ -1499,3 +1499,38 @@ def test_missing_middle_page_remains_pending_with_successful_details(monkeypatch
     assert coverage.status == "partial"
     assert coverage.direct_job_pages_opened == 1
     assert _titles(coverage) == ["Security Engineer, Platform"]
+
+
+def test_stable_board_head_does_not_report_drift_after_resume(tmp_path, monkeypatch):
+    from discover.sources import workday
+
+    board = FakeBoard(40)
+    monkeypatch.setattr(workday, "WORKDAY_LISTING_REQUEST_LIMIT", 1)
+
+    def transport(request, timeout, context):
+        if request.data:
+            page = board.post(request.full_url, json.loads(request.data), timeout)
+        else:
+            page = DETAIL
+        response = BytesIO(json.dumps(page).encode())
+        response.headers = Message()
+        return response
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    monkeypatch.setattr(http, "ssl_context", lambda: None)
+
+    def run():
+        runner.main(
+            ["--track", "test", "--today", "2026-12-30", "--runtime-dir", str(tmp_path / "state"),
+             "--output", str(tmp_path / "dated.json"), "--latest-output", str(tmp_path / "latest.json")],
+            load_track_config_func=lambda _: ([SOURCE], TERMS, {}),
+            filter_coverage_func=lambda _, coverage: coverage,
+        )
+        return json.loads((tmp_path / "latest.json").read_text())["sources"][0]
+
+    assert run()["status"] == "partial"
+    monkeypatch.setattr(workday, "WORKDAY_LISTING_REQUEST_LIMIT", 4)
+    resumed = run()
+    assert resumed["enumeration"] == [{"query": "", "outcome": "exhausted", "pending": []}]
+    assert resumed["enumerated_jobs"] == 40
+    assert resumed["status"] == "complete"

@@ -18,6 +18,7 @@ MAX_QUERIES = 64
 MAX_HOLES = 64
 MAX_POSITION = 200_000
 MAX_AGE = 7 * 86400
+CONTINUATION_ROUNDS = 3
 VERSION = 1
 
 active_progress: ContextVar[Progress | None] = ContextVar("discovery_progress", default=None)
@@ -85,6 +86,7 @@ class Progress:
         self.generation = uuid4().hex
         self.previous: dict[str, QueryProgress] = {}
         self.current: dict[str, QueryProgress] = {}
+        self.repaired_holes: dict[str, set[int]] = {}
         self.finished: set[str] = set()
         self.error = ""
         self.started = False
@@ -113,7 +115,7 @@ class Progress:
         self.begin()
         hint = self.previous.get(digest(query))
         # Give mutable boards a clean reconciliation attempt every fourth run.
-        return hint if hint and (replay or hint.rounds < 3) else None
+        return hint if hint and (replay or hint.rounds < CONTINUATION_ROUNDS) else None
 
     def prioritize(self, queries: list[str], *, replay: bool = False) -> list[str]:
         self.begin()
@@ -128,11 +130,13 @@ class Progress:
 
     def observe(self, query: str, position: int, following: int, ids, total: int | None) -> None:
         key = digest(query)
-        previous = self.current.get(key) or self.hint(query)
+        hint = self.hint(query, replay=True)
+        if hint and hint.rounds >= CONTINUATION_ROUNDS and position in hint.holes:
+            self.repaired_holes.setdefault(key, set()).add(position)
+        previous = self.current.get(key) or hint
         if previous and following <= previous.next_position:
             return
-        hint = self.hint(query)
-        rounds = hint.rounds + 1 if hint else 0
+        rounds = hint.rounds + 1 if hint and hint.rounds < CONTINUATION_ROUNDS else 0
         self._save(key, QueryProgress(following, position, digest(list(ids)), total,
                                      EnumerationOutcome.INTERRUPTED, rounds=rounds, observed_at=self.wall()))
 
@@ -148,10 +152,18 @@ class Progress:
             self._save(key, self.previous[key])
             return
         current = self.current.get(key)
-        previous = current or self.hint(query)
-        holes = sorted(set(holes))[:MAX_HOLES]
+        hint = self.previous.get(key)
+        previous = current or hint
+        outstanding = set(holes)
+        reconciliation = hint is not None and hint.rounds >= CONTINUATION_ROUNDS
+        if reconciliation:
+            # A bounded reconciliation may only confirm a prefix. Keep the older continuation
+            # point and any old holes that the clean scan did not actually validate.
+            outstanding.update(set(hint.holes) - self.repaired_holes.get(key, set()))
+        holes = sorted(outstanding)[:MAX_HOLES]
         if previous:
-            progress = replace(previous, outcome=outcome, holes=holes, rounds=previous.rounds + (current is None))
+            rounds = 0 if reconciliation else previous.rounds + (current is None)
+            progress = replace(previous, outcome=outcome, holes=holes, rounds=rounds)
         else:
             progress = QueryProgress(0, 0, "", None, outcome, holes, observed_at=self.wall())
         self._save(key, progress)

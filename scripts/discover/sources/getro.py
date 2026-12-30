@@ -98,6 +98,7 @@ def discover_getro_api(source: SourceConfig, terms: list[str], timeout_seconds: 
             {"hitsPerPage": GETRO_RESULTS_PAGE_SIZE, "page": page_num, "filters": "", "query": ""},
             timeout_seconds,
             headers={"Referer": source.url},
+            read_only=True,
         )
         results = response.get("results", {}) if isinstance(response, dict) else {}
         jobs = results.get("jobs") or []

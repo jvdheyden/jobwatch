@@ -217,7 +217,7 @@ def test_discover_ashby_api_uses_non_user_graphql_payload(monkeypatch):
         cadence_group="every_3_runs",
     )
 
-    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None):
+    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         assert headers == {"Referer": source.url}
         if payload["operationName"] == "ApiJobBoardWithTeams":
             assert url == "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobBoardWithTeams"
@@ -271,7 +271,7 @@ def test_discover_ashby_api_decodes_percent_encoded_board_slug(monkeypatch):
         cadence_group="every_3_runs",
     )
 
-    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None):
+    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         assert headers == {"Referer": source.url}
         if payload["operationName"] == "ApiJobBoardWithTeams":
             assert url == "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobBoardWithTeams"
@@ -653,7 +653,7 @@ def test_discover_workable_api_filters_and_builds_job_urls(monkeypatch):
         cadence_group="every_month",
     )
 
-    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None):
+    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         assert url == "https://apply.workable.com/api/v3/accounts/waking-up-1/jobs"
         assert payload == {"query": ""}
         assert headers == {"Referer": source.url, "X-Requested-With": "XMLHttpRequest"}
@@ -726,7 +726,7 @@ def test_discover_workable_api_follows_next_page_tokens_until_total(monkeypatch)
     }
     payloads: list[object] = []
 
-    def fake_post_json(url: str, payload: dict, timeout_seconds: int, headers: dict[str, str] | None = None):
+    def fake_post_json(url: str, payload: dict, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         del url, timeout_seconds, headers
         payloads.append(payload)
         return pages[payload.get("token")]
@@ -753,7 +753,7 @@ def test_discover_workable_api_stops_when_a_page_repeats(monkeypatch):
     page = {"total": 30, "nextPage": "same", "results": [_workable_job(f"A{i}", f"Engineer {i}") for i in range(10)]}
     calls: list[object] = []
 
-    def fake_post_json(url: str, payload: dict, timeout_seconds: int, headers: dict[str, str] | None = None):
+    def fake_post_json(url: str, payload: dict, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         del url, timeout_seconds, headers
         calls.append(payload)
         return page
@@ -776,7 +776,7 @@ def test_discover_workable_api_raises_on_unexpected_response(monkeypatch):
         last_checked=None,
         cadence_group="every_run",
     )
-    monkeypatch.setattr(discover_http, "post_json", lambda url, payload, timeout_seconds, headers=None: {"error": "x"})
+    monkeypatch.setattr(discover_http, "post_json", lambda url, payload, timeout_seconds, headers=None, **kwargs: {"error": "x"})
 
     with pytest.raises(ValueError, match="results"):
         discover_jobs.discover_workable_api(source, ["product manager"], timeout_seconds=5)
@@ -791,7 +791,7 @@ def test_discover_workable_api_flags_jobs_without_shortcode(monkeypatch):
         cadence_group="every_run",
     )
     page = {"total": 2, "results": [_workable_job("A1", "Product Manager"), _workable_job("", "Senior Product Manager")]}
-    monkeypatch.setattr(discover_http, "post_json", lambda url, payload, timeout_seconds, headers=None: page)
+    monkeypatch.setattr(discover_http, "post_json", lambda url, payload, timeout_seconds, headers=None, **kwargs: page)
 
     coverage = discover_jobs.discover_workable_api(source, ["product manager"], timeout_seconds=5)
 
@@ -864,7 +864,7 @@ def test_discover_getro_api_paginates_collection_results(monkeypatch):
         },
     }
 
-    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None):
+    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         assert url == "https://api.getro.com/api/v2/collections/32465/search/jobs"
         assert headers == {"Referer": source.url}
         assert isinstance(payload, dict)
@@ -1011,7 +1011,7 @@ def test_ibm_title_search_uses_supported_query_and_keeps_later_jobs(monkeypatch)
     }
     reject_offset = None
 
-    def post(url, payload, timeout, headers=None):
+    def post(url, payload, timeout, headers=None, **kwargs):
         assert payload["query"] == {
             "bool": {"must": [{
                 "simple_query_string": {
@@ -1069,7 +1069,7 @@ def test_ibm_research_keeps_evidence_from_a_later_duplicate(monkeypatch):
             },
         }
 
-    def post(url, payload, timeout, headers=None):
+    def post(url, payload, timeout, headers=None, **kwargs):
         offset = payload["from"]
         offsets.append(offset)
         page = [hit(1, "Develop statistical models."), hit(2, "Investigate robotics.")] if offset == 0 else [
@@ -1110,7 +1110,7 @@ def test_discover_ibm_api_filters_ibm_research_generic_noise_and_keeps_canary_de
         cadence_group="every_month",
     )
 
-    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None):
+    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         assert url == ibm_provider.IBM_SEARCH_API_URL
         assert headers == {"Referer": "https://www.ibm.com/"}
         return {
@@ -1514,7 +1514,7 @@ def test_discover_ultipro_jobs_pages_search_results_and_builds_detail_urls(monke
     )
     posted_payloads: list[object] = []
 
-    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None):
+    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         assert url == f"https://recruiting2.ultipro.com/{tenant}/JobBoard/{board}/JobBoardView/LoadSearchResults"
         posted_payloads.append(payload)
         return {
@@ -1902,7 +1902,7 @@ def test_ashby_null_detail_preserves_other_roles_and_explicit_empty_board(monkey
         {"id": "healthy", "title": "Security Architect"},
     ]
 
-    def post(url, payload, timeout, headers=None):
+    def post(url, payload, timeout, headers=None, **kwargs):
         variables = payload["variables"]
         assert variables["organizationHostedJobsPageName"] == "Example Org"
         if payload["operationName"] == "ApiJobBoardWithTeams":
@@ -1941,7 +1941,7 @@ def test_ashby_keeps_usable_graphql_data_alongside_field_errors(monkeypatch, err
         "compensationTierSummary": None,
     }}
 
-    def post(url, payload, timeout, headers=None):
+    def post(url, payload, timeout, headers=None, **kwargs):
         stage = "board" if payload["operationName"] == "ApiJobBoardWithTeams" else "detail"
         response = {"data": board if stage == "board" else detail}
         if stage == error_stage:
@@ -1980,7 +1980,7 @@ def test_discover_ashby_api_enriches_candidates_with_detail_sections(monkeypatch
         "<p>Catalogue of benefits that should not appear in tasks or qualifications.</p>"
     )
 
-    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None):
+    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         if payload["operationName"] == "ApiJobBoardWithTeams":
             return {
                 "data": {
@@ -2038,7 +2038,7 @@ def test_discover_ashby_api_falls_back_to_compensation_summary_when_section_miss
         cadence_group="every_3_runs",
     )
 
-    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None):
+    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         if payload["operationName"] == "ApiJobBoardWithTeams":
             return {
                 "data": {
@@ -2090,7 +2090,7 @@ def test_discover_ashby_api_marks_partial_when_detail_fetch_fails(monkeypatch):
         cadence_group="every_3_runs",
     )
 
-    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None):
+    def fake_post_json(url: str, payload: object, timeout_seconds: int, headers: dict[str, str] | None = None, **kwargs):
         if payload["operationName"] == "ApiJobBoardWithTeams":
             return {
                 "data": {

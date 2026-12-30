@@ -176,3 +176,45 @@ def test_healthy_spacing_has_a_small_fixed_cost(monkeypatch, use_policy):
         http.fetch_json(LISTING, 5)
     assert policy.requests == 10
     assert policy.waited == pytest.approx(0.9, abs=1e-5)
+
+
+@pytest.mark.parametrize("code", [302, 503])
+def test_retry_after_on_redirect_and_challenge_preserves_origin_timing(tmp_path, monkeypatch, use_policy, code):
+    clock = Clock()
+    calls = []
+
+    def transport(request, **kwargs):
+        url = request.full_url
+        calls.append((url, clock.elapsed))
+        if url == LISTING:
+            headers = {"Location": OTHER} if code == 302 else {"Cf-Mitigated": "challenge"}
+            raise error(LISTING, code, **headers, **{"Retry-After": "90"})
+        return reply()
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    use_policy(clock.policy(tmp_path))
+    expected = RequestDeferred if code == 302 else HTTPError
+    with pytest.raises(expected):
+        http.fetch_text(LISTING, 5)
+    assert calls == [(LISTING, 0)]
+    use_policy(clock.policy(tmp_path))
+    with pytest.raises(RequestDeferred):
+        http.fetch_text(DETAIL, 5)
+    http.fetch_text(OTHER, 5)
+    assert calls[-1] == (OTHER, 0)
+
+
+def test_adapter_owned_throttling_still_allows_transport_to_retry_503(monkeypatch, use_policy):
+    clock = Clock()
+    use_policy(clock.policy())
+    requests = []
+
+    def transport(request, **kwargs):
+        requests.append(clock.elapsed)
+        if len(requests) == 1:
+            raise error(LISTING, 503)
+        return reply()
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    assert http.fetch_json(LISTING, 5, raise_on_rate_limit=True) == {"jobs": []}
+    assert requests == [0, 0.5]

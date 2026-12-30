@@ -104,7 +104,9 @@ class RequestPolicy:
                 else:
                     self.origins[origin] = state
 
-    def reserve(self, url: str, timeout: float, budget: RequestBudget, interval: float) -> tuple[int, float]:
+    def reserve(
+        self, url: str, timeout: float, budget: RequestBudget, interval: float, *, not_before: float = 0,
+    ) -> tuple[int, float]:
         origin = origin_key(url)
         if (origin, urlsplit(url).path) in self.denied:
             raise RouteDenied("Request path denied earlier in this run")
@@ -116,7 +118,7 @@ class RequestPolicy:
                 if remaining <= 0:
                     raise RequestDeferred("Request deadline reached")
                 now = self.wall()
-                cooling = max(0, state["until"] - now)
+                cooling = max(0, state["until"] - now, not_before - now)
                 spacing = state["next"] - now
                 delay = max(cooling, spacing if spacing <= 2.000001 else 0)
                 if delay <= 0.000001:
