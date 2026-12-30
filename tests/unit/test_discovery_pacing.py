@@ -1,11 +1,13 @@
+import errno
 import gzip
+import ssl
 from datetime import datetime, timezone
 from email.message import Message
 from email.utils import format_datetime
 from http.client import IncompleteRead
 from io import BytesIO
 from json import JSONDecodeError
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import AbstractHTTPHandler, OpenerDirector
 
 import pytest
@@ -306,6 +308,37 @@ def test_interrupted_json_does_not_repeat_an_unknown_post(monkeypatch, use_polic
     monkeypatch.setattr(http, "urlopen", transport)
     with pytest.raises(JSONDecodeError):
         http.post_json(LISTING, {}, 5)
+    assert policy.requests == 1
+    assert clock.elapsed == 0
+
+
+def test_temporary_socket_route_failure_is_retried(monkeypatch, use_policy):
+    clock = Clock()
+    use_policy(clock.policy())
+    calls = []
+
+    def transport(*args, **kwargs):
+        calls.append(clock.elapsed)
+        if len(calls) == 1:
+            raise URLError(OSError(errno.EHOSTUNREACH, "No route to host"))
+        return reply()
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    assert http.fetch_json(LISTING, 5) == {"jobs": []}
+    assert calls == [0, 0.5]
+
+
+def test_tls_certificate_failure_is_not_retried(monkeypatch, use_policy):
+    clock = Clock()
+    policy = clock.policy()
+    use_policy(policy)
+
+    def transport(*args, **kwargs):
+        raise URLError(ssl.SSLCertVerificationError(ssl.SSL_ERROR_SSL, "Certificate did not verify"))
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    with pytest.raises(URLError, match="Certificate did not verify"):
+        http.fetch_json(LISTING, 5)
     assert policy.requests == 1
     assert clock.elapsed == 0
 

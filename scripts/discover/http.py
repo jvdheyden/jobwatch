@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import gzip
 import http.client
 import json
@@ -116,11 +117,16 @@ def is_retryable(exc: Exception) -> bool:
     if is_denied(exc):
         return False
     if isinstance(exc, HTTPError):
-        return exc.code in {429, 500, 502, 503, 504}
+        return exc.code in {408, 429, 500, 502, 503, 504}
     if isinstance(exc, URLError):
         exc = exc.reason
+    if isinstance(exc, OSError) and exc.errno in {
+        errno.ENETDOWN, errno.ENETRESET, errno.ENETUNREACH, errno.EHOSTUNREACH,
+    }:
+        return True
     return isinstance(exc, (
-        TimeoutError, ConnectionError, http.client.IncompleteRead, socket.gaierror, EOFError, json.JSONDecodeError,
+        TimeoutError, ConnectionError, ssl.SSLEOFError, ssl.SSLZeroReturnError, http.client.IncompleteRead,
+        socket.gaierror, EOFError, json.JSONDecodeError,
     ))
 
 
