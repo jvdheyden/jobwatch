@@ -7,6 +7,7 @@ The fragment selects the route, search term, cursor or POST parameter on the wir
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.error import HTTPError
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,7 @@ class Read:
     jobs: tuple[str, ...] = ()
     post: bool = False
     rule: str = ""  # Searchable only after this supplement succeeds.
+    browser_trigger: HTTPError | None = None
 
 
 @dataclass(frozen=True)
@@ -58,7 +60,8 @@ ashby_html = ashby_api
 
 
 def auswaertiges_amt_json(p, monkeypatch):
-    return [Case([Read("setup", p.html, "/stellenanzeigen"),
+    verification = HTTPError("https://www.auswaertiges-amt.de/.enodia/challenge", 400, "Verification", {}, None)
+    return [Case([Read("setup", p.html, "/stellenanzeigen", browser_trigger=verification),
                   Read("listing", p.data, "/ajax/json-filterlist/", p.jobs)])]
 
 
@@ -162,8 +165,11 @@ def eightfold_api(p, monkeypatch):
         reads.extend(Read("detail", p.html, "/job/" + n) for n in "123")
     cases = [Case(reads, ("cryptography", "security"))]
     if infineon:
-        cases.append(Case([Read("setup", result(1, 1, "Engineer"), "query=cryptography"),
-                           Read("match", p.html, "/job/1", p.jobs)], ("cryptography",)))
+        mixed = result(1, 2, "Cryptography Engineer")
+        mixed["data"]["positions"].append({"id": 2, "name": "Engineer", "positionUrl": "/careers/job/2"})
+        cases.append(Case([Read("listing", mixed, "query=cryptography", p.jobs),
+                           Read("detail", p.html, "/job/1"),
+                           Read("match", p.html, "/job/2", (prefix + "2",))], ("cryptography",)))
     return cases
 
 
@@ -180,8 +186,11 @@ def enbw_phenom(p, monkeypatch):
 
 
 def factorial(p, monkeypatch):
-    listing = '<a href="/job_posting/security-engineer-123">Apply</a>'
-    return [Case([Read("setup", listing), Read("match", p.html, "/job_posting/", p.jobs)])]
+    listing = ('<a href="/job_posting/security-engineer-123">Apply</a>'
+               '<a href="/job_posting/analyst-456">Apply</a>')
+    return [Case([Read("setup", listing), Read("match", p.html, "/security-engineer-123", p.jobs),
+                  Read("match", p.html.replace("Engineer", "Analyst"), "/analyst-456",
+                       ("https://example.factorialhr.com/job_posting/analyst-456",))])]
 
 
 def getro_api(p, monkeypatch):
@@ -213,13 +222,14 @@ def hackernews_whoishiring_api(p, monkeypatch):
 
 
 def html(p, monkeypatch):
-    bwi = "https://www.bwi.de/karriere/stellenangebote/job/42"
+    bwi = "https://www.bwi.de/karriere/stellenangebote/job/"
     return [
         *single(p, monkeypatch),
         Case([Read("listing", '<a href="/careers/security/">Security Engineer</a>', "/careers/",
                    ("https://dualitytech.com/careers/security",))], url="https://dualitytech.com/careers/"),
-        Case([Read("setup", f'<a href="{bwi}">Engineer</a>'),
-              Read("match", "Stellen-ID: 42 Engineer Stellenbeschreibung Security", bwi, (bwi,))],
+        Case([Read("setup", f'<a href="{bwi}42">Engineer</a><a href="{bwi}43">Analyst</a>'),
+              Read("match", "Stellen-ID: 42 Engineer Stellenbeschreibung Security", "/job/42", (bwi + "42",)),
+              Read("match", "Stellen-ID: 43 Analyst Stellenbeschreibung Security", "/job/43", (bwi + "43",))],
              url="https://www.bwi.de/karriere/stellenangebote"),
         Case([Read("listing", '<a href="/career/ai-specialist/">More info</a>', "/careers/",
                    ("https://amododesign.com/career/ai-specialist",)),
@@ -349,13 +359,39 @@ def secunet_jobboard(p, monkeypatch):
     return [Case([Read("listing", p.html, jobs=p.jobs), Read("track", detail, "-j123.html", rule="linux")])]
 
 
+def _solr(curated_url=""):
+    root = "https://service.bund.de/stellenangebote"
+    urls = [f"{root}/stellenangebote-detail/{n}" for n in (1, 2, 3)]
+
+    def card(url):
+        return (f'<h3 class="results-list__title"><a href="{url}">Security Engineer</a></h3>'
+                '<p class="results-list__meta results-list__meta--provider">BSI | Bonn</p>')
+
+    more = '<a class="page-forward" href="?tx_solr%5Bpage%5D=2">Weiter</a>'
+    reads = [Read("listing", card(urls[0]) + more, "tx_solr[q]=security", (urls[0],)),
+             Read("page", card(urls[1]), "tx_solr[page]=2", (urls[1],))]
+    if curated_url:
+        landing = f'<a href="{root}?tx_solr%5Bq%5D=security">Stellenangebote</a>'
+        reads.insert(0, Read("setup", landing, curated_url))
+    else:
+        reads.append(Read("search", card(urls[2]), "tx_solr[q]=privacy", (urls[2],)))
+    detail = '<script type="application/ld+json">{"@type":"JobPosting","description":"Technical advisory."}</script>'
+    reads.extend(Read("detail", detail, url) for url in urls[:2 if curated_url else 3])
+    return Case(reads, ("security", "privacy"), curated_url or root)
+
+
+def service_bund_links(p, monkeypatch):
+    return [*single(p, monkeypatch), _solr(p.url)]
+
+
 def service_bund_search(p, monkeypatch):
     more = '<li class="next"><button name="gtp" value="second"></button></li>'
     urls = [p.jobs[0].replace("/1.html", f"/{n}.html") for n in (1, 2, 3)]
-    return [Case([Read("listing", p.html + more, "security", (urls[0],)),
+    legacy = Case([Read("listing", p.html + more, "security", (urls[0],)),
                   Read("page", p.html.replace("/1.html", "/2.html"), "gtp=second", (urls[1],)),
                   Read("search", p.html.replace("/1.html", "/3.html"), "privacy", (urls[2],)),
-                  *(Read("detail", "Build secure systems.", url) for url in urls)], ("security", "privacy"))]
+                  *(Read("detail", "Build secure systems.", url) for url in urls)], ("security", "privacy"))
+    return [legacy, _solr()]
 
 
 def smartrecruiters_api(p, monkeypatch):

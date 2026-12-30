@@ -16,11 +16,13 @@
   ],
   "empty_status": "complete",
   "transport": "http",
-  "pacing": ["listing"],
+  "pacing": ["listing", "setup", "page", "detail"],
   "capabilities": {
     "pagination": {
-      "tests": [],
-      "note": "Single catalog/feed/page strategy; does not promise multi-page enumeration."
+      "tests": [
+        "contract/test_provider_pacing.py"
+      ],
+      "note": "A curated source can link to paginated Solr results and their posting details."
     },
     "details": {
       "tests": [
