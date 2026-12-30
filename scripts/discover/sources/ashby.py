@@ -206,7 +206,7 @@ def fetch_ashby_job_detail(board_slug: str, job_posting_id: str, source_url: str
         },
         "query": ASHBY_JOB_POSTING_QUERY,
     }
-    response = http.post_json(endpoint, payload, timeout_seconds, headers={"Referer": source_url})
+    response = http.post_json(endpoint, payload, timeout_seconds, headers={"Referer": source_url}, read_only=True)
     data, has_errors = _ashby_data(response)
     posting = data.get("jobPosting")
     if not isinstance(posting, dict):
@@ -222,7 +222,7 @@ def discover_ashby_api(source: SourceConfig, terms: list[str], timeout_seconds: 
         "variables": {"organizationHostedJobsPageName": board_slug},
         "query": ASHBY_JOB_BOARD_QUERY,
     }
-    response = http.post_json(endpoint, payload, timeout_seconds, headers={"Referer": source.url})
+    response = http.post_json(endpoint, payload, timeout_seconds, headers={"Referer": source.url}, read_only=True)
     try:
         data, has_errors = _ashby_data(response)
         job_board = data.get("jobBoard")

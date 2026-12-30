@@ -614,3 +614,79 @@ When an integration lands a working fix, push the branch from your fork and open
 - [`docs/contributing/adding-sources.md`](./contributing/adding-sources.md) — how to add a new discovery source.
 - [`CONTRIBUTING.md`](../CONTRIBUTING.md) — fork-and-PR workflow for code or doc contributions.
 - Per-skill instructions live under `.agents/skills/<skill>/SKILL.md` (canonical) and mirror to `.claude/skills/<skill>/SKILL.md` via `bash scripts/sync_claude_skills.sh`.
+
+## Discovery pacing and continuation
+
+Ordinary track runs pass `artifacts/discovery-state/` under `JOB_AGENT_ROOT` to
+their single discovery process. The existing watchdog remains in force. HTTP
+requests stop taking new work up to two seconds before the watchdog deadline to leave
+time to publish the artifacts. Standalone commands, maintenance probes and
+planning never use this directory unless explicitly given a runtime directory.
+Plan-only and source-list invocations are read-only.
+
+The HTTP transport reserves requests by scheme, hostname and effective port.
+Reservations use a 100 ms baseline, with the existing one-second Microsoft
+listing interval. Throttling increases spacing up to two seconds. Success and
+inactivity reduce it. HTTP 429 and transient errors can cause a wait. Valid
+`Retry-After` seconds and dates take precedence over fallback delays. The
+fallback starts at half a second and doubles up to four seconds, with jitter.
+Listing recovery and the transport each use the same origin clock. A route
+that presents a challenge or denies access is blocked for the rest of the
+HTTP invocation.
+
+The generic HTTP wait allowance is ten seconds. Eightfold listings can spend
+30 seconds waiting for cooldowns. Workday listings retain the 120-second
+cooldown allowance and one 30-second pause per burst. Workday lists at most
+1,000 physical requests per source attempt, including retries. The existing
+Workday cutoff for choosing a whole-board scan is 50 pages or three pages per
+term, whichever is smaller. Eightfold accepts at most ten listing pages per
+query, or 100 for Infineon. Rheinmetall attempts up to 30 numbered pages.
+Meta replays up to 25 pages through Playwright. Browser navigation is outside
+the HTTP reservation policy.
+
+| Adapter | Recovery on the next eligible run |
+| --- | --- |
+| `eightfold_api`, including Microsoft, and `infineon_api` | Refresh the first page, then request known holes and replay the last accepted offset before continuing. |
+| `workday_api` | Resume validated offsets in either the whole-board scan or the per-term scan. Maintain separate progress for the two strategies. |
+| `rheinmetall_html` | Refresh the first SSR page, then request outstanding numbered pages with overlap. An HTML shell without cards is unverified. |
+| Meta under `browser` | Prioritize skipped and interrupted terms, then start each term at page one and replay its actual pager. Report repeated caps and remaining gaps. |
+| Other modes | Use common pacing for requests made through the shared HTTP helpers and scan according to their existing adapter behavior. |
+
+Progress is versioned and scoped by track, source, mode, board, terms, filters
+and match rules. Page records store offsets or page numbers, bounded holes,
+totals and hashes of the boundary and first page. Each source retains at most
+64 queries and 64 holes per query. A paging hint expires after seven days
+without a new accepted frontier or a validated first page that matches its
+saved IDs and total. A resumed scan checks the overlap and can carry that
+check into the next compatible run when it runs out of budget before the
+successor. Expiry clears the position and its overlap check. While a source
+is active, rotation and the priority of skipped heads survive their offsets.
+Only pages observed in the current invocation contribute to its counts and
+candidates. A continuation can find jobs further down while still leaving
+earlier pages unverified.
+After refreshing search heads, direct continuation scans rotate queries and
+give the next unseen page priority over older retry holes. An accepted end
+closes a traversal even if the snapshot is partial. The next ordinary run
+starts another traversal from the head, so changed vacancies in the middle
+can be seen again. Dispatched requests that failed or returned unusable pages
+remain eligible for retry. Pages omitted for budget stay visible in snapshot
+diagnostics. Continued coverage depends on recurring capacity beyond the
+heads and usable responses at each position. Repeated pages, moving results,
+and provider caps can still leave gaps.
+
+Page progress is staged with atomic replacement. Promotion requires publishing
+both the dated and latest discovery snapshots. Following an interruption
+before publication, the next run starts from the last published hints. The
+track publication lock prevents an older invocation from replacing a newer
+snapshot. Per-source generations protect newer checkpoints. Coverage includes an additive
+`enumeration` field for participating adapters. The overall status continues
+to govern cadence updates after successful postprocessing. Snapshot metrics
+`http_requests` and `http_wait_seconds` count shared HTTP traffic, including
+enrichment and retries.
+
+For rollback, stop active runs and revert the pacing and continuation change.
+The previous runner ignores the runtime directory. To reset continuation on
+the new version, move aside `artifacts/discovery-state/progress/` between runs.
+Expired origin files and their lock sidecars can be removed between runs.
+Keep the origin timing directory while server cooldowns are active. Snapshots,
+review history and `source_state.json` are outside the runtime directory.

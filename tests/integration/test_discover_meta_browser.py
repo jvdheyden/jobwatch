@@ -760,3 +760,74 @@ def test_meta_retains_jobs_when_pagination_control_is_unreadable(monkeypatch):
     assert [candidate.url for candidate in coverage.candidates] == [site + card["href"]]
     assert any("could not inspect Show more" in note for note in coverage.limitations)
     assert complete_source_ids({"sources": [asdict(coverage)]}, {"meta"}) == set()
+
+
+def test_meta_replays_clicks_and_reports_a_repeated_page_cap(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from browser_fixtures import install_browser
+    from discover.progress import Progress, active_progress
+
+    selector = 'a[href^="/profile/job_details/"]'
+    source = discover_jobs.SourceConfig("Meta", "https://www.metacareers.com/jobs", "browser", None, "every_run")
+    strategy = browser_source.BROWSER_STRATEGIES["Meta"]
+
+    def attempt(head_id, max_pages):
+        fake = install_browser(monkeypatch, [
+            {selector: [{"href": f"/profile/job_details/{head_id}", "text": "Writer"}],
+             "body": [{"text": "3 Items"}], "button:Show more": [{}]},
+            {selector: [{"href": f"/profile/job_details/{head_id}", "text": "Writer"},
+                        {"href": "/profile/job_details/2", "text": "Designer"}],
+             "body": [{"text": "3 Items"}], "button:Show more": [{}]},
+            {selector: [{"href": f"/profile/job_details/{head_id}", "text": "Writer"},
+                        {"href": "/profile/job_details/2", "text": "Designer"},
+                        {"href": "/profile/job_details/3", "text": "Privacy Engineer"}],
+             "body": [{"text": "3 Items"}], "button:Show more": []},
+            {"body": [{"text": "Responsibilities\nMaintain user data privacy."}]},
+        ])
+        monkeypatch.setitem(browser_source.BROWSER_STRATEGIES, "Meta", replace(strategy, max_pages=max_pages))
+        progress = Progress(tmp_path, "test", source, ["privacy"], b"")
+        token = active_progress.set(progress)
+        try:
+            coverage = browser_source.discover_browser(source, ["privacy"], 1)
+        finally:
+            active_progress.reset(token)
+        progress.publish()
+        return coverage, fake.page.visited
+
+    initial, visits = attempt(1, 2)
+    assert initial.enumerated_jobs == 2
+    assert asdict(initial)["enumeration"] == [{"query": "privacy", "outcome": "interrupted", "pending": [3]}]
+    replayed, repeated_visits = attempt(99, 2)
+    assert replayed.enumerated_jobs == 2
+    assert repeated_visits == visits == [browser_source.meta_search_url(source, "privacy", 1)]
+    assert any("same page cap" in note for note in replayed.limitations)
+    recovered, finished_visits = attempt(99, 3)
+    assert finished_visits == [visits[0], source.url.removesuffix("/jobs") + "/profile/job_details/3"]
+    assert {candidate.title for candidate in recovered.candidates} == {"Privacy Engineer"}
+    assert asdict(recovered)["enumeration"] == [{"query": "privacy", "outcome": "exhausted", "pending": []}], recovered.limitations
+
+
+def test_meta_replays_interrupted_terms_before_other_terms(tmp_path, monkeypatch):
+    from browser_fixtures import install_browser
+    from discover.core import EnumerationOutcome
+    from discover.progress import Progress, active_progress
+
+    source = discover_jobs.SourceConfig("Meta", "https://www.metacareers.com/jobs", "browser", None, "every_run")
+    terms = ["engineer", "tester"]
+    previous = Progress(tmp_path, "test", source, terms, b"")
+    previous.observe("meta-replay:tester", 2, 3, ["one", "two"], 4)
+    previous.finish("meta-replay:tester", EnumerationOutcome.INTERRUPTED, [3])
+    previous.publish()
+
+    browser = install_browser(monkeypatch, [{
+        'a[href^="/profile/job_details/"]': [],
+        "body": [{"text": "0 Items\nThere are currently no open roles matching your search."}],
+    }])
+    token = active_progress.set(Progress(tmp_path, "test", source, terms, b""))
+    try:
+        browser_source.discover_browser(source, terms, 1)
+    finally:
+        active_progress.reset(token)
+
+    assert [parse_qs(urlparse(url).query)["q"] for url in browser.page.visited] == [["tester"], ["engineer"]]

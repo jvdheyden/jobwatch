@@ -106,6 +106,7 @@ def load_notion_page_blocks(
             f"{api_base}/loadPageChunk",
             {"pageId": page_id, "limit": 100, "cursor": cursor, "chunkNumber": chunk_number, "verticalColumns": False},
             timeout_seconds,
+            read_only=True,
         )
         if not isinstance(response, dict) or not isinstance(response.get("recordMap"), dict):
             raise ValueError("Notion loadPageChunk response did not contain a `recordMap`")
@@ -201,6 +202,7 @@ def discover_notion_site(source: SourceConfig, terms: list[str], timeout_seconds
                 },
             },
             timeout_seconds,
+            read_only=True,
         )
         # A valid empty database still returns `blockIds: []`; a response without
         # that list is an unexpected shape and must not read as "no jobs".

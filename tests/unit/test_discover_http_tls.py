@@ -53,7 +53,7 @@ def _capture_urlopen(module, monkeypatch, seen):
 
 
 def _capture_ipv4_opener(monkeypatch, seen):
-    def fake_build_opener(handler):
+    def fake_build_opener(handler, *_):
         seen["context"] = handler._context
         return type("Opener", (), {"open": lambda self, *_args, **_kwargs: _Response()})()
 

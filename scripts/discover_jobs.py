@@ -306,7 +306,6 @@ def main() -> int:
     return runner_main(
         load_track_config_func=load_track_config,
         discover_source_func=discover_source,
-        filter_coverage_func=filter_coverage_for_track,
     )
 
 
