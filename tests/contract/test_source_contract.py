@@ -7,7 +7,8 @@ from urllib.parse import urlparse
 
 import pytest
 
-from discover import core, http
+from discover import core, http, track_filters
+from discover.pacing import RequestDeferred
 from discover.registry import SourceAdapter, load_registry
 from discover.sources import browser as browser_provider
 
@@ -71,6 +72,7 @@ def _install_fixture(monkeypatch: pytest.MonkeyPatch, fixture_dir: Path, stem: s
     if html_path.exists():
         html = html_path.read_text()
         monkeypatch.setattr(http, "fetch_text", lambda url, timeout_seconds, headers=None: html)
+        monkeypatch.setattr(http, "fetch_text_ipv4", lambda url, timeout_seconds: html)
         installed = True
     if json_path.exists():
         payload = json.loads(json_path.read_text())
@@ -250,6 +252,55 @@ def test_provider_transport_failure_is_truthful(mode, _adapter, monkeypatch, err
     assert coverage.matched_jobs == 0
     assert coverage.candidates == []
     assert coverage.limitations
+
+
+@pytest.mark.parametrize("mode", [mode for mode in load_registry() if _contract(mode).get("transport") != "browser"])
+def test_suspension_cannot_silently_remove_fixture_matches(mode, tmp_path, monkeypatch):
+    """Interrupt each HTTP read, including the ones after initial term matching."""
+    contract = _contract(mode)
+    source = _source_for_mode(mode)
+    expected = {job["url"] for job in contract.get("response_expected", contract["expected"])}
+    _install_fixture(monkeypatch, FIXTURES / mode, "response")
+    calls = []
+    limit = None
+
+    def bounded(fetch):
+        def request(url, *args, **kwargs):
+            if len(calls) == limit:
+                raise RequestDeferred("Fixture deadline reached")
+            calls.append(url)
+            return fetch(url, *args, **kwargs)
+        return request
+
+    for name in ("fetch_text", "fetch_text_ipv4", "fetch_json", "post_json"):
+        monkeypatch.setattr(http, name, bounded(getattr(http, name)))
+
+    healthy = core.discover_source(source, contract["terms"], 5)
+    assert calls and healthy.status != "failed"
+    assert {job.url for job in healthy.candidates} == expected
+    # In addition to the manifest identities, check that a rule satisfied by
+    # the full searchable text cannot silently lose a job on a shorter read.
+    if expected:
+        (tmp_path / "demo").mkdir()
+        (tmp_path / "demo" / "match_rules.json").write_text(json.dumps({
+            "schema_version": 1, "track": "demo", "rules": [{
+                "id": "full-evidence", "source_names": [source.source],
+                "keep_if_any_text_term": [track_filters.candidate_searchable_text(c) for c in healthy.candidates],
+            }],
+        }))
+
+    for limit in range(len(calls)):
+        calls.clear()
+        result = core.discover_source(source, contract["terms"], 5)
+        assert len(calls) == limit
+        if result.status == "complete":
+            assert {job.url for job in result.candidates} == expected
+        track_filters.filter_coverage_for_track("demo", result, tmp_path)
+        if result.status == "complete":
+            assert limit > 0
+            assert {job.url for job in result.candidates} == expected
+        else:
+            assert result.status in {"partial", "failed"} and result.limitations
 
 
 @pytest.mark.parametrize(

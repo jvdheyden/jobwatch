@@ -257,8 +257,10 @@ and uses the shared policy for waits. Generic stages allow ten
 seconds of cooldown waiting. Eightfold listings can spend 30 seconds, and
 Workday listings retain the 120-second allowance with a ceiling of 1,000
 physical listing requests per source attempt. When pacing suspends a listing
-request or a request needed to match jobs, adapters report partial coverage
-and retain accepted matches. Optional enrichment reports its own limitations.
+request or a request needed to identify or match jobs, adapters retain
+accepted matches and report incomplete coverage. A fallback that can omit
+searchable information keeps the source partial. For example, Personio XML
+can omit secondary offices and Phenom keyword results can omit board matches.
 Enumeration starts from the first page on each run. Playwright navigation
 uses its existing browser transport.
 
@@ -350,7 +352,15 @@ flowchart LR
 
 The existing optional `tracks/<track>/match_rules.json` hook runs before
 fallback description enrichment and reports deterministic removals through
-coverage limitations. Its source-scoped rules do not replace semantic track
+coverage limitations. A provider detail can supply searchable fields such as
+location or notes even after a listing has matched the retrieval terms. If
+pacing suspends that read, the provider marks the affected candidates in
+memory. A rule that rejects one of them leaves the source partial and due
+for a later check. Candidates that still satisfy the rules remain available
+for review. Passing every applicable rule, or having none, requires no extra
+read. Optional description enrichment reports its own limitations separately.
+
+The source-scoped rules do not replace semantic track
 preferences. `find-jobs` reads those preferences and decides candidate
 admission by evaluating role-family fit, domain fit, and hard constraints as
 separate questions. `rank-jobs` then re-evaluates the surviving candidates and

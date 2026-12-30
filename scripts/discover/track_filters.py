@@ -116,18 +116,30 @@ def filter_coverage_for_track(
     for rule in load_track_match_rules(track, tracks_root):
         if not _rule_applies(rule, coverage):
             continue
-        kept_candidates = [candidate for candidate in coverage.candidates if _candidate_matches_rule(candidate, rule)]
-        removed = len(coverage.candidates) - len(kept_candidates)
-        if removed <= 0:
-            continue
-        # Bounded identity evidence lets explicit quality checks distinguish a
-        # track-rule exclusion from a provider omission without retaining JDs.
+        kept_candidates = []
+        incomplete = 0
         for candidate in coverage.candidates:
-            if not _candidate_matches_rule(candidate, rule) and len(coverage.filter_rejections) < 100:
+            if _candidate_matches_rule(candidate, rule):
+                kept_candidates.append(candidate)
+                continue
+            # Count every uncertain rejection, even beyond the diagnostic sample.
+            if candidate.search_evidence_incomplete:
+                incomplete += 1
+            if len(coverage.filter_rejections) < 100:
                 coverage.filter_rejections.append({"url": candidate.url, "alternate_url": candidate.alternate_url,
                                                    "title": candidate.title, "rule_id": rule["id"]})
+        removed = len(coverage.candidates) - len(kept_candidates)
+        if not removed:
+            continue
         coverage.candidates = kept_candidates
         coverage.matched_jobs = len(kept_candidates)
         limitation = rule["limitation"].format(removed=removed, rule_id=rule["id"])
+        if incomplete:
+            if coverage.status == "complete":
+                coverage.status = "partial"
+            coverage.limitations.append(
+                f"Track rule {rule['id']} excluded {incomplete} candidate(s) with incomplete evidence "
+                "because a provider request was suspended."
+            )
         coverage.limitations = list(dict.fromkeys([*coverage.limitations, limitation]))
     return coverage

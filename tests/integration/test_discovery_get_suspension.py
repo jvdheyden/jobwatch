@@ -1,7 +1,9 @@
 """Keep useful current observations when shared HTTP pacing suspends discovery."""
 
 import json
+import sys
 from email.message import Message
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError
@@ -9,7 +11,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from discover import http
+import candidate_reviews
+import update_source_state
+from discover import http, runner
 from discover.core import SourceConfig, discover_source
 from discover.pacing import request_budget
 from update_source_state import complete_source_ids
@@ -317,3 +321,218 @@ def test_personio_preserves_distinct_job_identities_when_xml_is_suspended(monkey
     if status == "partial":
         assert_incomplete(coverage)
         assert any("without a job URL" in limitation for limitation in coverage.limitations)
+
+
+def monthly_board(tmp_path, monkeypatch, mode, transport, *, term="security", keep=None, url=None):
+    """Run discovery and commit cadence in an isolated track, one day at a time."""
+    track = tmp_path / "tracks" / "fixture"
+    track.mkdir(parents=True)
+    (track / "sources.json").write_text(json.dumps({
+        "schema_version": 1, "track": "fixture", "track_terms": [term],
+        "sources": [{"id": "board", "name": "Example", "url": url or fixture_source(mode).url,
+                     "cadence_group": "every_month", "discovery_mode": mode}],
+    }))
+    if keep:
+        (track / "match_rules.json").write_text(json.dumps({
+            "schema_version": 1, "track": "fixture", "rules": [
+                {"id": "sector", "source_ids": ["board"], "keep_if_any_text_term": [keep]},
+            ],
+        }))
+    elapsed = 0.0
+    calls = []
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def dispatch(request, **_):
+        calls.append(request.full_url)
+        return transport(request.full_url)
+
+    monkeypatch.setattr(http, "urlopen", dispatch)
+    monkeypatch.setattr(http.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(http.time, "time", lambda: 1800000000 + elapsed)
+    monkeypatch.setattr(http.time, "sleep", advance)
+    monkeypatch.setattr(update_source_state, "ROOT", tmp_path)
+    output = tmp_path / "snapshot.json"
+
+    def run(day, budget=20):
+        advance(86400)
+        calls.clear()
+        today = f"2026-12-{day:02d}"
+        assert runner.main(
+            ["--track", "fixture", "--today", today, "--due-only", "--output", str(output),
+             "--runtime-dir", str(tmp_path / "state"), "--discovery-budget-seconds", str(budget)],
+            load_track_config_func=partial(runner.load_track_config, root=tmp_path),
+            filter_coverage_func=partial(runner.filter_coverage_for_track, tracks_root=track.parent),
+        ) == 0
+        artifact = json.loads(output.read_text())
+        assert artifact["http_requests"] == len(calls)
+        monkeypatch.setattr(sys, "argv", ["update_source_state.py", "--track", "fixture",
+                                          "--date", today, "--artifact", str(output)])
+        assert update_source_state.main() == 0
+        return artifact["sources"]
+
+    return run, calls
+
+
+@pytest.mark.parametrize("stop", ["cooldown", "deadline", "denial"])
+@pytest.mark.parametrize(("keep", "retained"), [
+    ("sustainability", []), ("platform", ["42"]), ("security", ["42", "43"]), (None, ["42", "43"]),
+])
+def test_suspended_feed_only_keeps_source_due_for_uncertain_rejections(tmp_path, monkeypatch, stop, keep, retained):
+    jobs = [{"id": "42", "name": "Platform Security Engineer"}, {"id": "43", "name": "Security Analyst"}]
+    for job in jobs:
+        job.update(office="Berlin", url=f"https://example.jobs.personio.de/job/{job['id']}")
+    payload = json.dumps({"jobs": jobs})
+    feed = "<workzag-jobs>" + "".join(
+        f"<position><id>{job['id']}</id><name>{job['name']}</name><office>Berlin</office>"
+        "<jobDescriptions><jobDescription><name>Tasks</name><value>Build a sustainability platform.</value>"
+        "</jobDescription></jobDescriptions></position>" for job in jobs
+    ) + "</workzag-jobs>"
+    interrupt = True
+
+    def transport(url):
+        path = urlsplit(url).path
+        if path == "/":
+            return response(f"<script>self.__next_f.push([1,{json.dumps(payload)}])</script>")
+        if path == "/xml":
+            if interrupt and stop == "cooldown":
+                raise throttle(url)
+            if interrupt and stop == "denial":
+                raise HTTPError(url, 403, "Denied", Message(), None)
+            return response(feed)
+        return response("<p>Optional job description</p>")
+
+    run, calls = monthly_board(tmp_path, monkeypatch, "personio_page", transport, keep=keep)
+    first, = run(1, budget=0.05 if stop == "deadline" else 20)
+    expected_paths = ["/"] if stop == "deadline" else ["/", "/xml"]
+    if stop == "denial":  # Only the XML path was denied.
+        expected_paths.extend(f"/job/{i}" for i in retained)
+    assert [urlsplit(url).path for url in calls] == expected_paths
+    assert first["matched_jobs"] == len(retained)
+    assert [row["url"] for row in first["filter_rejections"]] == [job["url"] for job in jobs if job["id"] not in retained]
+    review = candidate_reviews.project_source(first, {}, "criteria", "run")
+    assert [job["posting_id"] for job in review["candidates"]] == retained
+    assert first["status"] == ("partial" if len(retained) < 2 else "complete")
+    interrupt = False
+    if len(retained) < 2:
+        recovered, = run(2)
+        assert recovered["status"] == "complete"
+        assert [job["url"] for job in recovered["candidates"]] == [job["url"] for job in jobs]
+    assert run(3) == []
+    assert calls == []
+
+
+@pytest.mark.parametrize(("term", "keep"), [("munich", None), ("security", "munich")])
+def test_xml_fallback_after_denied_listing_can_omit_secondary_locations(tmp_path, monkeypatch, term, keep):
+    jobs = [{"id": "42", "name": "Security Engineer", "office": "Munich"},
+            {"id": "43", "name": "Security Analyst", "locations": ["Berlin", "Munich"]}]
+    payload = json.dumps({"jobs": jobs})
+    denied = True
+
+    def transport(url):
+        if url.endswith("/xml"):
+            return response("<workzag-jobs><position><id>42</id><name>Security Engineer</name><office>Munich</office>"
+                            "</position><position><id>43</id><name>Security Analyst</name><office>Berlin</office>"
+                            "</position></workzag-jobs>")
+        if url.endswith("/"):
+            if denied:
+                raise HTTPError(url, 403, "Denied", Message(), None)
+            return response(f"<script>self.__next_f.push([1,{json.dumps(payload)}])</script>")
+        return response("<p>Job description</p>")
+
+    run, calls = monthly_board(tmp_path, monkeypatch, "personio_page", transport, term=term, keep=keep)
+    first, = run(1)
+    assert [urlsplit(url).path for url in calls] == ["/", "/xml", "/job/42"]
+    assert [job["posting_id"] for job in first["candidates"]] == ["42"]
+    assert first["status"] == "partial"
+    denied = False
+    recovered, = run(2)
+    assert recovered["status"] == "complete"
+    assert [job["posting_id"] for job in recovered["candidates"]] == ["42", "43"]
+
+
+@pytest.mark.parametrize(("mode", "term", "keep"), [
+    ("lifeatspotify_api", "security", "creator platform"),
+    ("ecb_avature_rss", "security", "frankfurt"),
+    ("html", "specialist", "hardware"),
+    ("secunet_jobboard", "security", "linux"),
+])
+def test_suspended_detail_needed_by_track_rule_recovers_next_day(tmp_path, monkeypatch, mode, term, keep):
+    fixture = FIXTURES / mode
+    expected = json.loads((fixture / "contract.json").read_text())["expected"][0]["url"]
+    board = fixture_source(mode).url
+    if mode == "lifeatspotify_api":
+        payloads = json.loads((fixture / "response.json").read_text())
+        api = "https://api.lifeatspotify.com/wp-json/animal/v1/job"
+        listing, detail = payloads[f"{api}/search"], payloads[f"{api}/single/sec-eng"]
+    elif mode == "html":
+        board = "https://amododesign.com/careers/"
+        expected = "https://amododesign.com/career/ai-specialist"
+        listing = '<a href="/career/ai-specialist/">More info</a>'
+        detail = '<h1>Field Specialist</h1><div class="career-body prose">Build AI hardware.</div>'
+    else:
+        listing = (fixture / "response.html").read_text()
+        if mode == "ecb_avature_rss":
+            detail = ('<p class="paragraph"><span data-map="item-title"><strong>Place of work</strong></span>'
+                      '<span data-map="item-value">Frankfurt</span></p>')
+        else:
+            detail = ('<script type="application/ld+json">{"@type":"JobPosting","title":"Security Engineer",'
+                      '"responsibilities":"Support Linux."}</script>')
+
+    suspended = True
+
+    def transport(url):
+        if url == board or "/feed/" in url or url.endswith("/job/search"):
+            return response(listing)
+        if suspended:
+            raise throttle(url)
+        return response(detail)
+
+    run, calls = monthly_board(tmp_path, monkeypatch, mode, transport, url=board, term=term, keep=keep)
+    first, = run(1)
+    assert len(calls) == 2
+    assert first["candidates"] == []
+    assert [row["url"] for row in first["filter_rejections"]] == [expected]
+    assert first["status"] == "partial"
+    suspended = False
+    # secunet can still dispatch a detail on a different origin with <100 ms left.
+    recovered, = run(2, budget=0.05 if mode == "secunet_jobboard" else 20)
+    assert recovered["status"] == "complete"
+    assert [job["url"] for job in recovered["candidates"]] == [expected]
+    assert run(3) == []
+
+
+def test_keyword_fallback_cannot_certify_a_suspended_phenom_board(tmp_path, monkeypatch):
+    denied = True
+
+    def transport(url):
+        path = urlsplit(url).path
+        query = parse_qs(urlsplit(url).query)
+        if "/job/" in path:
+            return response("<p>Maintain systems.</p>")
+        if path == "/challenge":
+            raise HTTPError(url, 403, "Denied", Message(), None)
+        job = {"jobId": "42", "title": "Security Engineer"}
+        if "from" in query:
+            if denied:
+                headers = Message()
+                headers["Location"] = "/challenge"
+                raise HTTPError(url, 302, "Redirect", headers, None)
+            job = {"jobId": "43", "title": "Analyst", "ml_skills": ["security"]}
+        # The fuzzy keyword search omits the second job.
+        return response("phApp.ddo = " + json.dumps({"eagerLoadRefineSearch": {
+            "totalHits": 1 if "keywords" in query else 2, "data": {"jobs": [job]},
+        }}))
+
+    run, calls = monthly_board(tmp_path, monkeypatch, "phenom_html", transport)
+    first, = run(1)
+    assert len(calls) == 5 and "keywords=security" in calls[3]
+    assert [job["title"] for job in first["candidates"]] == ["Security Engineer"]
+    assert first["status"] == "partial"
+    denied = False
+    recovered, = run(2)
+    assert recovered["status"] == "complete"
+    assert {job["title"] for job in recovered["candidates"]} == {"Security Engineer", "Analyst"}
+    assert run(3) == []

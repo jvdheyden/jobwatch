@@ -23,7 +23,8 @@ Behaviour:
   ``PHENOM_MAX_BOARD_PAGES`` pages (some tenants ignore ``size`` and serve 10 jobs
   per page), one keyword search per term runs as well, up to
   ``PHENOM_MAX_PAGES_PER_TERM`` pages each. Coverage is then complete only when
-  every term search is, and none left out a match the board listing showed.
+  every term search is, none left out a match the board listing showed, and
+  pacing did not suspend the board listing.
 - Pages with ``from=<offset>`` and without ``s=1``, which makes Phenom drop the
   keyword query.
 - Parses the ``phApp.ddo`` / ``eagerLoadRefineSearch`` payload embedded in the
@@ -277,6 +278,7 @@ class PhenomListing:
     total: int | None = None
     pages: int = 0
     problem: str = ""
+    suspended: bool = False
 
     def summary(self, label: str) -> str:
         total = "unknown" if self.total is None else self.total
@@ -517,8 +519,9 @@ def read_phenom_listing(
                 html = http.fetch_text(
                     build_phenom_search_url(matches.source.url, keywords, offset, page_size), timeout_seconds
                 )
-            except Exception:
+            except Exception as exc:
                 listing.problem = "errored"
+                listing.suspended = http.is_suspended(exc)
                 return listing
             page = read_phenom_results_page(html)
             if page is None:
@@ -634,6 +637,9 @@ def discover_phenom_html(source: SourceConfig, terms: list[str], timeout_seconds
 
     listings = [board, *searches]
     limitations = phenom_search_limitations(searches)
+    if board.suspended:
+        # Fuzzy searches can miss a term that is visible on the whole board.
+        limitations.append("Phenom whole-board listing was suspended before all jobs could be checked.")
     openings = matches.openings()
     if searches:
         omitted = openings.missing(board_matches, set().union(*(search.rows for search in searches)))

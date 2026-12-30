@@ -101,11 +101,13 @@ def discover_ecb_avature_rss(source: SourceConfig, terms: list[str], timeout_sec
             continue
 
         fields: dict[str, str] = {}
+        detail_suspended = False
         try:
             detail_html = http.fetch_text(item["url"], timeout_seconds)
             direct_job_pages_opened += 1
             fields = _detail_fields(detail_html)
-        except Exception as exc:  # pragma: no cover - live-site defensive path
+        except Exception as exc:
+            detail_suspended = http.is_suspended(exc)
             limitations.append(f"Could not enrich ECB job detail {item['url']}: {type(exc).__name__}: {exc}")
 
         detail_text = " ".join(fields.values())
@@ -120,6 +122,7 @@ def discover_ecb_avature_rss(source: SourceConfig, terms: list[str], timeout_sec
                 location=fields.get("Place of work", "unknown") or "unknown",
                 matched_terms=matched_terms,
                 notes=_notes_from_fields(fields, item["published"]) or "Enumerated through ECB Avature jobs RSS.",
+                search_evidence_incomplete=detail_suspended,
             ),
         )
 

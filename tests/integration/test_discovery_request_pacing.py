@@ -142,6 +142,8 @@ def test_discovery_deadline_bounds_enrichment_after_a_slow_listing(tmp_path, mon
     assert calls == [(source.url, 4.5)]
     assert artifact["http_requests"] == 1
     assert artifact["sources"][0]["candidates"][0]["url"] == "https://example.test/jobs/1"
+    assert artifact["sources"][0]["status"] == "complete"
+    assert artifact["sources"][0]["limitations"]
 
 
 @pytest.mark.parametrize("mode", ["workable_api", "getro_api", "ultipro_api", "knds_jobboard", "notion_site"])

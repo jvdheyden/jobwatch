@@ -43,6 +43,15 @@ Minimum behavior:
   provenance notes
 - use shared helpers from `discover.helpers` and transport from `discover.http`
 
+When `http.is_suspended(exc)` interrupts enumeration, posting identification
+or provider matching, retain accepted vacancies and report partial coverage.
+A failed first read without usable evidence must never report complete.
+If a supplemental request could add searchable text to an already matched
+posting, set `Candidate.search_evidence_incomplete` on each affected candidate
+when the read is suspended. Track filtering decides whether an exclusion
+leaves coverage partial. Providers that already report partial on that
+failure can keep doing so. Description-only requests need no marker.
+
 The track's `track_terms` and source-specific `search_terms` are retrieval
 vocabulary, not a taxonomy of technical or non-technical roles. Once a
 provider has enumerated a posting and found at least one configured term in its
