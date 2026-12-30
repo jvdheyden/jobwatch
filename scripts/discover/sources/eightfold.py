@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -21,6 +20,7 @@ from urllib.parse import urlencode, urljoin, urlparse
 
 from discover import helpers, http
 from discover.core import Candidate, Coverage, SourceConfig
+from discover.pacing import RequestDeferred, RouteDenied, policy_context, request_budget
 from discover.registry import SourceAdapter
 
 
@@ -332,6 +332,7 @@ class EightfoldSearch:
     deferrals_at_offset: int = 0
 
 
+@request_budget(MICROSOFT_THROTTLE_WAIT_BUDGET)
 def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     candidates_by_url: dict[str, Candidate] = {}
     raw_seen_ids: set[str] = set()
@@ -350,8 +351,7 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
     searches = [EightfoldSearch(term) for term in terms]
     pending = deque(searches)
     attempted_terms: list[str] = []
-    next_request_at = 0.0
-    cooldown_remaining = MICROSOFT_THROTTLE_WAIT_BUDGET
+    policy = policy_context.get()
     consecutive_throttles = 0
     deferrals = 0
     throttle_stop = ""
@@ -359,8 +359,6 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
     while pending and not throttle_stop:
         search = pending.popleft()
         term = search.term
-        if term not in attempted_terms:
-            attempted_terms.append(term)
         while True:
             start = search.start
             query = urlencode(
@@ -373,15 +371,17 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
                 }
             )
             endpoint = f"{base_url}/api/pcsx/search?{query}&"
+            requests_before = policy.requests
             try:
                 if microsoft:
-                    delay = next_request_at - time.monotonic()
-                    if delay > 0:
-                        time.sleep(delay)
-                    next_request_at = time.monotonic() + MICROSOFT_LISTING_INTERVAL
+                    payload = http.fetch_json(endpoint, timeout_seconds, raise_on_rate_limit=True,
+                                              interval=MICROSOFT_LISTING_INTERVAL)
+                elif infineon:
                     payload = http.fetch_json(endpoint, timeout_seconds, raise_on_rate_limit=True)
                 else:
                     payload = http.fetch_json(endpoint, timeout_seconds)
+                if term not in attempted_terms:
+                    attempted_terms.append(term)
                 data = payload.get("data") if isinstance(payload, dict) else None
                 positions = data.get("positions") if isinstance(data, dict) else None
                 if not isinstance(positions, list):
@@ -390,26 +390,27 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
                 if reported_total < 0:
                     raise ValueError("invalid Eightfold result count")
             except Exception as exc:
-                cause = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
-                search.error = f"{term} (offset {start}: {cause})"
-                if microsoft and isinstance(exc, HTTPError) and exc.code == 429:
+                deferred = isinstance(exc, (RequestDeferred, RouteDenied))
+                if not deferred or policy.requests > requests_before:
+                    if term not in attempted_terms:
+                        attempted_terms.append(term)
+                    cause = str(exc) if deferred else type(exc).__name__
+                    if isinstance(exc, HTTPError):
+                        cause = f"HTTP {exc.code}"
+                    search.error = f"{term} (offset {start}: {cause})"
+                if deferred or http.is_denied(exc):
+                    throttle_stop = str(exc)
+                elif (microsoft or infineon) and isinstance(exc, HTTPError) and exc.code == 429:
                     consecutive_throttles += 1
-                    delay = http.retry_after_seconds(exc, 2 ** consecutive_throttles)
                     if consecutive_throttles >= MICROSOFT_MAX_CONSECUTIVE_THROTTLES:
                         throttle_stop = "three consecutive listing requests returned HTTP 429"
-                    elif delay > cooldown_remaining:
-                        throttle_stop = "Retry-After exceeds the remaining Microsoft wait budget"
                     elif deferrals >= MICROSOFT_MAX_DEFERRALS:
-                        throttle_stop = "the Microsoft deferred request budget was exhausted"
-                    else:
-                        if search.deferrals_at_offset < MICROSOFT_MAX_OFFSET_DEFERRALS:
-                            # Keep offset and IDs intact and let the next configured term go first.
-                            search.deferrals_at_offset += 1
-                            deferrals += 1
-                            pending.append(search)
-                        if pending and delay:
-                            cooldown_remaining -= delay
-                            time.sleep(delay)
+                        throttle_stop = "the deferred listing request budget was exhausted"
+                    elif search.deferrals_at_offset < MICROSOFT_MAX_OFFSET_DEFERRALS:
+                        # Keep offset and IDs intact and let the next configured term go first.
+                        search.deferrals_at_offset += 1
+                        deferrals += 1
+                        pending.append(search)
                 else:
                     consecutive_throttles = 0
                 break
@@ -503,10 +504,10 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
                 break
 
     if throttle_stop:
-        limitations.append(f"Microsoft stopped listing recovery because {throttle_stop}")
-        skipped = [search.term for search in pending if search.term not in attempted_terms]
+        limitations.append(f"{source.source} stopped listing recovery because {throttle_stop}")
+        skipped = [search.term for search in searches if search.term not in attempted_terms]
         if skipped:
-            limitations.append("Microsoft terms skipped after throttling: " + ", ".join(skipped))
+            limitations.append(f"{source.source} terms skipped after listing suspension: " + ", ".join(skipped))
 
     errored_terms = [search.error for search in searches if search.error]
     if errored_terms:
@@ -516,14 +517,15 @@ def discover_eightfold_api(source: SourceConfig, terms: list[str], timeout_secon
     if infineon:
         for key, candidate in detail_only.items():
             candidate.notes = f"Enumerated through Eightfold PCSx searches: {', '.join(queries_by_key[key])}"
-        direct_job_pages_opened = enrich_infineon_candidate_details(
-            source,
-            candidates_by_url,
-            terms,
-            timeout_seconds,
-            limitations,
-            detail_only,
-        )
+        with request_budget(10):
+            direct_job_pages_opened = enrich_infineon_candidate_details(
+                source,
+                candidates_by_url,
+                terms,
+                timeout_seconds,
+                limitations,
+                detail_only,
+            )
 
     return Coverage(
         source=source.source,

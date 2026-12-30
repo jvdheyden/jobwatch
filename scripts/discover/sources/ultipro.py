@@ -125,7 +125,7 @@ def discover_ultipro_jobs(source: SourceConfig, terms: list[str], timeout_second
             }
         }
         try:
-            response = http.post_json(search_endpoint, payload, timeout_seconds)
+            response = http.post_json(search_endpoint, payload, timeout_seconds, read_only=True)
             pages_scanned += 1
         except Exception as exc:
             limitations.append(f"LoadSearchResults failed at skip={page_index * ULTIPRO_PAGE_SIZE}: {type(exc).__name__}: {exc}")

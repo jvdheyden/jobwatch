@@ -225,6 +225,45 @@ sequenceDiagram
   Track-->>Sched: exit status
 ```
 
+## Discovery request pacing
+
+Each track run passes `artifacts/discovery-state/` under `JOB_AGENT_ROOT` to
+its discovery process. Shared HTTP requests stop starting up to two seconds
+before the watchdog deadline to leave time for artifact output. Standalone
+discovery uses in-memory timing unless given an explicit runtime directory.
+Planning and source lists leave timing files untouched.
+
+The shared HTTP helpers reserve requests by scheme, hostname and effective
+port. Ordinary requests start at least 100 milliseconds apart, with the
+existing one-second Microsoft listing interval. Throttling increases spacing
+up to two seconds. Success and inactivity reduce it. A valid `Retry-After`
+delay or date takes precedence over fallback delays, which start at half a
+second and double up to four seconds before jitter. Routes that deny access
+or present a challenge are skipped for the rest of that invocation. Valid
+server cooldowns also apply to other routes on the origin.
+
+Origin timing files record cooldowns and spacing under
+`artifacts/discovery-state/origins/`. Track runs for the same origin share
+timing across processes. A long cooldown can defer that origin while other
+hosts continue. Reservations use the remaining monotonic deadline for
+admission and request timeout. Retries and redirect hops count as physical
+requests. Snapshot fields `http_requests` and `http_wait_seconds` report
+shared HTTP traffic and waits, including enrichment.
+
+GET requests and explicitly read-only POSTs can retry transient failures.
+Microsoft and Infineon keep bounded listing recovery for 429 responses while
+the transport handles transient GET errors. Workday owns listing POST
+retries and uses the shared policy for waits. Generic stages allow ten
+seconds of cooldown waiting. Eightfold listings can spend 30 seconds, and
+Workday listings retain the 120-second allowance with a ceiling of 1,000
+physical listing requests per source attempt. Enumeration starts from the
+first page on each run. Playwright navigation uses its existing browser
+transport.
+
+To roll back, stop active runs and revert the pacing change. Earlier code
+ignores the origin timing directory. Retain active cooldown files until
+they expire. Snapshots, review history and cadence state live separately.
+
 ## Track configuration and information flow
 
 Each track `T` has two independent kinds of input: **retrieval configuration** (`sources.json` and optional `match_rules.json`) and **semantic preferences** (`prefs.md` plus the shared profile). Deterministic discovery does not read the CV or preference files; agents use them *after* retrieval.
