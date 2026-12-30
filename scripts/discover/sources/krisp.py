@@ -140,6 +140,7 @@ def discover_krisp_jobs(source: SourceConfig, terms: list[str], timeout_seconds:
     candidates_by_url: dict[str, Candidate] = {}
     direct_job_pages_opened = 0
     limitations: list[str] = []
+    matching_suspended = False
 
     for absolute_url, listing_text in job_link_texts.items():
         clean_title = listing_text or "unknown"
@@ -150,6 +151,7 @@ def discover_krisp_jobs(source: SourceConfig, terms: list[str], timeout_seconds:
             detail_html = http.fetch_text(absolute_url, timeout_seconds)
         except Exception as exc:
             limitations.append(f"Could not fetch detail for {absolute_url}: {type(exc).__name__}")
+            matching_suspended |= http.is_suspended(exc)
             detail_html = ""
         if detail_html:
             direct_job_pages_opened += 1
@@ -181,7 +183,7 @@ def discover_krisp_jobs(source: SourceConfig, terms: list[str], timeout_seconds:
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="complete",
+        status="partial" if matching_suspended else "complete",
         listing_pages_scanned=1,
         search_terms_tried=terms,
         result_pages_scanned="local_filter=1",

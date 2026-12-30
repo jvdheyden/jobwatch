@@ -88,9 +88,17 @@ def discover_hackernews_jobs(source: SourceConfig, terms: list[str], timeout_sec
     enumerated_jobs = 0
     next_url = source.url
     limitations: list[str] = []
+    listing_suspended = False
 
     while next_url and listing_pages_scanned < MAX_BROWSER_PAGES:
-        html = http.fetch_text(next_url, timeout_seconds)
+        try:
+            html = http.fetch_text(next_url, timeout_seconds)
+        except Exception as exc:
+            if not listing_pages_scanned or not http.is_suspended(exc):
+                raise
+            limitations.append(f"Hacker News jobs page {listing_pages_scanned + 1} was suspended: {exc}")
+            listing_suspended = True
+            break
         listing_pages_scanned += 1
         for match in HN_JOB_ROW_RE.finditer(html):
             enumerated_jobs += 1
@@ -116,7 +124,7 @@ def discover_hackernews_jobs(source: SourceConfig, terms: list[str], timeout_sec
         more_match = HN_MORE_LINK_RE.search(html)
         next_url = urljoin(next_url, unescape(more_match.group("href"))) if more_match else ""
 
-    if next_url:
+    if next_url and listing_pages_scanned == MAX_BROWSER_PAGES:
         limitations.append(f"Stopped after max_pages={MAX_BROWSER_PAGES}.")
 
     return Coverage(
@@ -126,7 +134,7 @@ def discover_hackernews_jobs(source: SourceConfig, terms: list[str], timeout_sec
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="complete",
+        status="partial" if listing_suspended else "complete",
         listing_pages_scanned=listing_pages_scanned,
         search_terms_tried=terms,
         result_pages_scanned=f"pages={listing_pages_scanned}",
@@ -178,9 +186,16 @@ def discover_hackernews_whoishiring_api(source: SourceConfig, terms: list[str], 
     story_url = helpers.normalize_url_without_fragment(f"https://news.ycombinator.com/item?id={story_id}")
     candidates_by_url: dict[str, Candidate] = {}
     enumerated_jobs = 0
+    limitations: list[str] = []
 
-    for comment_id in story.get("kids") or []:
-        comment = http.fetch_json(f"https://hacker-news.firebaseio.com/v0/item/{comment_id}.json", timeout_seconds)
+    for index, comment_id in enumerate(story.get("kids") or []):
+        try:
+            comment = http.fetch_json(f"https://hacker-news.firebaseio.com/v0/item/{comment_id}.json", timeout_seconds)
+        except Exception as exc:
+            if not index or not http.is_suspended(exc):
+                raise
+            limitations.append(f"Hacker News hiring comment {comment_id} was suspended: {exc}")
+            break
         if comment.get("dead") or comment.get("deleted") or not comment.get("text"):
             continue
         enumerated_jobs += 1
@@ -225,14 +240,14 @@ def discover_hackernews_whoishiring_api(source: SourceConfig, terms: list[str], 
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="complete",
+        status="partial" if limitations else "complete",
         listing_pages_scanned=1,
         search_terms_tried=terms,
         result_pages_scanned=f"story_id={story_id}; top_level_comments={enumerated_jobs}",
         direct_job_pages_opened=0,
         enumerated_jobs=enumerated_jobs,
         matched_jobs=len(candidates_by_url),
-        limitations=[],
+        limitations=limitations,
         candidates=list(candidates_by_url.values()),
     )
 

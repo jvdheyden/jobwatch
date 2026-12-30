@@ -71,6 +71,7 @@ def discover_enbw_phenom(source: SourceConfig, terms: list[str], timeout_seconds
     result_summaries: list[str] = []
     listing_pages_scanned = 0
     max_pages_per_term = 5
+    listing_suspended = False
 
     for term in terms:
         offset = 0
@@ -79,7 +80,14 @@ def discover_enbw_phenom(source: SourceConfig, terms: list[str], timeout_seconds
         term_ids: set[str] = set()
         term_total: int | None = None
         while term_pages < max_pages_per_term:
-            html = http.fetch_text(build_enbw_search_url(source.url, term, offset), timeout_seconds)
+            try:
+                html = http.fetch_text(build_enbw_search_url(source.url, term, offset), timeout_seconds)
+            except Exception as exc:
+                if not listing_pages_scanned or not http.is_suspended(exc):
+                    raise
+                limitations.append(f"EnBW search for '{term}' at offset {offset} was suspended: {exc}")
+                listing_suspended = True
+                break
             ddo = helpers.extract_json_object_after_marker(html, "phApp.ddo = ")
             if not isinstance(ddo, dict):
                 limitations.append(f"EnBW search payload for '{term}' was not found in the page HTML.")
@@ -145,6 +153,8 @@ def discover_enbw_phenom(source: SourceConfig, terms: list[str], timeout_seconds
         result_summaries.append(f"{term}:{term_pages}p/{term_seen}of{total_label}")
         if term_total is not None and term_seen < term_total:
             limitations.append(f"EnBW search for '{term}' surfaced {term_seen} of {term_total} results")
+        if listing_suspended:
+            break
 
     return Coverage(
         source=source.source,

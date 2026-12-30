@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
 from sap_odata import (
+    SapODataScan,
     fetch_sap_odata_all,
     fetch_sap_odata_entity,
     sap_odata_string_literal,
@@ -440,9 +441,8 @@ def discover_bundeswehr_odata(source: SourceConfig, terms: list[str], timeout_se
         detail_cache[pinst_guid] = detail
         return detail
 
-    for category in BUNDESWEHR_ODATA_OPPORTUNITY_CATEGORIES:
-        filter_expression = bundeswehr_odata_filter_for_category(category)
-        scan = fetch_sap_odata_all(
+    def scan_listing(filter_expression: str) -> SapODataScan:
+        return fetch_sap_odata_all(
             BUNDESWEHR_ODATA_SERVICE_ROOT,
             BUNDESWEHR_ODATA_ENTITY_SET,
             filter_expression,
@@ -451,7 +451,19 @@ def discover_bundeswehr_odata(source: SourceConfig, terms: list[str], timeout_se
             timeout_seconds,
             http.fetch_text,
             http.fetch_json,
+            is_suspended=http.is_suspended,
         )
+
+    categories_suspended = False
+    for category in BUNDESWEHR_ODATA_OPPORTUNITY_CATEGORIES:
+        try:
+            scan = scan_listing(bundeswehr_odata_filter_for_category(category))
+        except Exception as exc:
+            if not category_summaries or not http.is_suspended(exc):
+                raise
+            limitations.append(f"Bundeswehr SAP OData category {category} was suspended: {exc}")
+            categories_suspended = True
+            break
         listing_pages_scanned += scan.pages_scanned
         enumerated_jobs += len(scan.rows)
         category_summaries.append(f"{category}:{scan.pages_scanned}p/{len(scan.rows)}of{scan.declared_total}")
@@ -468,25 +480,22 @@ def discover_bundeswehr_odata(source: SourceConfig, terms: list[str], timeout_se
             if detail:
                 apply_bundeswehr_odata_detail(candidate, detail, terms)
             helpers.merge_candidate(candidates_by_url, candidate)
+        if scan.suspended:
+            categories_suspended = True
+            break
 
-    for term in terms:
+    keyword_terms = [] if categories_suspended else terms
+    for term in keyword_terms:
         try:
-            scan = fetch_sap_odata_all(
-                BUNDESWEHR_ODATA_SERVICE_ROOT,
-                BUNDESWEHR_ODATA_ENTITY_SET,
-                bundeswehr_odata_filter_for_keyword(term),
-                BUNDESWEHR_ODATA_LIST_SELECT,
-                BUNDESWEHR_ODATA_PAGE_SIZE,
-                timeout_seconds,
-                http.fetch_text,
-                http.fetch_json,
-            )
+            scan = scan_listing(bundeswehr_odata_filter_for_keyword(term))
         except Exception as exc:
             keyword_summaries.append(f"{term}:failed")
             limitations.append(
                 f"Bundeswehr SAP OData keyword search for '{term}' failed "
                 f"({type(exc).__name__}: {helpers.truncate_text(str(exc), 160)})."
             )
+            if http.is_suspended(exc):
+                break
             continue
 
         listing_pages_scanned += scan.pages_scanned
@@ -514,6 +523,8 @@ def discover_bundeswehr_odata(source: SourceConfig, terms: list[str], timeout_se
             ):
                 continue
             helpers.merge_candidate(candidates_by_url, candidate)
+        if scan.suspended:
+            break
 
     if detail_failures:
         limitations.append(f"Bundeswehr SAP OData detail enrichment failed for {detail_failures} matched candidate(s).")
