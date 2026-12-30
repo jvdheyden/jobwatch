@@ -239,6 +239,7 @@ def discover_personio_page(source: SourceConfig, terms: list[str], timeout_secon
                 candidates=[],
             )
 
+    feed_suspended = False
     matching_suspended = False
     if xml_jobs is None and jobs:
         try:
@@ -246,6 +247,7 @@ def discover_personio_page(source: SourceConfig, terms: list[str], timeout_secon
         except Exception as exc:
             if not http.is_suspended(exc):
                 raise
+            feed_suspended = True
             limitations.append(f"Personio supplemental XML feed was suspended: {exc}")
             matching_suspended = any(
                 isinstance(job, dict)
@@ -256,6 +258,8 @@ def discover_personio_page(source: SourceConfig, terms: list[str], timeout_secon
     xml_jobs_by_id, xml_jobs_by_title = _personio_xml_job_lookup(xml_jobs or [])
 
     candidates_by_url: dict[str, Candidate] = {}
+    unresolved_matches = 0
+    board_url = helpers.normalize_url_without_fragment(source.url)
     for job in jobs:
         if not isinstance(job, dict):
             continue
@@ -286,20 +290,24 @@ def discover_personio_page(source: SourceConfig, terms: list[str], timeout_secon
         matched_terms = sorted(set(helpers.match_terms(searchable_text, terms)))
         if not matched_terms:
             continue
-        job_url = helpers.normalize_url_without_fragment(
-            helpers.join_text(
-                job.get("url")
-                or job.get("absoluteUrl")
-                or detail_job.get("url")
-                or detail_job.get("absoluteUrl")
-                or source.url
-            )
+        position_id = _personio_job_identity(job)[0]
+        raw_job_url = helpers.join_text(
+            job.get("url")
+            or job.get("absoluteUrl")
+            or detail_job.get("url")
+            or detail_job.get("absoluteUrl")
         )
+        job_url = helpers.normalize_url_without_fragment(raw_job_url) if raw_job_url else ""
+        if feed_suspended and job_url in ("", board_url):
+            if not position_id:
+                unresolved_matches += 1
+                continue
+            job_url = _personio_job_url_from_id(source.url, position_id)
         candidate = Candidate(
             employer=source.source,
             title=title,
-            url=job_url,
-            posting_id=_personio_job_identity(job)[0],
+            url=job_url or board_url,
+            posting_id=position_id,
             source_url=source.url,
             location=location,
             remote=helpers.infer_remote_status(location, searchable_text),
@@ -313,6 +321,9 @@ def discover_personio_page(source: SourceConfig, terms: list[str], timeout_secon
             candidate,
         )
 
+    if unresolved_matches:
+        limitations.append(f"Personio supplemental feed left {unresolved_matches} matching job(s) without a job URL.")
+
     return Coverage(
         source=source.source,
         source_url=source.url,
@@ -320,7 +331,7 @@ def discover_personio_page(source: SourceConfig, terms: list[str], timeout_secon
         cadence_group=source.cadence_group,
         last_checked=source.last_checked,
         due_today=False,
-        status="partial" if matching_suspended else "complete",
+        status="partial" if matching_suspended or unresolved_matches else "complete",
         listing_pages_scanned=1,
         search_terms_tried=terms,
         result_pages_scanned=f"jobs={len(jobs)}",

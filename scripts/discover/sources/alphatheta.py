@@ -47,7 +47,7 @@ def discover_alphatheta_jobs(source: SourceConfig, terms: list[str], timeout_sec
             limitations=["AlphaTheta career page reports no open positions"],
             candidates=[],
         )
-    return discover_html(source, terms, timeout_seconds)
+    return discover_html(source, terms, timeout_seconds, html=html)
 
 
 SOURCE = SourceAdapter(modes=("alphatheta_html",), discover=discover_alphatheta_jobs)
