@@ -238,3 +238,82 @@ def test_bundeswehr_keeps_accepted_odata_rows_on_suspension(monkeypatch, interru
     assert [candidate.title for candidate in coverage.candidates] == expected
     assert coverage.listing_pages_scanned == len(expected)
     assert calls[-1][0] == ("count" if interruption == "category-count" else "page")
+
+
+@pytest.mark.parametrize("stop", ["healthy", "cooldown", "deadline"])
+def test_alphatheta_uses_the_careers_page_from_its_first_request(monkeypatch, stop):
+    source = fixture_source("alphatheta_html")
+    html = (FIXTURES / source.discovery_mode / "response.html").read_text()
+    calls = []
+    elapsed = 0.0
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def transport(request, **_):
+        calls.append(request.full_url)
+        if len(calls) == 2 and stop == "cooldown":
+            raise throttle(request.full_url)
+        return response(html)
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    monkeypatch.setattr(http.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(http.time, "time", lambda: 1800000000 + elapsed)
+    monkeypatch.setattr(http.time, "sleep", advance)
+    with request_budget(deadline=0.05 if stop == "deadline" else 10):
+        coverage = discover_source(source, ["security"], 5)
+
+    assert coverage.status == "complete"
+    assert [job.title for job in coverage.candidates] == ["Security Engineer"]
+    assert calls == [source.url]
+
+
+@pytest.mark.parametrize("stop", ["cooldown", "deadline"])
+@pytest.mark.parametrize(("identity", "status", "paths"), [
+    ("explicit", "complete", ["/job/42", "/job/43"]),
+    ("ids-only", "complete", ["/job/42", "/job/43"]),
+    ("mixed", "partial", ["/job/42"]),
+    ("titles-only", "partial", []),
+])
+def test_personio_preserves_distinct_job_identities_when_xml_is_suspended(monkeypatch, stop, identity, status, paths):
+    source = SourceConfig("Example", "https://example.jobs.personio.de/", "personio_page", None, "every_month",
+                          source_id="board")
+    jobs = [{"name": "Security Engineer", "office": "Berlin"}, {"name": "Security Analyst", "office": "Berlin"}]
+    if identity in {"explicit", "ids-only"}:
+        for number, job in enumerate(jobs, 42):
+            job["id"] = str(number)
+            if identity == "explicit":
+                job["url"] = f"https://example.jobs.personio.de/job/{number}"
+    elif identity == "mixed":
+        jobs[0]["url"] = "https://example.jobs.personio.de/job/42"
+    payload = json.dumps({"jobs": jobs})
+    html = f"<script>self.__next_f.push([1,{json.dumps(payload)}])</script>"
+    calls = []
+    elapsed = 0.0
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def transport(request, **_):
+        path = urlsplit(request.full_url).path
+        calls.append(path)
+        if path == "/xml":
+            raise throttle(request.full_url)
+        return response(html)
+
+    monkeypatch.setattr(http, "urlopen", transport)
+    monkeypatch.setattr(http.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(http.time, "time", lambda: 1800000000 + elapsed)
+    monkeypatch.setattr(http.time, "sleep", advance)
+    with request_budget(deadline=0.05 if stop == "deadline" else 10):
+        coverage = discover_source(source, ["security"], 5)
+
+    assert coverage.status == status
+    assert [urlsplit(job.url).path for job in coverage.candidates] == paths
+    assert coverage.enumerated_jobs == 2
+    assert calls == (["/", "/xml"] if stop == "cooldown" else ["/"])
+    if status == "partial":
+        assert_incomplete(coverage)
+        assert any("without a job URL" in limitation for limitation in coverage.limitations)

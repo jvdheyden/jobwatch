@@ -415,7 +415,7 @@ def discover_bergwaldprojekt(source: SourceConfig, terms: list[str], timeout_sec
     )
 
 
-def discover_html(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
+def discover_html(source: SourceConfig, terms: list[str], timeout_seconds: int, *, html: str | None = None) -> Coverage:
     board = urlparse(source.url)
     if board.hostname in {"bergwaldprojekt.de", "www.bergwaldprojekt.de"} and board.path.rstrip("/") == "/ueber-uns/stellen":
         return discover_bergwaldprojekt(source, terms, timeout_seconds)
@@ -424,8 +424,9 @@ def discover_html(source: SourceConfig, terms: list[str], timeout_seconds: int) 
     if urlparse(source.url).netloc.lower() in {"bwi.de", "www.bwi.de"}:
         return discover_bwi_jobboard(source, terms, timeout_seconds)
     duality_careers = is_duality_careers_source(source.url)
-    fetch_listing = http.fetch_text_ipv4 if duality_careers else http.fetch_text
-    html = fetch_listing(source.url, timeout_seconds)
+    if html is None:
+        fetch_listing = http.fetch_text_ipv4 if duality_careers else http.fetch_text
+        html = fetch_listing(source.url, timeout_seconds)
     board = urlparse(source.url)
     if (
         board.hostname in {"deutschewildtierstiftung.de", "www.deutschewildtierstiftung.de"}
