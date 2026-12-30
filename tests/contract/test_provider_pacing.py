@@ -12,6 +12,7 @@ from urllib.parse import unquote_plus, urlsplit
 
 import pytest
 
+from browser_fixtures import install_browser
 from contract import pacing_cases
 from contract.test_source_contract import FIXTURES, _contract, _install_fixture, _provider_modes, _source_for_mode
 from discover import core, http, pacing, runner, track_filters
@@ -55,6 +56,8 @@ class Wire:
         self.calls.append((method, url, body))
         self.timeouts.append((timeout, self.deadline - self.now))
         headers = Message()
+        if index == self.cut and self.stop == "browser":
+            raise self.reads[index].browser_trigger
         if index == self.cut and self.stop == "retry":
             raise HTTPError(url, 503, "Unavailable", headers, None)
         if self.stop == "retry" and index > self.cut:
@@ -135,9 +138,63 @@ def _jobs(reads):
     return {url for read in reads for url in read.jobs}
 
 
-def _exercise(tmp_path, monkeypatch, source, case, emits):
+def _validate_cases(contract, cases, *, dom, emits):
+    assert cases and all(case.reads for case in cases)
+    roles = {read.role for case in cases for read in case.reads}
+    browser = dom or any(read.browser_trigger for case in cases for read in case.reads)
+    assert contract["transport"] == ("mixed" if browser else "http"), "Demonstrate both paths for mixed transport"
+    if "match" in roles:
+        assert any(read.role == "match" and _jobs(case.reads[:cut])
+                   for case in cases for cut, read in enumerate(case.reads)), "Suspend after an accepted match"
+    if any(read.post for case in cases for read in case.reads):
+        roles.add("post")
+    assert roles == set(contract["pacing"])
+    for case in cases:
+        _validate_reads(case, emits)
+
+
+def _validate_reads(case, emits):
     jobs = _jobs(case.reads)
     assert bool(jobs) == emits
+    for cut, read in enumerate(case.reads):
+        retained = _jobs(case.reads[:cut])
+        if read.role == "listing":
+            assert not retained and (read.jobs or not emits)
+        if read.role == "setup":
+            assert not read.jobs and not retained and cut + 1 < len(case.reads)
+        if read.role == "cursor":
+            assert cut and not read.jobs and not retained and read.fragment, "A cursor needs a prior request"
+            assert _jobs(case.reads[cut + 1:]), "The continuation must lead to a vacancy"
+        if read.role == "section":
+            assert cut and read.fragment and any(r.role == "listing" for r in case.reads[:cut]), (
+                "A section needs a prior listing"
+            )
+        if read.role in {"page", "search", "identity", "detail", "track"}:
+            assert retained, "Need a previously accepted job"
+        if read.role in {"page", "match", "identity"}:
+            assert cut and read.fragment and set(read.jobs) - retained, "This read must supply a distinct vacancy"
+        if read.role == "search":
+            assert len(case.terms) >= 2 and any(term in read.fragment for term in case.terms)
+        if read.role == "detail":
+            assert not read.jobs, "Use match or identity for required evidence"
+        if read.role == "track":
+            assert read.rule and retained == jobs
+
+
+@pytest.mark.parametrize(("role", "transport", "reason"), [
+    ("cursor", "http", "cursor needs a prior request"),
+    ("section", "http", "section needs a prior listing"),
+    ("listing", "mixed", "both paths"),
+])
+def test_one_get_cannot_certify_additional_requests(role, transport, reason):
+    read = pacing_cases.Read(role, "listing", "/jobs", ("https://example.test/jobs/1",))
+    with pytest.raises(AssertionError, match=reason):
+        _validate_cases({"pacing": [role], "transport": transport}, [pacing_cases.Case([read])],
+                        dom=False, emits=True)
+
+
+def _exercise(tmp_path, monkeypatch, source, case):
+    jobs = _jobs(case.reads)
     wire = Wire(monkeypatch)
     healthy = wire.run(source, case)
     _check(source, healthy, jobs, {"complete"})
@@ -146,16 +203,18 @@ def _exercise(tmp_path, monkeypatch, source, case, emits):
 
     for cut, read in enumerate(case.reads):
         retained = _jobs(case.reads[:cut])
-        if read.role in {"page", "search", "identity", "detail", "track"}:
-            assert retained, "Need a previously accepted job"
-        if read.role in {"page", "match", "identity"}:
-            assert cut and set(read.jobs) - retained, "This read must supply a distinct vacancy"
-        if read.role == "search":
-            assert len(case.terms) >= 2 and any(term in read.fragment for term in case.terms)
-        if read.role == "detail":
-            assert not read.jobs, "Use match or identity for required evidence"
+        if read.browser_trigger:
+            # Exercise the actual browser handoff on the specific verification
+            # response. The separate DOM integration fixture covers extraction.
+            with monkeypatch.context() as mp:
+                browser = install_browser(mp, [{}], error=TimeoutError("fixture navigation stopped"))
+                mp.setattr(browser.page, "on", lambda *args: None, raising=False)
+                fallback = Wire(mp)
+                result = fallback.run(source, case, "browser", cut)
+                assert fallback.calls == calls[:cut + 1]
+                assert browser.page.visited and browser.closed
+                _check(source, result, retained, {"failed", "partial"})
         if read.role == "track":
-            assert read.rule and retained == jobs
             _check(source, _filtered(tmp_path, healthy, [read.rule]), jobs, {"complete"})
         if read.post:
             retry = Wire(monkeypatch)
@@ -208,14 +267,10 @@ def test_provider_pacing(mode, adapter, monkeypatch, tmp_path):
         assert contract["transport"] == "browser" and contract["pacing"] == []
         return
     cases = (factory or pacing_cases.single)(pack, monkeypatch)
-    assert cases and all(case.reads for case in cases)
-    roles = {read.role for case in cases for read in case.reads}
-    if any(read.post for case in cases for read in case.reads):
-        roles.add("post")
-    assert roles == set(contract["pacing"])
+    _validate_cases(contract, cases, dom="playwright.sync_api" in adapter.requires, emits=adapter.emits_candidates)
     for case in cases:
         variant = replace(source, source=case.source or source.source, url=case.url or source.url)
-        _exercise(tmp_path, monkeypatch, variant, case, adapter.emits_candidates)
+        _exercise(tmp_path, monkeypatch, variant, case)
 
 
 @pytest.mark.parametrize("mode", [m for m, adapter in _provider_modes() if adapter.emits_candidates])

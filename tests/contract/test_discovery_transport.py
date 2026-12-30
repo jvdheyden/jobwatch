@@ -38,16 +38,53 @@ def _transport(name):
     }
 
 
-def _imports(tree, package):
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for item in node.names:
-                # Without an alias the entire qualified name is available.
-                yield item.asname or item.name, item.name
-        if isinstance(node, ast.ImportFrom):
-            module = resolve_name("." * node.level + (node.module or ""), package)
-            for item in node.names:
-                yield item.asname or item.name, f"{module}.{item.name}"
+def _imports(node, package):
+    if isinstance(node, ast.Import):
+        for item in node.names:
+            yield item.asname or item.name.split(".")[0], item.name
+    if isinstance(node, ast.ImportFrom):
+        module = resolve_name("." * node.level + (node.module or ""), package)
+        for item in node.names:
+            yield item.asname or item.name, f"{module}.{item.name}"
+
+
+def _bindings(node, package):
+    for local, target in _imports(node, package):
+        # "import urllib.parse" also binds urllib.
+        if isinstance(node, ast.Import) and local == target.split(".")[0]:
+            target = local
+        yield local, target
+
+
+def _name(node, names):
+    if isinstance(node, ast.Name):
+        return names.get(node.id, f"<local>.{node.id}")
+    if isinstance(node, ast.Attribute):
+        return f"{_name(node.value, names)}.{node.attr}"
+    return ""
+
+
+def _references(node, names, package):
+    """Keep local imports and simple client aliases within their lexical scope."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        names = names.copy()
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        names.update(_bindings(node, package))
+    if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, (ast.Name, ast.Attribute)):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            if isinstance(target, ast.Name):
+                names[target.id] = _name(node.value, names)
+    yield node, names
+    for field, value in ast.iter_fields(node):
+        if field in {"annotation", "returns"}:
+            continue
+        if isinstance(value, ast.AST):
+            yield from _references(value, names, package)
+        elif isinstance(value, list):
+            for child in value:
+                if isinstance(child, ast.AST):
+                    yield from _references(child, names, package)
 
 
 def _violations(scripts):
@@ -62,13 +99,17 @@ def _violations(scripts):
             continue
         path = modules[module]
         package = module if path.stem == "__init__" else module.rpartition(".")[0]
-        tree = trees[module] = ast.parse(path.read_text())
-        for local, target in _imports(tree, package):
+        tree = ast.parse(path.read_text())
+        imports = {local: target for node in tree.body for local, target in _bindings(node, package)}
+        trees[module] = tree, package, imports
+        for local, target in imports.items():
             aliases[f"{module}.{local}"] = target
-            while target:
-                if target in modules:
-                    pending.add(target)
-                target = target.rpartition(".")[0]
+        for node in ast.walk(tree):
+            for _, target in _imports(node, package):
+                while target:
+                    if target in modules:
+                        pending.add(target)
+                    target = target.rpartition(".")[0]
 
     def resolve(name):
         seen = set()
@@ -82,27 +123,16 @@ def _violations(scripts):
             name = aliases[prefix] + name[len(prefix):]
         return name
 
-    def qualified(module, node):
-        if isinstance(node, ast.Name):
-            return resolve(f"{module}.{node.id}")
-        if isinstance(node, ast.Attribute):
-            return resolve(f"{qualified(module, node.value)}.{node.attr}")
-        return ""
-
-    for module, tree in trees.items():
+    for module, (tree, package, imports) in trees.items():
         # Check references too, so assigning or passing a client to a helper counts.
-        annotations = {part for node in ast.walk(tree) for field in ("annotation", "returns")
-                       if (annotation := getattr(node, field, None)) for part in ast.walk(annotation)}
-        for node in ast.walk(tree):
-            if node in annotations:
-                continue
+        for node, names in _references(tree, imports, package):
             if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
-                name = qualified(module, node)
+                name = resolve(_name(node, names))
                 if _transport(name):
                     yield f"{module}:{node.lineno} uses {name}"
             if isinstance(node, ast.ImportFrom) and node.names[0].name == "*":
                 yield f"{module}:{node.lineno} hides imports behind *"
-            if isinstance(node, ast.Call) and qualified(module, node.func) in {
+            if isinstance(node, ast.Call) and resolve(_name(node.func, names)) in {
                 "subprocess.run", "subprocess.Popen", "subprocess.call", "subprocess.check_call",
                 "subprocess.check_output", "os.system", "os.popen",
             }:
@@ -134,6 +164,12 @@ def test_discovery_uses_shared_http(repo_root):
     "from discover import http as h; h.urlopen(req)",
     "from .http import _fetch as get; get(req)",
     "page.request.get(url)",
+    "api = page.request; api.get(url)",
+    "import requests; client = requests; client.get(url)",
+    "import urllib.request; client = urllib.request; client.urlopen(url)",
+    "import urllib.parse; urllib.request.urlopen(url)",
+    "def first():\n    import requests as http\n    http.get(url)\n"
+    "def other():\n    from discover import http\n    http.fetch_text(url, 5)",
     "import subprocess as sp; sp.run(['curl', url])",
     "from discover.http import socket as s; s.create_connection(addr)",
     "import nested.network; nested.network.load(url)",
@@ -160,6 +196,9 @@ from urllib.error import HTTPError
 import http.client as client
 from discover import http
 from playwright.sync_api import sync_playwright
+from requests.exceptions import HTTPError as RequestError
+def record(requests):
+    requests.append("GET")
 def lookup(response: client.HTTPResponse) -> client.HTTPConnection | None:
     try:
         page.goto(urls.urljoin(base, path))

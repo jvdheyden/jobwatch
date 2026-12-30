@@ -188,8 +188,11 @@ can share one function. Return small `Case` examples with `Read` entries
 for the physical responses. Match a distinguishing route, query, offset or
 POST parameter. Credit each vacancy in `jobs` at the first response that
 establishes both its identity and its term match. Set `post=True` for JSON POSTs
-and give a `track` read a detail-only `rule` term. Include other configurations
-when they change the protocol or the decision a read supports. See
+and give a `track` read a detail-only `rule` term. For a matching loop include
+a second job so the first must survive a suspended detail. Supply a
+`browser_trigger` error for a conditional fallback and exercise the browser
+extractor with a DOM fixture. Include other configurations when they change
+the protocol or the decision a read supports. See
 `workable_api`, `personio_page` and `browser`. A named fixture supplies data
 to the same registry-driven test. It cannot opt out of interruption checks.
 
