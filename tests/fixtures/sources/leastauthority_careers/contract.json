@@ -10,6 +10,8 @@
   ],
   "expected": [],
   "empty_status": "complete",
+  "transport": "http",
+  "pacing": ["listing"],
   "capabilities": {
     "pagination": {
       "tests": [],

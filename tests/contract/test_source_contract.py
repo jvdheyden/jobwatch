@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import json
+from functools import cache
 from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import urlparse
@@ -60,12 +62,20 @@ def _install_missing_browser(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _install_fixture(monkeypatch: pytest.MonkeyPatch, fixture_dir: Path, stem: str) -> None:
-    contract = _contract(fixture_dir.name)
-    if contract.get("transport") == "browser":
+    if "playwright.sync_api" in load_registry()[fixture_dir.name].requires:
+        # A browser fixture must exercise the DOM. Ordinary HTTP paths need
+        # their own paced scenario even if the adapter also drives a browser.
+        def unexpected_http(*args, **kwargs):
+            pytest.fail(f"{fixture_dir.name}: add a mixed HTTP scenario for this browser fixture")
+
+        monkeypatch.setattr(http, "urlopen", unexpected_http)
+        monkeypatch.setattr(http, "build_opener", unexpected_http)
         from browser_fixtures import install_browser
         path = fixture_dir / f"{stem}.json"
         assert path.is_file(), f"Missing required browser fixture: {path}"
         return install_browser(monkeypatch, json.loads(path.read_text()))
+    monkeypatch.setattr(browser_provider, "load_sync_playwright",
+                        lambda: pytest.fail("Unexpected browser on the HTTP fixture path"))
     html_path = fixture_dir / f"{stem}.html"
     json_path = fixture_dir / f"{stem}.json"
     installed = False
@@ -234,7 +244,7 @@ def test_thales_html_enriches_kept_candidates_from_detail_pages(monkeypatch: pyt
 @pytest.mark.parametrize("error", [URLError("fixture network failure"), ValueError("malformed response: invalid JSON/XML")], ids=["network", "decode"])
 def test_provider_transport_failure_is_truthful(mode, _adapter, monkeypatch, error):
     monkeypatch.setattr("time.sleep", lambda seconds: None)  # provider pauses between refused requests
-    if _contract(mode).get("transport") == "browser":
+    if "playwright.sync_api" in _adapter.requires:
         from browser_fixtures import install_browser
         install_browser(monkeypatch, [{}], error=error)
 
@@ -254,7 +264,7 @@ def test_provider_transport_failure_is_truthful(mode, _adapter, monkeypatch, err
     assert coverage.limitations
 
 
-@pytest.mark.parametrize("mode", [mode for mode in load_registry() if _contract(mode).get("transport") != "browser"])
+@pytest.mark.parametrize("mode", [mode for mode, adapter in _provider_modes() if "playwright.sync_api" not in adapter.requires])
 def test_suspension_cannot_silently_remove_fixture_matches(mode, tmp_path, monkeypatch):
     """Interrupt each HTTP read, including the ones after initial term matching."""
     contract = _contract(mode)
@@ -277,6 +287,8 @@ def test_suspension_cannot_silently_remove_fixture_matches(mode, tmp_path, monke
 
     healthy = core.discover_source(source, contract["terms"], 5)
     assert calls and healthy.status != "failed"
+    if len(calls) > 1:
+        assert set(contract["pacing"]) - {"listing", "post"}, "Declare and exercise the additional reads"
     assert {job.url for job in healthy.candidates} == expected
     # In addition to the manifest identities, check that a rule satisfied by
     # the full searchable text cannot silently lose a job on a shorter read.
@@ -324,16 +336,41 @@ def test_browser_provider_missing_browser_binaries_returns_partial(
     ]
 
 
+@cache
+def _test_module(path):
+    tests = FIXTURES.parents[1]
+    suite = (tests / path).resolve()
+    return (suite.is_relative_to(tests) and suite.is_file() and suite.match("test_*.py")
+            and any(isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+                    for node in ast.walk(ast.parse(suite.read_text()))))
+
+
 @pytest.mark.parametrize(("mode", "adapter"), _provider_modes())
 def test_registered_provider_has_explicit_capability_evidence(mode, adapter):
     contract = _contract(mode)
-    assert set(contract['capabilities']) == {'pagination', 'details', 'browser'}
-    for capability, evidence in contract['capabilities'].items():
-        assert evidence['note'], f'{mode}: explain scope of {capability}'
-        for path in evidence['tests']:
-            assert (FIXTURES.parents[1] / path).is_file(), f'{mode}: missing {capability} regression suite {path}'
-    if 'playwright.sync_api' in adapter.requires:
-        assert contract.get('transport') == 'browser'
-        assert contract['capabilities']['browser']['tests']
-    if contract['empty_status'] != 'complete':
-        assert contract['empty_reason'], f'{mode}: explain why an empty fixture is not authoritative'
+    capabilities = contract["capabilities"]
+    assert set(capabilities) == {"pagination", "details", "browser"}
+    for capability, evidence in capabilities.items():
+        assert isinstance(evidence["note"], str) and evidence["note"].strip(), f"{mode}: explain {capability}"
+        assert isinstance(evidence["tests"], list)
+        for path in evidence["tests"]:
+            assert _test_module(path), f"{mode}: missing {capability} regression suite {path}"
+
+    transport = contract["transport"]
+    roles = contract["pacing"]
+    assert transport in {"http", "browser", "mixed"}
+    assert isinstance(roles, list) and len(roles) == len(set(roles))
+    assert set(roles) <= {"listing", "setup", "page", "cursor", "search", "section",
+                          "identity", "match", "track", "detail", "post"}
+    assert bool(roles) == (transport != "browser")
+    assert bool(capabilities["browser"]["tests"]) == (transport != "http")
+    if "playwright.sync_api" in adapter.requires:
+        assert transport in {"browser", "mixed"}
+    else:
+        assert transport != "browser"
+    if roles:
+        assert bool(capabilities["pagination"]["tests"]) == bool({"page", "cursor"} & set(roles))
+        if {"match", "identity", "track", "detail"} & set(roles):
+            assert capabilities["details"]["tests"]
+    if contract["empty_status"] != "complete":
+        assert contract["empty_reason"], f"{mode}: explain why an empty fixture is not authoritative"

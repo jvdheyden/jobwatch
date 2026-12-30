@@ -19,7 +19,8 @@
     }
   ],
   "empty_status": "complete",
-  "transport": "browser",
+  "transport": "mixed",
+  "pacing": ["listing", "page", "search", "detail"],
   "capabilities": {
     "pagination": {
       "tests": [
@@ -37,7 +38,7 @@
       "tests": [
         "contract/test_browser_capabilities.py"
       ],
-      "note": "Raw DOM boundary fixture exercises navigation and extraction; installed browser failure is shared."
+      "note": "Playwright handles browser strategies. GIZ uses the shared HTTP API for listing searches, pages and details."
     }
   }
 }

@@ -16,6 +16,8 @@
     }
   ],
   "empty_status": "complete",
+  "transport": "http",
+  "pacing": ["setup", "listing", "section"],
   "capabilities": {
     "pagination": {
       "tests": [],

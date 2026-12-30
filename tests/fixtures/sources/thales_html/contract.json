@@ -15,10 +15,14 @@
     }
   ],
   "empty_status": "complete",
+  "transport": "http",
+  "pacing": ["listing", "page", "search", "detail"],
   "capabilities": {
     "pagination": {
-      "tests": [],
-      "note": "Single catalog/feed/page strategy; does not promise multi-page enumeration."
+      "tests": [
+        "contract/test_provider_pacing.py"
+      ],
+      "note": "Next page follows the listing pagination controls or reported total."
     },
     "details": {
       "tests": [

@@ -39,7 +39,8 @@ fails with its mode and missing path. Each `tests/fixtures/sources/<mode>/` cont
 
 - `contract.json`: source configuration, retrieval terms, independently specified
   expected job URLs/titles (and relevant metadata), authoritative empty status,
-  and explicit pagination/detail/browser capability evidence.
+  explicit pagination/detail/browser capability evidence and mandatory
+  `transport` and `pacing` declarations. See the [request roles and example](contributing/adding-sources.md#required-pacing-evidence).
 - `response.html` and/or `response.json`: representative nonempty inputs.
 - `empty.*`: an actual empty feed/catalog, or an explicitly documented uncertain
   empty observation. A missing payload must never stand in for an empty feed.
@@ -68,6 +69,32 @@ Provider-specific fixtures are intentionally retained even when a shared invaria
 also applies. Add the regression at the narrowest useful boundary, then run the
 mode contracts and its capability suites. For a dropped-job fix, temporarily
 suppress the affected posting and confirm the regression fails.
+
+### Offline pacing checks
+
+Both CI and `--fast` collect these contracts. Run the entire group with
+`./.venv/bin/python -m pytest -q tests/contract`. A mode filter such as
+`-k workable_api` selects individual cases and excludes the repository-wide
+architecture check.
+
+- `test_discovery_transport.py` follows static Python imports from discovery
+  into local helpers. It detects common network clients, aliases, re-exports,
+  literal command-line HTTP calls and access to low-level HTTP internals.
+  Dynamic imports, reflection, arbitrary subprocesses and unexercised branches
+  still need review. Playwright page navigation has its own DOM contracts.
+- `test_provider_pacing.py` applies the real policy to synthetic responses
+  below the HTTP helpers. At each declared read it checks long 429 cooldowns,
+  path denials, challenges and deadline exhaustion against independent
+  accepted URLs. It verifies physical traffic, other origins, healthy recovery,
+  track evidence, cadence eligibility and enrichment. A transient 503 must
+  recover a safe POST in one additional attempt. The original helper-level
+  suspension sweep in `test_source_contract.py` also probes the ordinary
+  response fixture with a rule over every candidate's full searchable text.
+- The [runner pacing](../tests/integration/test_discovery_request_pacing.py)
+  and [suspension](../tests/integration/test_discovery_get_suspension.py)
+  integration suites check persisted cooldowns and real source-state updates
+  with temporary tracks, including later due-only runs. The shared contracts
+  use the same serialization, completion gate and cadence calculation in process.
 
 ## Live source assurance
 

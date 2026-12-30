@@ -15,6 +15,8 @@
     }
   ],
   "empty_status": "complete",
+  "transport": "http",
+  "pacing": ["listing", "page", "search"],
   "capabilities": {
     "pagination": {
       "tests": [
@@ -24,9 +26,9 @@
     },
     "details": {
       "tests": [
-        "integration/test_discover_public_service_sources.py"
+        "contract/test_provider_pacing.py"
       ],
-      "note": "Provider-specific role content or enrichment; common fallback is tested in unit/test_enrich_candidate_descriptions.py."
+      "note": "The shared enrichment stage keeps candidates but reports partial coverage on a suspended description."
     },
     "browser": {
       "tests": [],
