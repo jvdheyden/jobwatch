@@ -20,7 +20,7 @@ from discover.registry import SourceAdapter
 
 ROLE_HEADING = re.compile(
     r"\b(?:responsibilit(?:y|ies)|responsiblities|duties|tasks|qualifications?|requirements?|"
-    r"must have|nice to have|what we (?:require|required|value)|"
+    r"must have|nice to have|what we require(?:d)?|(?:what )?we value|"
     r"what you(?:['’]ll| will) (?:do|need)|what we(?:['’]re| are) looking for)\b",
     re.IGNORECASE,
 )
