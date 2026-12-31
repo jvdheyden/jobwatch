@@ -148,6 +148,30 @@ bash scripts/run_track.sh --track <track-slug> --delivery telegram
 bash scripts/run_track.sh --track <track-slug> --delivery logseq --delivery email
 bash scripts/run_track.sh --track <track-slug> --delivery logseq --delivery telegram
 ```
+
+### Source health
+
+Fresh discovery runs update `tracks/<track-slug>/source_health.md` with source
+status, problems that persist across checks, and confirmed recoveries. Availability,
+enumeration and description coverage are assessed separately. Description counts
+refer to emitted candidates. Unknown or stale evidence can require another check.
+
+```bash
+./.venv/bin/python scripts/source_health.py report --track <track-slug>
+./.venv/bin/python scripts/source_health.py report --unhealthy
+./.venv/bin/python scripts/source_health.py inspect --track <track-slug> --source <source-id>
+```
+
+The operator overview in `artifacts/source-health/overview.md` and `overview.json`
+shows affected tracks and shared board signals. `--unhealthy` focuses on active
+problems, recovery checks and stale evidence and includes a count of unknown sources.
+`inspect` shows saved counts, observed and inferred causes, and comparable attempts
+for one source. These commands read local data.
+
+Use `rebuild --track <track-slug>` to regenerate assessments and reports from local
+evidence. Use `replay --since YYYY-MM-DD` to see how the health policy would have
+classified saved observations. Add `--track <track-slug>` to limit replay to one track.
+
 <!--
 
 ## Source Integration Loop
