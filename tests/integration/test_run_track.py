@@ -1311,6 +1311,8 @@ def test_run_track_times_out_discovery_and_continues_to_codex_fallback(
 ) -> None:
     _bootstrap_runner_root(tmp_job_agent_root, _slow_discovery_script())
     _write_fake_caffeinate(tmp_job_agent_root)
+    _write_executable(tmp_job_agent_root / "scripts/source_health.py",
+                      "from pathlib import Path\nPath(__file__).with_suffix('.called').touch()\n")
 
     env = os.environ | {
         "JOB_AGENT_ROOT": str(tmp_job_agent_root),
@@ -1338,6 +1340,7 @@ def test_run_track_times_out_discovery_and_continues_to_codex_fallback(
     prompt_text = (tmp_job_agent_root / "codex-prompt.txt").read_text()
 
     assert "Discovery exceeded 1s; terminating" in log_text
+    assert not (tmp_job_agent_root / "scripts/source_health.called").exists()
     assert "Discovery phase timed out after 1s; Codex will fall back to live discovery as needed" in log_text
     assert "Codex phase started" in log_text
     assert "Codex phase finished successfully" in log_text

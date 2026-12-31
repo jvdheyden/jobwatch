@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from discover import helpers
-from discover.core import Candidate, Coverage
+from discover.core import Candidate, Coverage, SourceConfig
 
 
 DEFAULT_TRACKS_ROOT = Path(__file__).resolve().parents[2] / "tracks"
@@ -95,12 +95,11 @@ def load_track_match_rules(track: str, tracks_root: Path = DEFAULT_TRACKS_ROOT) 
     return normalize_track_match_rules_payload(payload, track, field=str(path))
 
 
-def _rule_applies(rule: dict[str, Any], coverage: Coverage) -> bool:
-    source_ids = set(rule["source_ids"])
-    source_names = set(rule["source_names"])
-    if coverage.source_id and coverage.source_id in source_ids:
-        return True
-    return coverage.source in source_names
+def applicable_rules(track: str, source: Coverage | SourceConfig, tracks_root: Path = DEFAULT_TRACKS_ROOT) -> list[dict]:
+    return [
+        rule for rule in load_track_match_rules(track, tracks_root)
+        if source.source_id in rule["source_ids"] or source.source in rule["source_names"]
+    ]
 
 
 def _candidate_matches_rule(candidate: Candidate, rule: dict[str, Any]) -> bool:
@@ -112,10 +111,12 @@ def filter_coverage_for_track(
     track: str,
     coverage: Coverage,
     tracks_root: Path = DEFAULT_TRACKS_ROOT,
+    *,
+    rules: list[dict] | None = None,
 ) -> Coverage:
-    for rule in load_track_match_rules(track, tracks_root):
-        if not _rule_applies(rule, coverage):
-            continue
+    if rules is None:
+        rules = applicable_rules(track, coverage, tracks_root)
+    for rule in rules:
         kept_candidates = []
         incomplete = 0
         for candidate in coverage.candidates:

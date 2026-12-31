@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import sys
 import time
 from collections import Counter
@@ -16,7 +18,7 @@ from discover.constants import DEFAULT_TIMEOUT_SECONDS, JD_FETCH_HARD_CEILING, J
 from discover.core import Coverage, SourceConfig, SourceTermRule, discover_source, enrich_candidate_descriptions
 from discover.descriptions import description_status
 from discover.pacing import RequestPolicy, policy_context, request_budget
-from discover.track_filters import filter_coverage_for_track
+from discover.track_filters import applicable_rules, filter_coverage_for_track
 from source_config import SourceConfigError, load_source_state, load_sources_config
 
 
@@ -111,6 +113,11 @@ def normalize_terms(track_terms: list[str], source_rule: SourceTermRule | None) 
 
 def generated_at() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def retrieval_fingerprint(source: SourceConfig, terms: list[str], rules: list[dict]) -> str:
+    scope = [source.url, source.discovery_mode, terms, source.filters, [rule["keep_if_any_text_term"] for rule in rules]]
+    return hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
 
 
 def emit_progress(enabled: bool, message: str, stream: TextIO = sys.stderr) -> None:
@@ -257,6 +264,9 @@ def main(
         }
     else:
         coverages: list[Coverage] = []
+        scheduled = args.due_only and not (args.source or args.cadence_group)
+        run_id = os.environ.get("JOBWATCH_HEALTH_RUN_ID") if scheduled else None
+        measurements = {}
         total_sources = len(sources)
         policy = RequestPolicy(args.runtime_dir / "origins" if args.runtime_dir else None)
         deadline = float("inf")
@@ -269,6 +279,9 @@ def main(
                 for index, source in enumerate(sources, start=1):
                     source_rule = source_term_map.get(source.source_id) or source_term_map.get(source.source)
                     terms = normalize_terms(track_terms, source_rule)
+                    if run_id:
+                        started = time.monotonic()
+                        attempted_terms = terms.copy()
                     emit_progress(
                         args.progress,
                         f"Discovering source {index}/{total_sources}: {source.source} (mode={source.discovery_mode})",
@@ -276,11 +289,22 @@ def main(
                     )
                     with request_budget(10):
                         coverage = discover(source, terms, args.timeout_seconds)
-                    coverage = filter_coverage(args.track, coverage)
+                    if run_id and filter_coverage is filter_coverage_for_track:
+                        rules = applicable_rules(args.track, coverage)
+                        coverage = filter_coverage_for_track(args.track, coverage, rules=rules)
+                    else:
+                        rules = None
+                        coverage = filter_coverage(args.track, coverage)
                     # Enrich only the candidates that survived track filtering.
                     with request_budget(10, deadline=time.monotonic() + JD_FETCH_WALL_CLOCK_BUDGET_SECONDS,
                                         requests=JD_FETCH_HARD_CEILING):
                         enrich_candidate_descriptions(coverage, args.timeout_seconds)
+                    if run_id:
+                        measurements[source.source_id] = {
+                            "duration_ms": round((time.monotonic() - started) * 1000),
+                            "config_fingerprint": (retrieval_fingerprint(source, attempted_terms, rules)
+                                                   if rules is not None else None),
+                        }
                     coverage.due_today = source_due_today(source, today)
                     emit_progress(
                         args.progress,
@@ -294,16 +318,23 @@ def main(
                     coverages.append(coverage)
         finally:
             policy_context.reset(token)
+        finished = datetime.now(timezone.utc)
         payload = {
             "schema_version": 1,
             "track": args.track,
             "today": args.today,
-            "generated_at": generated_at(),
+            "generated_at": finished.isoformat(timespec="seconds").replace("+00:00", "Z"),
             "mode": "discover",
             "sources": [coverage_to_dict(coverage) for coverage in coverages],
             "http_requests": policy.requests,
             "http_wait_seconds": round(policy.waited, 3),
+            "source_health": None,
         }
+        if run_id:
+            payload["source_health"] = {
+                "run_id": run_id, "sources": measurements,
+                "observed_at": finished.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+            }
 
     json_text = json.dumps(payload, indent=2 if args.pretty else None, ensure_ascii=True)
     if args.output:
