@@ -258,6 +258,7 @@ def test_enrichment_follows_page_chunk_cursor(monkeypatch):
 
     assert chunks == [0, 1]
     assert candidate.description == "First chunk Second chunk"
+    assert candidate.description_source == "detail_api"
 
 
 def test_enrichment_truncates_long_posting_text(monkeypatch):
@@ -374,6 +375,7 @@ def test_enrichment_stops_paging_a_posting_at_the_shared_deadline(monkeypatch):
 
     assert requests == [0, 1]
     assert first.description == second.description == ""
+    assert first.description_failure_reason == second.description_failure_reason == "budget_exhausted"
     assert coverage.limitations == [
         "JD fetch budget exhausted after 1 fetch attempt(s); 2 candidate(s) left without description"
     ]

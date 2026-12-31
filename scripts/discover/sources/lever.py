@@ -89,7 +89,7 @@ def discover_lever_json(source: SourceConfig, terms: list[str], timeout_seconds:
             notes=_posting_notes(posting),
             posting_id=posting.get("id") or "",
         )
-        helpers.set_candidate_description(candidate, _posting_detail_text(posting))
+        helpers.set_candidate_description(candidate, _posting_detail_text(posting), source="listing_api")
         helpers.merge_candidate(candidates_by_url, candidate)
 
     return Coverage(

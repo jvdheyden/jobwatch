@@ -18,9 +18,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
+from discover.descriptions import DescriptionFailure
 from discover.pacing import (
     RequestBudget,
     RequestDeferred,
+    RequestLimitReached,
     RequestPolicy,
     RouteDenied,
     budget_context,
@@ -124,6 +126,26 @@ def is_denied(exc: Exception) -> bool:
 def is_suspended(exc: Exception) -> bool:
     """Whether admission or access rules interrupted this provider request."""
     return isinstance(exc, RequestDeferred) or is_denied(exc)
+
+
+def description_request_failure(exc: Exception) -> DescriptionFailure:
+    """Map a failed description read to a bounded, observable reason."""
+    if is_denied(exc):
+        return "access_denied"
+    if isinstance(exc, RequestLimitReached):
+        return "budget_exhausted"
+    if isinstance(exc, RequestDeferred):
+        return "request_deferred"
+    if isinstance(exc, HTTPError):
+        if exc.code == 429:
+            return "rate_limited"
+        if exc.code in {408, 504}:
+            return "timeout"
+    if isinstance(exc, URLError):
+        exc = exc.reason
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    return "unknown"
 
 
 def is_retryable(exc: Exception) -> bool:

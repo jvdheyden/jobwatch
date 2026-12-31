@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 from discover.constants import JD_DESCRIPTION_CHAR_BUDGET
 from discover.core import Candidate
+from discover.descriptions import DescriptionSource
 
 
 HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -290,10 +291,17 @@ def merge_candidate(candidates_by_url: dict[str, Candidate], candidate: Candidat
     if candidate.notes and candidate.notes not in existing.notes:
         existing.notes = "; ".join(part for part in [existing.notes, candidate.notes] if part)
     if candidate.description and candidate.description not in existing.description:
-        combined = " ".join(part for part in [existing.description, candidate.description] if part)
+        previous = existing.description
+        previous_source = existing.description_source
+        combined = " ".join(part for part in [previous, candidate.description] if part)
+        source = candidate.description_source if not previous or previous_source == candidate.description_source else "unknown"
         existing.description = ""
         existing.description_truncated = existing.description_truncated or candidate.description_truncated
-        set_candidate_description(existing, combined)
+        set_candidate_description(existing, combined, source=source)
+        if previous and existing.description == previous:
+            existing.description_source = previous_source
+    elif not existing.description and existing.description_failure_reason is None:
+        existing.description_failure_reason = candidate.description_failure_reason
 
 
 class _VisibleTextCollector(HTMLParser):
@@ -323,16 +331,12 @@ def visible_text_from_html(html: str) -> str:
     return normalize_whitespace(" ".join(parser.parts))
 
 
-def is_bundeswehr_loading_shell(text: str) -> bool:
-    body = normalize_whitespace(text).casefold().removeprefix("onlinebewerbung").lstrip()
-    return body.startswith(("das bewerbungsportal wird geladen", "bewerbungsportal wird geladen"))
-
-
 def set_candidate_description(
     candidate: Candidate,
     text: str,
     *,
     char_budget: int = JD_DESCRIPTION_CHAR_BUDGET,
+    source: DescriptionSource = "unknown",
 ) -> None:
     """Store a JD body on the candidate, bounded with a truncation flag.
 
@@ -347,3 +351,5 @@ def set_candidate_description(
         candidate.description_truncated = True
     else:
         candidate.description = cleaned
+    candidate.description_source = source
+    candidate.description_failure_reason = None

@@ -746,7 +746,11 @@ def test_reviewer_invocation_preserves_permissions_and_validates_defects(monkeyp
     monkeypatch.setattr(
         source_quality,
         "_build_reviewer_context",
-        lambda *_args, **_kwargs: {"source": {"source": "Example Source"}, "canary": {"title": "", "url": ""}, "raw_samples": []},
+        lambda *_args, **_kwargs: {
+            "source": {"source": "Example Source", "candidates": []},
+            "canary": {"title": "", "url": ""},
+            "raw_samples": [],
+        },
     )
 
     class Completed:
