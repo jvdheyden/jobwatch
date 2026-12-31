@@ -10,6 +10,14 @@ from discover.descriptions import DescriptionFailure, DescriptionSource
 
 
 @dataclass
+class DescriptionSections:
+    """Plain-text role evidence and lower-priority context from one detail page."""
+
+    primary: list[tuple[str, str]] = field(default_factory=list)
+    extra: list[tuple[str, str]] = field(default_factory=list)
+
+
+@dataclass
 class SourceConfig:
     source: str
     url: str
@@ -243,7 +251,7 @@ def enrich_candidate_descriptions(
 
         def fetch_description(
             url: str, timeout: int,
-        ) -> tuple[str | list[tuple[str, str]] | None, DescriptionSource, DescriptionFailure | None]:
+        ) -> tuple[str | DescriptionSections | None, DescriptionSource, DescriptionFailure | None]:
             html = http.fetch_text(url, timeout, headers=headers) if headers else http.fetch_text(url, timeout)
             empty_reason = "empty_response" if not html.strip() else None
             if coverage.discovery_mode == "apple_jobs":
@@ -290,8 +298,10 @@ def enrich_candidate_descriptions(
         if text is None:
             closed_urls.add(url)
             continue
-        if isinstance(text, list):
-            helpers.set_candidate_description_sections(candidate, text, char_budget=char_budget, source=provenance)
+        if isinstance(text, DescriptionSections):
+            helpers.set_candidate_description_sections(
+                candidate, text.primary, extra_sections=text.extra, char_budget=char_budget, source=provenance,
+            )
             if not candidate.description:
                 candidate.description_failure_reason = empty_reason or "extraction_failed"
             continue
