@@ -75,7 +75,7 @@ def test_subscriber_renders_dimensions_advice_and_recoveries_in_isolation(tmp_pa
     recovered = _source("recovered", last_recovered="2026-12-29")
     unknown = _source("new", overall="unknown", availability="unknown", enumeration="unknown", last_checked=None)
     stale = _source("stale", overall="unknown", stale=True, action_code="stale", last_checked="2026-09-01")
-    current = _assessment("one", recovered, failure, stale, unknown)
+    current = _assessment("one", recovered, failure, stale, unknown, _source("which", source="Which?"))
     _write(tmp_path, current)
     _write(tmp_path, _assessment("two", _source("other", source="Another private track's board")))
 
@@ -83,6 +83,7 @@ def test_subscriber_renders_dimensions_advice_and_recoveries_in_isolation(tmp_pa
     published = (tmp_path / "tracks/one/source_health.md").read_text(encoding="utf-8")
     assert published == report(tmp_path, "one")
     assert "München" in published and "Équipe" in published
+    assert "Which?" in published
     assert r"\| \[Board\]\(invalid-target\)" in published
     assert "&lt;script&gt;" in published and "<script>" not in published
     assert "since 2026-12-28" in published
