@@ -217,3 +217,21 @@ def test_lever_context_only_listing_keeps_detail_enrichment(monkeypatch):
     candidate, = coverage.candidates
     assert candidate.description == "Review access control policies for observatory systems."
     assert candidate.description_source == "html"
+
+
+def test_lever_keeps_preferred_skills_after_long_responsibilities(monkeypatch, load_json_fixture):
+    source = discover_jobs.SourceConfig("Example", "https://jobs.lever.co/example", "lever_json", None, "every_run")
+    posting, *_ = load_json_fixture("sources/lever_json/structured-postings.json")
+    posting["lists"] = [
+        {"text": "Key Responsibilities", "content": "<li>Maintain observatory systems.</li>" * 200},
+        {"text": "YOU MUST HAVE:", "content": "<li>Experience operating telescopes.</li>"},
+        {"text": "WE VALUE:", "content": "<li>Knowledge of adaptive optics.</li>"},
+    ]
+    monkeypatch.setattr(discover_http, "fetch_json", lambda url, timeout_seconds: [posting])
+
+    candidate, = discover_jobs.discover_lever_json(source, ["security"], timeout_seconds=5).candidates
+
+    assert "Key Responsibilities: Maintain observatory systems." in candidate.description
+    assert "YOU MUST HAVE: Experience operating telescopes." in candidate.description
+    assert "WE VALUE: Knowledge of adaptive optics." in candidate.description
+    assert candidate.description_truncated
