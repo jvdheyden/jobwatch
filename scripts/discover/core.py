@@ -242,6 +242,8 @@ def enrich_candidate_descriptions(
         def fetch_description(url: str, timeout: int) -> tuple[str | None, DescriptionSource, DescriptionFailure | None]:
             html = http.fetch_text(url, timeout, headers=headers) if headers else http.fetch_text(url, timeout)
             empty_reason = "empty_response" if not html.strip() else None
+            if coverage.discovery_mode == "apple_jobs":
+                return html, description_source, empty_reason
             if coverage.discovery_mode == "eightfold_api":
                 from discover.sources.eightfold import extract_eightfold_json_ld_description
 
@@ -265,6 +267,13 @@ def enrich_candidate_descriptions(
         attempts += 1
         try:
             text, provenance, empty_reason = fetch_description(url, timeout_seconds)
+            if coverage.discovery_mode == "apple_jobs" and text is not None:
+                from discover.sources.apple import set_apple_detail_description
+
+                set_apple_detail_description(candidate, text, char_budget=char_budget)
+                if candidate.description:
+                    continue
+                text = helpers.visible_text_from_html(text)
         except DescriptionBudgetExhausted:
             candidate.description_failure_reason = "budget_exhausted"
             budget_exhausted_at = attempts

@@ -9,7 +9,9 @@ Expected source URL shape:
 
 from __future__ import annotations
 
+import json
 import re
+from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
 
 from discover import helpers, http
@@ -25,11 +27,80 @@ APPLE_TERM_ALIASES = {
     "digital identity": ("identity", "wallet identity"),
     "authentication": ("wallet identity",),
 }
+_HYDRATION_START = re.compile(r"\s*window\.__staticRouterHydrationData\s*=\s*JSON\.parse\(\s*")
+_HYDRATION_END = re.compile(r"\s*\)\s*;?\s*")
+
+
+def _decode_primary_posting(script: str, offset: int) -> dict:
+    # Apple embeds a serialized JSON string in JSON.parse. Decode both layers
+    # as data and require the complete assignment before using its payload.
+    try:
+        value, end = json.JSONDecoder().raw_decode(script, offset)
+        if not isinstance(value, str) or not _HYDRATION_END.fullmatch(script, end):
+            return {}
+        data = json.loads(value)
+    except (ValueError, RecursionError):
+        return {}
+    for key in ("loaderData", "jobDetails", "jobsData"):
+        if not isinstance(data, dict):
+            return {}
+        data = data.get(key)
+    return data if isinstance(data, dict) else {}
+
+
+class _ApplePostingParser(HTMLParser):
+    def __init__(self, role_number: str) -> None:
+        super().__init__()
+        self.role_number = role_number
+        self.posting: dict = {}
+        self._in_script = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "script":
+            attributes = dict(attrs)
+            script_type = (attributes.get("type") or "").strip().lower()
+            self._in_script = "src" not in attributes and script_type in {
+                "", "application/javascript", "module", "text/javascript",
+            }
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script":
+            self._in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script and not self.posting and (match := _HYDRATION_START.match(data)):
+            posting = _decode_primary_posting(data, match.end())
+            if posting.get("jobNumber") == self.role_number:
+                self.posting = posting
 
 
 def apple_role_number_from_url(url: str) -> str:
     match = APPLE_DETAIL_RE.search(urlparse(url).path)
     return match.group("role") if match else ""
+
+
+def set_apple_detail_description(candidate: Candidate, html: str, *, char_budget: int) -> None:
+    role_number = apple_role_number_from_url(candidate.url)
+    if not role_number:
+        return
+    parser = _ApplePostingParser(role_number)
+    parser.feed(html)
+    parser.close()
+
+    def body(key: str) -> str:
+        value = parser.posting.get(key)
+        return helpers.visible_text_from_html(value) if isinstance(value, str) else ""
+
+    sections = [
+        ("Responsibilities", body("description")),
+        ("Minimum Qualifications", body("minimumQualifications")),
+        ("Preferred Qualifications", body("preferredQualifications")),
+    ]
+    if any(text for _, text in sections):
+        helpers.set_candidate_description_sections(
+            candidate, sections, extra_sections=[("Summary", body("jobSummary"))],
+            char_budget=char_budget, source="structured_data",
+        )
 
 
 def clean_apple_title(text: str) -> str:
