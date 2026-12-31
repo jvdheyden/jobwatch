@@ -165,7 +165,8 @@ def _encoded_hydration(posting):
     _encoded_hydration({"jobNumber": "200662871-0321", "description": "Different office responsibilities."}),
     _encoded_hydration({"jobNumber": "200662871", "description": "Parent posting responsibilities."}),
     _encoded_hydration({"jobNumber": "200662871-0836", "description": {}, "jobSummary": "Summary-only posting."}),
-], ids=["absent", "malformed-json", "executable", "sibling-suffix", "missing-suffix", "no-role-sections"])
+    _encoded_hydration({"jobNumber": "200662871-0836", "description": "Broken text \ud800."}),
+], ids=["absent", "malformed-json", "executable", "sibling-suffix", "missing-suffix", "no-role-sections", "bad-unicode"])
 def test_apple_enrichment_falls_back_to_visible_detail(monkeypatch, apple_source, apple_pages, script):
     apple_pages[APPLE_DETAIL_URL] = "<main><p>Document device performance results.</p></main>" + script
     monkeypatch.setattr(discover_http, "fetch_text", lambda url, timeout: apple_pages[url])
