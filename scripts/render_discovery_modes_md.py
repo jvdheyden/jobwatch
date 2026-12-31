@@ -130,7 +130,7 @@ MODE_DETAILS = {
     "greenhouse_api": {
         "url_shape": "`https://job-boards.greenhouse.io/<board>` or the official Coinbase positions URL",
         "filters": "none",
-        "limitations": "Uses the Greenhouse public job-board API shape.",
+        "limitations": "Matches title, location and visible job text before description truncation. Excludes Coinbase's shared application footer and Cloudflare's 1.1.1.1 promotion from matching.",
     },
     "hackernews_jobs": {
         "url_shape": "`https://news.ycombinator.com/jobs`",

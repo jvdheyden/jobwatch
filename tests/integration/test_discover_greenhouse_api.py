@@ -153,3 +153,65 @@ def test_discover_greenhouse_api_admits_configured_management_and_legal_titles(m
     )
 
     assert {candidate.title for candidate in coverage.candidates} == set(titles)
+
+
+def test_greenhouse_matches_full_visible_text_before_truncation(monkeypatch):
+    source = discover_jobs.SourceConfig(
+        "Example", "https://job-boards.greenhouse.io/example", "greenhouse_api", None, "every_run"
+    )
+    content = (
+        '<!-- security --><script>window.team = "security";</script><style>.security {}</style>'
+        '<div hidden>security</div><input hidden>'
+        '<p><a href="/watch?v=PQC" data-tag="ZK">Privacy engineering</a></p>'
+        + "<p>Other responsibilities.</p>" * 250
+        + "<p>Experience with applied crypto<strong>graphy</strong>.</p>"
+    )
+    job = {
+        "id": 42, "title": "Systems Engineer", "location": {"name": "Dublin"},
+        "absolute_url": source.url + "/jobs/42", "content": content,
+    }
+    monkeypatch.setattr(discover_http, "fetch_json", lambda *_: {"jobs": [job]})
+
+    terms = ["systems", "Dublin", "PQC", "ZK", "security", "privacy engineering", "applied cryptography"]
+    coverage = discover_jobs.discover_greenhouse_api(source, terms, timeout_seconds=5)
+
+    [candidate] = coverage.candidates
+    assert candidate.matched_terms == ["systems", "Dublin", "privacy engineering", "applied cryptography"]
+    assert candidate.description_truncated
+    assert "Experience with" not in candidate.description
+    assert candidate.description_source == "listing_api"
+
+
+@pytest.mark.parametrize("board", ["cloudflare", "example"])
+def test_greenhouse_only_ignores_cloudflare_dns_promotion_for_matching(monkeypatch, board):
+    source = discover_jobs.SourceConfig(
+        "Example", f"https://job-boards.greenhouse.io/{board}", "greenhouse_api", None, "every_run"
+    )
+    promo = (
+        '1.1.1.1: We released <a href="/dns">1.1.1.1</a> as a privacy-centric public DNS resolver. '
+        'Our privacy commitment means this data is never used to target consumers.'
+    )
+    contents = {
+        1: f"<p>Coordinate events.</p><p>{promo}</p>",
+        2: f"<p>Assess privacy risks. {promo}</p>",
+        3: f"<p>{promo} Manage certificates.</p>",
+        4: "<p>1.1.1.1: We released 1.1.1.1 as a privacy-centric public DNS resolver. Audit our privacy commitment.</p>",
+    }
+    jobs = [
+        {"id": i, "title": "Specialist", "absolute_url": f"{source.url}/jobs/{i}", "content": content}
+        for i, content in contents.items()
+    ]
+    monkeypatch.setattr(discover_http, "fetch_json", lambda *_: {"jobs": jobs})
+
+    coverage = discover_jobs.discover_greenhouse_api(source, ["privacy", "certificates"], timeout_seconds=5)
+
+    assert coverage.status == "complete"
+    assert coverage.enumerated_jobs == 4
+    matches = {job.posting_id: job.matched_terms for job in coverage.candidates}
+    if board == "cloudflare":
+        assert matches == {"2": ["privacy"], "3": ["certificates"], "4": ["privacy"]}
+    else:
+        assert matches == {"1": ["privacy"], "2": ["privacy"], "3": ["privacy", "certificates"], "4": ["privacy"]}
+    retained = next(job for job in coverage.candidates if job.posting_id == "3")
+    assert "privacy-centric public DNS resolver" in retained.description
+    assert "Manage certificates." in retained.description

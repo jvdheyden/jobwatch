@@ -16,13 +16,15 @@ def test_coinbase_greenhouse_matches_role_text_without_shared_application_boiler
              "content": "<p>Build and maintain privacy software.</p>" + body},
             {"id": 102, "title": "Financial Controller", "absolute_url": site + "/102",
              "content": "<p>Coordinate financial reporting.</p>" + body},
+            {"id": 103, "title": "Designer", "absolute_url": site + "/103",
+             "content": "Design product icons.\nData Privacy &amp; Arbitration: See our privacy notice."},
         ]}
 
     monkeypatch.setattr(http, "fetch_json", fetch)
     source = SourceConfig("Coinbase", board, "greenhouse_api", None, "every_run")
     coverage = discover_source(source, ["privacy"], 5)
     assert coverage.status == "complete"
-    assert coverage.enumerated_jobs == 2
+    assert coverage.enumerated_jobs == 3
     [job] = coverage.candidates
     assert (job.url, job.posting_id, job.description, job.matched_terms) == (
         site + "/101", "101", "Build and maintain privacy software.", ["privacy"],
