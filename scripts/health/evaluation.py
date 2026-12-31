@@ -29,6 +29,10 @@ ADVICE = {
     "recovered": ("Comparable checks confirm recovery.", "Continue regular checks."),
 }
 _FAILING = {"execution_failed", "partial_no_results", "missing_descriptions"}
+_TRIGGER_STREAK = {
+    "execution_failed": "no_results", "partial_no_results": "no_results", "partial": "partial",
+    "missing_descriptions": "missing", "low_usable": "low_usable",
+}
 _SEVERITY = ("unknown", "healthy", "recovering", "degraded", "failing")
 
 
@@ -97,19 +101,19 @@ def _advance(old: _State, evidence: dict, extra: int) -> _State:
     execution = "execution_failed" if failed else "partial_no_results" if empty else "partial"
     triggered = {}
     if streak["no_results"] >= 2 + extra:
-        triggered["availability"] = (execution, "no_results")
+        triggered["availability"] = execution
     elif streak["partial"] >= 3 + extra:
-        triggered["availability"] = ("partial", "partial")
+        triggered["availability"] = "partial"
     if streak["missing"] >= 2 + extra:
-        triggered["descriptions"] = ("missing_descriptions", "missing")
+        triggered["descriptions"] = "missing_descriptions"
     elif streak["low_usable"] >= 3 + extra:
-        triggered["descriptions"] = ("low_usable", "low_usable")
+        triggered["descriptions"] = "low_usable"
 
     def dimension(name: str, successes: int, baseline: str) -> str:
         if successes >= 2:
             state.issues.pop(name, None)
         if name in triggered and state.issues.get(name) not in _FAILING:
-            state.issues[name] = triggered[name][0]
+            state.issues[name] = triggered[name]
         if name not in state.issues:
             return baseline
         if successes:
@@ -130,16 +134,17 @@ def _advance(old: _State, evidence: dict, extra: int) -> _State:
         if state.descriptions == state.overall and (
             state.availability != state.overall or "availability" not in state.issues
         ):
-            state.code = state.issues["descriptions"]
+            state.code = "low_usable" if readings["missing"] is False else state.issues["descriptions"]
         else:
-            state.code = state.issues.get("availability", execution)
+            # Retain the incident's severity until recovery, but describe the latest check.
+            state.code = execution
     state.since = old.since if state.overall == old.overall else day
     state.last_complete = day if complete else old.last_complete
     state.last_recovered = old.last_recovered
     # A description issue may clear on an otherwise incomplete scan. Hold
     # the episode open until the source as a whole is healthy again.
     if state.issues or (old.detected and state.overall != "healthy"):
-        state.started = old.started or min(state.starts[name] for _, name in triggered.values())
+        state.started = old.started or min(state.starts[_TRIGGER_STREAK[code]] for code in triggered.values())
         state.detected = old.detected or day
     elif old.detected:
         state.last_recovered = day
@@ -162,15 +167,17 @@ def _change(old: _State, state: _State) -> dict | None:
         return None
 
     source = state.evidence
-    episode = old if kind == "recovered" else state
+    # Recovery closes the whole episode. Each escalation has its own onset.
+    started = old.started if kind == "recovered" else state.starts[_TRIGGER_STREAK[code]]
+    detected = old.detected if kind == "recovered" else source["date"]
     reason, action = ADVICE[code]
     return {
         "source_id": source["source_id"], "source": source["source"], "subscription_id": source["subscription_id"],
         "date": source["date"], "run_id": source["run_id"], "configuration_verified": source["config_fingerprint"] is not None,
         "kind": kind, "overall": state.overall, "action_code": code, "reason": reason, "action": action,
-        "started": episode.started, "detected": episode.detected,
-        "detected_after_days": _days(episode.started, episode.detected),
-        "recovered_after_days": _days(episode.detected, source["date"]) if kind == "recovered" else None,
+        "started": started, "detected": detected,
+        "detected_after_days": _days(started, detected),
+        "recovered_after_days": _days(detected, source["date"]) if kind == "recovered" else None,
     }
 
 
