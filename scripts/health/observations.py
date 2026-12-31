@@ -82,13 +82,27 @@ def _path(root: Path, kind: str, track: str, day: str, run_id: str) -> Path:
     return root / "artifacts/source-health" / kind / validate_track(track) / validate_date(day) / f"{_run_id(run_id)}.json"
 
 
+def _identifier(value: str) -> str:
+    """Keep regular config IDs readable and represent other valid strings opaquely."""
+    _check(isinstance(value, str) and value.strip())
+    return value if re.fullmatch(_ID, value) else "opaque_" + reviews.fingerprint(value)
+
+
+def _safe_label(name: str) -> bool:
+    return (len(name) <= 160 and name.isprintable() and "://" not in name
+            and "www." not in name.lower() and "?" not in name.rstrip("?"))
+
+
 def _identity(track, source_id, name, url, provider, cadence, config):
     # Keep tenant-defining query parameters in the opaque key, never the URL.
+    _check(isinstance(name, str) and name.strip())
     board = identity_url(url) if url else None
     if not source_id:
         source_id = "legacy_" + reviews.fingerprint([board, provider, name])[:24]
+    source_id = _identifier(source_id)
     identity = {
-        "source_id": source_id, "source": name, "provider_id": provider,
+        "source_id": source_id, "source": name if _safe_label(name) else source_id,
+        "provider_id": _identifier(provider),
         "source_key": reviews.fingerprint(board or [track, source_id]),
         "subscription_id": reviews.fingerprint([track, source_id]),
         "cadence_group": cadence, "config_fingerprint": config,
@@ -99,8 +113,7 @@ def _identity(track, source_id, name, url, provider, cadence, config):
 
 def _validate_identity(source: dict) -> None:
     name = source["source"]
-    _check(isinstance(name, str) and 0 < len(name) <= 160 and name.strip() and name.isprintable()
-           and "://" not in name and "?" not in name)
+    _check(isinstance(name, str) and name.strip() and _safe_label(name))
     for field in ("source_id", "provider_id"):
         _check(re.fullmatch(_ID, source[field]))
     for field in ("subscription_id", "source_key", "config_fingerprint"):
@@ -264,10 +277,10 @@ def finalize(root: Path, track: str, day: str, run_id: str, review_id: str,
     counts = {}
     for source, projected in zip(event["sources"], review["sources"], strict=True):
         sid = source["source_id"]
-        _check(sid == projected["source_id"] and source["matched_jobs"] == projected["matched_jobs"])
+        _check(sid == _identifier(projected["source_id"]) and source["matched_jobs"] == projected["matched_jobs"])
         queue = projected["review_counts"]
         _check(queue["queued"] == len(projected["candidates"]))
-        reviewed, deferred = batches.get(sid, (0, 0))
+        reviewed, deferred = batches.get(projected["source_id"], (0, 0))
         counts[sid] = {
             "queued": queue["queued"], "skipped": queue["skipped"], "previously_deferred": queue["deferred"],
             "reviewed": reviewed, "deferred": deferred, "untouched": queue["queued"] - reviewed - deferred,
