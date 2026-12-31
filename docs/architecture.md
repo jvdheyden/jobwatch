@@ -424,6 +424,8 @@ Each file is immutable and published atomically under a short track lock.
   time, origin, snapshot fingerprint and one row per attempted source.
   `source_key` identifies the normalized board URL, `provider_id` identifies
   the discovery mode and `subscription_id` identifies the track and source ID.
+  IDs outside the health store's bounded identifier format use stable opaque
+  tokens. Long, nonprintable or URL-like names fall back to the recorded ID.
   Only opaque fingerprints of URLs and retrieval settings are kept. The scope
   covers the configured URL, mode, effective terms, native filters and applicable
   match rules. The runner captures this scope and duration in the discovery
@@ -444,6 +446,8 @@ The command reads dated discovery snapshots only and skips duplicates, invalid
 files and known manual scans. Reconstructed observations have `origin: backfill`
 and no verified configuration or review counts. Legacy snapshots may omit
 source IDs, earlier attempts or the metadata that identifies a manual scan.
+Backfill cannot verify the final exit status of a process that wrote a dated
+snapshot and then failed. Such a reconstruction remains unverified.
 When stored candidates provide sufficient evidence, the same local description
 classifier supplies missing coverage and marks it as derived.
 
