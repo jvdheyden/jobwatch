@@ -307,6 +307,9 @@ If you prefer a password manager, point `JOB_AGENT_TELEGRAM_BOT_TOKEN_CMD` at it
 Logseq delivery copies the rendered daily digest and ranked overview into a Logseq graph.
 When the current track report is available, the same sync updates the stable
 `<Track Name> Source Health` page. Only the digest gets a journal entry.
+The health page includes a checksum in an HTML comment. Sync leaves existing
+personal pages and edited reports untouched. To resume updates, move the page
+with your notes to a different name before the next run.
 
 Set `LOGSEQ_GRAPH_DIR` in `.env.local`, either by rerunning setup:
 
