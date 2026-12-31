@@ -553,6 +553,20 @@ def test_persistent_source_failure_is_visible_even_without_a_review_queue(workfl
         assert current["run_id"] == read(root, f"artifacts/discovery/demo/{day}.json")["source_health"]["run_id"]
         assert bool(current["changes"]) == (expected == "failing")
         assert "Local Careers" in (root / "tracks/demo/source_health.md").read_text()
+        page = root / "graph/pages/Demo Source Health.md"
+        assert page.read_bytes() == (root / "tracks/demo/source_health.md").read_bytes()
+        digest = (root / f"tracks/demo/digests/{day}.md").read_text()
+        assert ("Source health changes" in digest) == (expected == "failing")
+        assert (root / f"graph/pages/Demo Job Digest {day}.md").read_text() == digest
     assert not (root / "agent-invocations.txt").exists()
     assert "Local Careers" in (root / store / "overview.md").read_text()
     assert "source_health" not in read(root, "artifacts/digests/demo/2030-01-16.json")
+
+    # A new attempt can reuse the structured digest. It must not repeat the warning.
+    structured = root / "artifacts/digests/demo/2030-01-16.json"
+    previous = structured.read_bytes()
+    result, log = run("2030-01-16")
+    assert result.returncode == 0, log
+    assert structured.read_bytes() == previous
+    assert "Source health changes" not in (root / "tracks/demo/digests/2030-01-16.md").read_text()
+    assert read(root, f"{store}/current/demo.json")["sources"][0]["persistent"]
