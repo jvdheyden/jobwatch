@@ -1,0 +1,35 @@
+[
+  {
+    "id": "example-security-engineer",
+    "text": "Security Engineer",
+    "hostedUrl": "https://jobs.lever.co/example/structured-engineer",
+    "categories": {"team": "Engineering", "location": "Berlin"},
+    "descriptionPlain": "Our team builds tools for observatories.",
+    "additionalPlain": "The team works from Berlin twice a week.",
+    "lists": [
+      {"text": "Benefits &amp; Perks", "content": "<li>Annual learning allowance.</li>"},
+      {"text": "Your first month", "content": "<li>Pair with the observatory maintenance team.</li>"},
+      {"text": "<b>Core Responsibilities:</b>", "content": "<li>Maintain access controls.</li><li>Improve logging &amp; monitoring.</li>"},
+      {"text": "YOU MUST HAVE:", "content": "<li>Experience reviewing access controls.</li>"},
+      {"text": "Nice to have", "content": "<li>Familiarity with observatory operations.</li>"},
+      {"text": ["malformed label"], "content": "<li>Regular travel to observatories.</li>"},
+      {"text": "Malformed declaration", "content": "<![bogus]>"},
+      {"text": "Empty entry", "content": "<ul><li>&nbsp;</li></ul>"},
+      {"text": "Malformed entry", "content": ["malformed body"]},
+      null
+    ]
+  },
+  {
+    "text": "Support Specialist",
+    "hostedUrl": "https://jobs.lever.co/example/list-only-term",
+    "descriptionPlain": "Coordinate with site operators.",
+    "lists": [{"text": "Duties", "content": "<li>Follow site security procedures.</li>"}]
+  },
+  {
+    "text": "Security Lead",
+    "hostedUrl": "https://jobs.lever.co/example/plain-lead",
+    "descriptionPlain": "Run the   monitoring rotation.",
+    "additionalPlain": "Work with the team in Berlin.",
+    "lists": [{"text": "Responsibilities", "content": "<div>&nbsp;</div>"}, false]
+  }
+]
