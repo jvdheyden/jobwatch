@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from collections.abc import Iterable
 from html import unescape
 from html.parser import HTMLParser
 from typing import Any
@@ -353,3 +354,82 @@ def set_candidate_description(
         candidate.description = cleaned
     candidate.description_source = source
     candidate.description_failure_reason = None
+
+
+def _fit_section(prefix: str, body: str, limit: int) -> str:
+    # Prefer actual text to a heading alone or a bare ellipsis.
+    if len(prefix) + min(4, len(body)) > limit:
+        prefix = ""
+    available = limit - len(prefix)
+    return prefix + (truncate_text(body, available) if available > 3 else body[:available].rstrip())
+
+
+def _section_separator(previous: str) -> str:
+    # The canonical writer collapses newlines. Keep a boundary before each heading.
+    if not previous:
+        return ""
+    return " " if previous.endswith((".", "!", "?", ";")) else "; "
+
+
+def _join_sections(parts: list[str]) -> str:
+    text = ""
+    for part in parts:
+        text += _section_separator(text) + part
+    return text
+
+
+def set_candidate_description_sections(
+    candidate: Candidate,
+    sections: Iterable[tuple[str, str]],
+    *,
+    extra_sections: Iterable[tuple[str, str]] = (),
+    char_budget: int = JD_DESCRIPTION_CHAR_BUDGET,
+    source: DescriptionSource = "unknown",
+) -> None:
+    """Share the budget among role sections, then append optional context in order.
+
+    Providers supply (heading, plain text) pairs in display order. Use an
+    empty heading for unlabeled text.
+    """
+    if char_budget <= 0:
+        return
+
+    seen: set[str] = set()
+
+    def distinct(items: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
+        result = []
+        for heading, body in items:
+            body = normalize_whitespace(body)
+            if not body or body in seen:
+                continue
+            seen.add(body)
+            heading = normalize_whitespace(heading).rstrip(": ")
+            result.append((f"{heading}: " if heading else "", body))
+        return result
+
+    role = distinct(sections)
+    extras = distinct(extra_sections)
+    parts = [prefix + body for prefix, body in role]
+
+    text = _join_sections(parts)
+    if len(text) > char_budget:
+        # Allow one body character plus up to two separator characters per
+        # section. Fit short sections first so longer ones share the rest.
+        count = min(len(role), (char_budget + 2) // 3)
+        remaining = char_budget - 2 * (count - 1)
+        for n, index in enumerate(sorted(range(count), key=lambda i: len(parts[i]))):
+            parts[index] = _fit_section(*role[index], remaining // (count - n))
+            remaining -= len(parts[index])
+        text = _join_sections(parts[:count])
+        candidate.description_truncated = True
+    else:
+        for prefix, body in extras:
+            separator = _section_separator(text)
+            available = char_budget - len(text) - len(separator)
+            if len(prefix) + len(body) > available:
+                candidate.description_truncated = True
+                if available > 0 and (not text or available >= len(prefix) + 4):
+                    text += separator + _fit_section(prefix, body, available)
+                break
+            text += separator + prefix + body
+    set_candidate_description(candidate, text, char_budget=char_budget, source=source)

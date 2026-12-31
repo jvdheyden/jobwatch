@@ -128,6 +128,28 @@ A later body write replaces the provenance and clears prior failure metadata.
 Use `helpers.merge_candidate` when deduplicating by URL so diagnostics follow
 the retained text.
 
+When a provider exposes separate duties and qualifications, extract their
+plain text and pass ordered `(heading, body)` pairs to the section writer.
+Use the source's labels or an empty heading for unlabeled text.
+
+```python
+helpers.set_candidate_description_sections(
+    candidate,
+    [("Responsibilities", duties), ("Minimum qualifications", requirements)],
+    extra_sections=[("", overview), ("Benefits", benefits)],
+    source="listing_api",
+)
+```
+
+Role sections share the description budget so a long first section leaves
+room for qualifications. Optional sections use remaining space in order.
+The helper normalizes whitespace, skips empty bodies and keeps the first
+copy of repeated text. Clipping or omitting distinct content sets
+`description_truncated`. The usual description writer handles provenance.
+If role sections are empty, the extras alone can populate the description
+and prevent fallback enrichment. Omit those extras when a detail fetch
+should take precedence.
+
 When a provider already handles a failed description read and can attribute
 it to a candidate, record a bounded `description_failure_reason`.
 `http.description_request_failure(exc)` maps typed request outcomes. Leave the
