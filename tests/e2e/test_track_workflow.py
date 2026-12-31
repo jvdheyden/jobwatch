@@ -538,3 +538,21 @@ def test_standalone_workflow_smoke_uses_same_agent_boundary(repo_root, tmp_path,
     assert result.returncode == 0, result.stdout + result.stderr
     root = tmp_path / 'smoke/root'
     assert read(root, 'tracks/test_workflow/seen_jobs.json')['jobs'][0]['title'] == 'Cryptography Advisor'
+
+
+def test_persistent_source_failure_is_visible_even_without_a_review_queue(workflow):
+    root, board, run = workflow
+    board["status"] = 503
+    store = "artifacts/source-health"
+    for day, expected in (("2030-01-15", "degraded"), ("2030-01-16", "failing")):
+        result, log = run(day)
+        assert result.returncode == 0, log
+        current = read(root, f"{store}/current/demo.json")
+        assert current["sources"][0]["overall"] == expected
+        assert current["sources"][0]["evidence"]["review"]["queued"] == 0
+        assert current["run_id"] == read(root, f"artifacts/discovery/demo/{day}.json")["source_health"]["run_id"]
+        assert bool(current["changes"]) == (expected == "failing")
+        assert "Local Careers" in (root / "tracks/demo/source_health.md").read_text()
+    assert not (root / "agent-invocations.txt").exists()
+    assert "Local Careers" in (root / store / "overview.md").read_text()
+    assert "source_health" not in read(root, "artifacts/digests/demo/2030-01-16.json")

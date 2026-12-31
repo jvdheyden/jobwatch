@@ -128,3 +128,15 @@ def test_health_commands_validate_scope_and_only_rebuild_publishes_current(store
     current = json.loads(path.read_text())
     assert current["sources"][0]["overall"] == "unknown"
     assert current["changes"] == []
+    report = store / "tracks/one/source_health.md"
+    assert "Board" in report.read_text()
+    assert (store / "artifacts/source-health/overview.md").is_file()
+    assert json.loads((store / "artifacts/source-health/overview.json").read_text())
+    for args in (("report", "--track", "one"), ("inspect", "--track", "one", "--source", "board")):
+        result = invoke(*args)
+        assert result.returncode == 0, result.stderr
+        assert "Board" in result.stdout
+        assert "private" not in result.stdout
+    assert invoke("report", "--unhealthy").returncode == 0
+    assert invoke("inspect", "--track", "one", "--source", "missing").returncode != 0
+    assert invoke("report", "--track", "../one").returncode != 0

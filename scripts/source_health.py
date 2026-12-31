@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record discovery evidence, rebuild current assessments or replay source health history."""
+"""Record discovery evidence, rebuild current assessments and inspect source health."""
 
 import argparse
 from datetime import date
@@ -19,10 +19,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     today = os.environ.get("JOB_AGENT_TODAY") or date.today().isoformat()
-    for name in ("record", "finalize", "backfill", "rebuild", "replay"):
+    for name in ("record", "finalize", "backfill", "rebuild", "replay", "report", "inspect"):
         command = commands.add_parser(name)
         command.add_argument("--root", type=Path, default=ROOT)
-        command.add_argument("--track", required=name != "replay")
+        command.add_argument("--track", required=name not in ("replay", "report"))
+        if name == "report":
+            command.add_argument("--unhealthy", action="store_true")
+        if name == "inspect":
+            command.add_argument("--source", required=True)
         if name == "replay":
             command.add_argument("--since", required=True)
             command.add_argument("--as-of", default=today)
@@ -43,6 +47,14 @@ def main() -> int:
     try:
         if args.track is not None:
             observations.validate_track(args.track)
+        if args.command in ("report", "inspect"):
+            from health import reports
+
+            if args.command == "report":
+                print(reports.report(args.root, args.track, args.unhealthy))
+            else:
+                print(reports.inspect_source(args.root, args.track, args.source))
+            return 0
         if args.command == "backfill":
             print(json.dumps(observations.backfill(args.root, args.track)))
             return 0
@@ -65,7 +77,10 @@ def main() -> int:
             }
             print(json.dumps(result, indent=2, ensure_ascii=False))
         else:
-            evaluation.refresh(args.root, args.track, getattr(args, "date", today))
+            current = evaluation.refresh(args.root, args.track, getattr(args, "date", today))
+            from health import reports
+
+            reports.render(args.root, current)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
         print("Source health data unavailable.", file=sys.stderr)
         return 1
