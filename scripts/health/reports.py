@@ -78,7 +78,7 @@ def _name(value: object, fallback: str) -> str:
         return fallback
     label = " ".join(value[:160].split())
     label = "".join(char for char in label if not unicodedata.category(char).startswith("C"))
-    if "?" in value or _URL.search(label):
+    if "?" in value.rstrip("?") or _URL.search(label):
         return fallback
     return label.strip() or fallback
 
