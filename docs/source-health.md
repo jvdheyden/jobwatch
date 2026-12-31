@@ -1,0 +1,103 @@
+# Source health
+
+Source health summarizes repeated discovery checks for each configured source
+in a track. It helps distinguish temporary failures from gaps worth investigating.
+A healthy check confirms execution of the configured search. It cannot establish
+that the search finds every relevant posting.
+
+## Local history and replay
+
+Normal runs update `artifacts/source-health/current/<track>.json` under
+`JOB_AGENT_ROOT` after recording discovery. A later review failure leaves
+that evidence available. Finalizing a review adds counts for the matching
+attempt without counting another check. Assessments are advisory. They leave
+discovery, scheduling, review, ranking and source configuration unchanged.
+
+To include saved discovery history for a track named `example`, run
+
+```bash
+./.venv/bin/python scripts/source_health.py backfill --track example
+./.venv/bin/python scripts/source_health.py rebuild --track example
+```
+
+Backfill imports dated discovery snapshots. Rebuild regenerates the current
+assessment as of today. Repeating these steps with the same inputs preserves
+the same history. Older snapshots may lack earlier attempts, reliable retrieval
+settings or description diagnostics.
+
+To simulate a date range without changing files or sending notifications, run
+
+```bash
+./.venv/bin/python scripts/source_health.py replay --track example \
+  --since 2026-01-01 --as-of 2026-03-31 --compare
+```
+
+Omit `--track` to replay across tracks or `--as-of` to end today. Replay reads
+recorded observations, including earlier context for streaks. Output is keyed by
+track. Each summary counts independent source checks in the inclusive window,
+superseded same-day attempts, checks with unverified settings, transitions and
+suppressed updates. A suppressed update is another check during an open incident
+without a new alert or confirmed recovery.
+
+Each change records its triggering date and run. `detected_after_days` measures
+calendar days from the first contributing check to detection.
+`recovered_after_days` measures days from detection to confirmed recovery.
+`--compare` adds a second simulation requiring one extra qualifying check for
+each escalation threshold. Recovery requirements stay fixed. Compare how often
+problems surface, which disappear and how long detection takes. Check examples
+against the original board before changing policy. Replay cannot reconstruct
+overwritten attempts or establish actual delivery.
+
+## Which checks count
+
+* Each track subscription has its own history. The latest valid attempt for
+  that source on each date counts once. A later run that skips the source
+  leaves the earlier check intact. A day without a check adds no evidence.
+* Changing the board, provider or effective retrieval fingerprint resets the
+  sequence, including when reverting to a previous configuration. Replay
+  groups consecutive historical checks with unknown settings on the same board
+  and provider for diagnosis. Those changes have `configuration_verified` set
+  to false. They cannot establish current health or extend a live streak.
+* A gap over 62 days makes evidence stale and starts a fresh sequence on the
+  next check. This conservative limit allows two monthly intervals. An unknown
+  or stale source does not generate a failure or recovery.
+* The assessment includes every configured source, even one without checks.
+  `last_checked` is the latest observed attempt. `last_complete` tracks
+  complete execution in the comparable sequence. `since` dates the current
+  assessed state. The evidence includes counts, observed reasons and separately
+  identified inferences. Review counts describe workload only.
+
+## Policy version 1
+
+| Evidence on independent dates | Assessment |
+| --- | --- |
+| Complete execution, including a confirmed empty board | Healthy availability |
+| One failure or partial check | Degraded availability |
+| Two consecutive checks that failed or were partial with both zero enumerated jobs and zero matches, in any combination | Failing availability |
+| Three consecutive partial checks, including a mix with and without results | Persistent degradation unless already failing |
+| Two qualifying checks with at least 90% missing descriptions on each | Failing descriptions |
+| Three qualifying checks with less than 70% usable descriptions on each | Persistent description degradation unless already failing |
+
+Availability describes whether discovery could complete. Enumeration is healthy
+when a complete check reports a count. Incomplete execution can also reflect a
+matching problem. Enumeration stays unknown in that case unless a pagination
+signal suggests degradation. Enumerating jobs with zero matches still counts
+as useful listing evidence.
+
+Description checks require at least five emitted candidates per observation.
+The [description classifier](architecture.md#description-diagnostics) supplies
+a heuristic, so one weak sample cannot trigger an incident. Smaller samples,
+empty boards and absent diagnostics neither confirm nor clear a description
+problem. Only qualifying samples advance its streaks.
+
+The most severe supported problem determines overall health. Once a problem
+persists, one successful comparable check means recovering and two confirm
+recovery. Availability needs complete checks. Descriptions need qualifying
+samples with at least 70% usable text. A recovery is reported only after
+all persistent problems clear and overall health is healthy.
+
+The current assessment exposes only new persistent issues, additional or
+worsening issues and confirmed recoveries for its exact date and latest
+discovery attempt. Equivalent same-day transitions belong to the first
+triggering attempt. A later correction replaces that day's evidence for
+replay and future streaks. An empty rerun cannot repeat an earlier warning.
