@@ -236,10 +236,14 @@ def enrich_candidate_descriptions(
             from discover.sources.workday import workday_html_description as extract_description
 
             description_source = "structured_data"
+        elif coverage.discovery_mode == "auswaertiges_amt_json":
+            from discover.sources.public_service import auswaertiges_amt_description as extract_description
         else:
             extract_description = helpers.visible_text_from_html
 
-        def fetch_description(url: str, timeout: int) -> tuple[str | None, DescriptionSource, DescriptionFailure | None]:
+        def fetch_description(
+            url: str, timeout: int,
+        ) -> tuple[str | list[tuple[str, str]] | None, DescriptionSource, DescriptionFailure | None]:
             html = http.fetch_text(url, timeout, headers=headers) if headers else http.fetch_text(url, timeout)
             empty_reason = "empty_response" if not html.strip() else None
             if coverage.discovery_mode == "eightfold_api":
@@ -276,6 +280,11 @@ def enrich_candidate_descriptions(
             continue
         if text is None:
             closed_urls.add(url)
+            continue
+        if isinstance(text, list):
+            helpers.set_candidate_description_sections(candidate, text, char_budget=char_budget, source=provenance)
+            if not candidate.description:
+                candidate.description_failure_reason = empty_reason or "extraction_failed"
             continue
         if coverage.discovery_mode == "bundeswehr_jobsuche" and is_bundeswehr_loading_shell(text):
             candidate.description_failure_reason = "application_shell"

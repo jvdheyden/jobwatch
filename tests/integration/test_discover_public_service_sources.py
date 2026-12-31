@@ -101,7 +101,8 @@ def test_discover_recruitee_inline_extracts_published_quantum_systems_roles(monk
     assert candidate.matched_terms == ["cryptography", "privacy-preserving"]
 
 
-def test_discover_verfassungsschutz_rss_filters_to_relevant_roles(monkeypatch):
+@pytest.mark.parametrize("detail_available", [True, False])
+def test_discover_verfassungsschutz_rss_filters_to_relevant_roles(monkeypatch, detail_available):
     source = discover_jobs.SourceConfig(
         source="Verfassungsschutz",
         url="https://www.verfassungsschutz.de/jobs",
@@ -153,9 +154,14 @@ def test_discover_verfassungsschutz_rss_filters_to_relevant_roles(monkeypatch):
         """,
     }
 
+    requests = []
+
     def fake_fetch_text(url: str, timeout_seconds: int) -> str:
+        requests.append(url)
         if url == discover_jobs.VERFASSUNGSSCHUTZ_RSS_URL:
             return xml_text
+        if not detail_available and url.endswith("/refleitung-cyberabwehr.html"):
+            raise TimeoutError("Detail page unavailable")
         return detail_pages[url]
 
     monkeypatch.setattr(discover_http, "fetch_text", fake_fetch_text)
@@ -166,18 +172,31 @@ def test_discover_verfassungsschutz_rss_filters_to_relevant_roles(monkeypatch):
         timeout_seconds=5,
     )
 
-    assert coverage.status == "complete"
+    assert coverage.status == ("complete" if detail_available else "partial")
     assert coverage.enumerated_jobs == 2
     assert coverage.direct_job_pages_opened == 2
     assert coverage.matched_jobs == 1
     candidate = coverage.candidates[0]
     assert candidate.title == "Referatsleitungen (m/w/d) im Bereich Cyberabwehr"
     assert candidate.url.endswith("/refleitung-cyberabwehr.html")
+    if not detail_available:
+        assert candidate.description == ""
+        assert candidate.description_source == "unknown"
+        assert "affected roles fall back to feed metadata" in coverage.limitations[0]
+        return
     assert candidate.location == "Berlin, Köln"
     assert candidate.alternate_url == "https://bewerbung.example/refleitung"
     assert "Deadline: 17. April 2026" in candidate.notes
     assert "Tasks: Sie leiten ein Team in der Cyberabwehr und beraten zu IT-Sicherheit." in candidate.notes
     assert "Profile: Master in Informatik, Mathematik oder Cybersecurity." in candidate.notes
+    enrich_candidate_descriptions(coverage, timeout_seconds=5)
+
+    assert requests == [discover_jobs.VERFASSUNGSSCHUTZ_RSS_URL, *detail_pages]
+    assert candidate.description.startswith("Ihre Aufgaben: Sie leiten ein Team in der Cyberabwehr")
+    assert "Ihr Profil: Master in Informatik, Mathematik oder Cybersecurity." in candidate.description
+    assert "Wir bieten: Unbefristete Einstellung" in candidate.description
+    assert "Zum Bewerbungsportal" not in candidate.description
+    assert candidate.description_source == "html"
 
 
 def test_discover_ecb_avature_rss_extracts_digital_euro_roles(monkeypatch):
@@ -423,7 +442,30 @@ def test_discover_auswaertiges_amt_json_extracts_structured_listings(monkeypatch
     html = """
     <form action="/ajax/json-filterlist/de/karriere/stellenanzeigen/2544254-2544254"></form>
     """
+    detail_url = f"{source.url}/referent-it-sicherheit/999999"
+    detail_html = f"""
+    <header>Navigation und Sprachauswahl</header>
+    <main>
+      <h1>Referent*in IT-Sicherheit im Auswärtigen Dienst</h1>
+      <h2>In Berlin arbeiten, weltweit wirken!</h2>
+      <p>Willkommen auf der Karriereseite.</p>
+      <h3 class="rte__heading3">Ihre Aufgaben</h3>
+      <p>Sie prüfen die Sicherheitsarchitektur der Auslandsvertretungen.</p>
+      <p>{"Sie dokumentieren technische Änderungen und stimmen die Umsetzung mit den zuständigen Teams ab. " * 20}</p>
+      <h3>Schwerpunkte Ihrer Arbeit im Bereich Netzbetrieb:</h3>
+      <ul><li>Sie bewerten die Netzwerksegmentierung.</li></ul>
+      <h4>Schwerpunkte im Bereich Client &amp; Software:</h4>
+      <ul><li>Sie prüfen Softwareupdates vor der Freigabe.</li></ul>
+      <h3>Unser Angebot</h3>
+      <p>Flexible Arbeitszeiten am Standort.</p>
+      <h3>Ihr <em>Profil</em> (erforderlich)</h3>
+      <ul><li>Abgeschlossenes Hochschulstudium der Informatik.</li></ul>
+      <h3>Haben wir Ihr Interesse geweckt?</h3>
+      <p>Informationen zur Bewerbung.</p>
+    </main>
+    """
     seen_endpoints: list[str] = []
+    seen_pages: list[str] = []
 
     def fake_fetch_json(url: str, timeout_seconds: int):
         seen_endpoints.append(url)
@@ -446,7 +488,11 @@ def test_discover_auswaertiges_amt_json_extracts_structured_listings(monkeypatch
             ]
         }
 
-    monkeypatch.setattr(discover_http, "fetch_text", lambda url, timeout_seconds: html)
+    def fake_fetch_text(url: str, timeout_seconds: int) -> str:
+        seen_pages.append(url)
+        return {source.url: html, detail_url: detail_html}[url]
+
+    monkeypatch.setattr(discover_http, "fetch_text", fake_fetch_text)
     monkeypatch.setattr(discover_http, "fetch_json", fake_fetch_json)
 
     coverage = discover_jobs.discover_auswaertiges_amt_json(
@@ -464,6 +510,60 @@ def test_discover_auswaertiges_amt_json_extracts_structured_listings(monkeypatch
     candidate = coverage.candidates[0]
     assert candidate.title == "Referent*in IT-Sicherheit im Auswärtigen Dienst"
     assert candidate.location == "Berlin"
+    enrich_candidate_descriptions(coverage, timeout_seconds=5, char_budget=560)
+
+    assert seen_pages == [source.url, detail_url]
+    assert candidate.description.startswith("Ihre Aufgaben: Sie prüfen die Sicherheitsarchitektur")
+    assert "Schwerpunkte Ihrer Arbeit im Bereich Netzbetrieb: Sie bewerten die Netzwerksegmentierung." in candidate.description
+    assert "Schwerpunkte im Bereich Client & Software: Sie prüfen Softwareupdates vor der Freigabe." in candidate.description
+    assert "Ihr Profil (erforderlich): Abgeschlossenes Hochschulstudium der Informatik." in candidate.description
+    assert "Navigation und Sprachauswahl" not in candidate.description
+    assert "Informationen zur Bewerbung." not in candidate.description
+    assert candidate.description_source == "html"
+    assert candidate.description_truncated
+    assert len(candidate.description) <= 560
+
+
+@pytest.mark.parametrize(("detail_html", "expected_description", "expected_failure"), [
+    (
+        "<main><h1>IT-Sicherheit</h1><h3>Ihre Aufgaben</h3><p> </p>"
+        "<h3>Ihr Profil (erforderlich)</h3><p>Sie kennen sichere Netzwerkarchitekturen.</p></main>",
+        "Ihr Profil (erforderlich): Sie kennen sichere Netzwerkarchitekturen.",
+        None,
+    ),
+    (
+        "<main><h3>Ihre Aufgaben<p>Sie prüfen sichere Konfigurationen.</p></main>",
+        "Ihre Aufgaben Sie prüfen sichere Konfigurationen.",
+        None,
+    ),
+    ("   ", "", "empty_response"),
+])
+def test_aa_http_detail_preserves_partial_or_unstructured_text(
+    monkeypatch, detail_html, expected_description, expected_failure,
+):
+    source_url = "https://www.auswaertiges-amt.de/de/karriere/stellenanzeigen"
+    source = discover_jobs.SourceConfig("Auswärtiges Amt", source_url, "auswaertiges_amt_json", None, "every_run")
+    endpoint = "/ajax/json-filterlist/de/karriere/stellenanzeigen/123-123"
+    detail_path = "/de/karriere/it/456-456"
+    pages = {
+        source.url: f'<form action="{endpoint}"></form>',
+        f"https://www.auswaertiges-amt.de{detail_path}": detail_html,
+    }
+    monkeypatch.setattr(discover_http, "fetch_text", lambda url, timeout: pages[url])
+    monkeypatch.setattr(discover_http, "fetch_json", lambda url, timeout: {"items": [{
+        "headline": "Referentin für IT-Sicherheit",
+        "link": detail_path,
+    }]})
+
+    coverage = discover_jobs.discover_auswaertiges_amt_json(source, ["IT-Sicherheit"], 5)
+    enrich_candidate_descriptions(coverage, timeout_seconds=5)
+
+    assert coverage.status == "complete"
+    assert coverage.limitations == []
+    candidate, = coverage.candidates
+    assert candidate.description == expected_description
+    assert candidate.description_failure_reason == expected_failure
+    assert candidate.description_source == ("html" if expected_description else "unknown")
 
 
 def test_discover_knds_jobboard_follows_listing_and_rejects_navigation(monkeypatch):

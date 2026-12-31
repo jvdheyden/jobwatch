@@ -10,6 +10,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
 from discover import helpers, http
 from discover.core import Candidate, Coverage, SourceConfig, failed_coverage
+from discover.descriptions import SCRIPT_STYLE_RE
 from discover.registry import SourceAdapter
 from discover.sources.service_bund import should_keep_service_bund_candidate
 
@@ -18,6 +19,11 @@ VERFASSUNGSSCHUTZ_RSS_URL = "https://www.verfassungsschutz.de/SiteGlobals/Functi
 AUSWAERTIGES_AMT_ACTION_RE = re.compile(
     r"""(?:action|data-?url)\s*=\s*(?P<quote>["'])(?P<endpoint>(?:https://[^/"']+)?/ajax/json-filterlist/[^"']+)(?P=quote)""",
     flags=re.IGNORECASE,
+)
+AUSWAERTIGES_AMT_MAIN_RE = re.compile(r"<main\b[^>]*>(.*?)</main\s*>", re.IGNORECASE | re.DOTALL)
+AUSWAERTIGES_AMT_HEADING_RE = re.compile(
+    r"<h(?P<level>[1-6])\b[^>]*>(?P<label>(?:(?!<h[1-6]\b).)*?)</h(?P=level)\s*>",
+    re.IGNORECASE | re.DOTALL,
 )
 BND_HTTP_HEADERS = {"User-Agent": "jobwatch"}
 BND_EMPTY_RE = re.compile(
@@ -112,6 +118,7 @@ def discover_verfassungsschutz_rss(source: SourceConfig, terms: list[str], timeo
             note_parts.append(f"published={published}")
 
         direct_job_pages_opened += 1
+        details: dict[str, str] = {}
         try:
             details = fetch_verfassungsschutz_job_details(link, timeout_seconds)
             if details["location"]:
@@ -154,19 +161,26 @@ def discover_verfassungsschutz_rss(source: SourceConfig, terms: list[str], timeo
         matched_terms = sorted(set(helpers.match_terms(searchable_text, terms)))
         if not should_keep_service_bund_candidate(title, matched_terms, searchable_text):
             continue
-        helpers.merge_candidate(
-            candidates_by_url,
-            Candidate(
-                employer=source.source,
-                title=title,
-                url=link,
-                source_url=source.url,
-                alternate_url=alternate_url,
-                location=location,
-                matched_terms=matched_terms,
-                notes="; ".join(note_parts),
-            ),
+        candidate = Candidate(
+            employer=source.source,
+            title=title,
+            url=link,
+            source_url=source.url,
+            alternate_url=alternate_url,
+            location=location,
+            matched_terms=matched_terms,
+            notes="; ".join(note_parts),
         )
+        tasks = details.get("tasks", "")
+        profile = details.get("profile", "")
+        if tasks or profile:
+            helpers.set_candidate_description_sections(
+                candidate,
+                [("Ihre Aufgaben", tasks), ("Ihr Profil", profile)],
+                extra_sections=[("Wir bieten", details.get("offer", ""))],
+                source="html",
+            )
+        helpers.merge_candidate(candidates_by_url, candidate)
 
     limitations: list[str] = []
     status = "complete"
@@ -203,6 +217,36 @@ def _aa_endpoint(source_url: str, html: str) -> str:
     if urlparse(endpoint).netloc != urlparse(source_url).netloc:
         raise ValueError("Auswärtiges Amt listing points to an unexpected JSON feed host")
     return endpoint
+
+
+def auswaertiges_amt_description(html: str) -> str | list[tuple[str, str]]:
+    """Extract role sections from a vacancy, falling back to visible page text."""
+    markup = re.sub(r"<!--.*?-->", "", SCRIPT_STYLE_RE.sub("", html), flags=re.DOTALL)
+    main = AUSWAERTIGES_AMT_MAIN_RE.search(markup)
+    sections: list[tuple[str, str]] = []
+    if main:
+        body = main[1]
+        headings = list(AUSWAERTIGES_AMT_HEADING_RE.finditer(body))
+        section_level = 0
+        in_duties = False
+        for index, match in enumerate(headings):
+            level = int(match["level"])
+            label = helpers.visible_text_from_html(match["label"]).rstrip(": ")
+            key = label.casefold()
+            if key in {"ihre aufgaben", "ihr profil", "ihr profil (erforderlich)"}:
+                section_level = level
+                in_duties = key == "ihre aufgaben"
+            elif not section_level or (
+                level <= section_level and not (in_duties and key.startswith("schwerpunkte"))
+            ):
+                section_level = 0
+                in_duties = False
+                continue
+            end = headings[index + 1].start() if index + 1 < len(headings) else len(body)
+            text = helpers.visible_text_from_html(body[match.end():end])
+            if text:
+                sections.append((label, text))
+    return sections or helpers.visible_text_from_html(html)
 
 
 def _aa_request_failure(source: SourceConfig, terms: list[str], stage: str, exc: Exception) -> Coverage:
