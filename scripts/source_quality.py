@@ -8,7 +8,6 @@ import json
 import re
 import subprocess
 import sys
-import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import unescape
@@ -17,13 +16,28 @@ from typing import Any, Callable
 
 from source_evidence import identity_url, matches_posting, INDEPENDENT_PROVENANCES
 from discover.constants import DEFAULT_TIMEOUT_SECONDS
+from discover.descriptions import (
+    CANDIDATE_DESCRIPTION_DIAGNOSTICS,
+    DESCRIPTION_ROLE_CONTEXT_RE,
+    HTML_TAG_RE,
+    NO_BODY_RE,
+    ROLE_HEADINGS,
+    SCRIPT_STYLE_RE,
+    description_status,
+    description_text,
+    is_bundeswehr_loading_shell,
+    normalize_for_matching,
+    normalize_whitespace,
+    role_excerpt as find_role_excerpt,
+    substantive_role_section,
+)
 from discover.helpers import match_terms
 from discover.http import ssl_context
 from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 
 from agent_provider import build_reviewer_command, resolve_model_policy
-from discover.helpers import LinkCollector, is_bundeswehr_loading_shell
+from discover.helpers import LinkCollector
 
 
 USER_AGENT = "job-agent-source-quality/0.1"
@@ -31,8 +45,6 @@ DEFAULT_REVIEW_TIMEOUT_SECONDS = 120
 REVIEWER_MAX_CANDIDATES = 10
 LISTING_SAMPLE_CHAR_BUDGET = 8000
 LISTING_SAMPLE_MAX_LINKS = 200
-HTML_TAG_RE = re.compile(r"<[^>]+>")
-SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1\s*>", flags=re.IGNORECASE | re.DOTALL)
 NON_JOB_TITLE_MARKERS = (
     "open positions",
     "open jobs",
@@ -56,47 +68,6 @@ NON_JOB_URL_MARKERS = (
 DETAIL_FIELD_KEYS = ("tasks", "responsibilities", "qualifications", "requirements", "profile", "JobDesc", "RequireDesc")
 HIGH_VOLUME_CANDIDATE_THRESHOLD = 40
 DETAIL_SAMPLE_LIMIT = 3
-ROLE_HEADINGS = (
-    r"what you'll (?:do|need)|what you (?:will do|need)|your (?:tasks|profile)|"
-    r"ihre aufgaben|ihr profil|job description|(?:required|minimum|preferred) qualifications|"
-    r"responsibilit(?:y|ies)|requirements|qualifications|aufgaben|anforderungen|tasks|profile"
-)
-DESCRIPTION_ROLE_CONTEXT_RE = re.compile(
-    rf"(?:^|[.!?;\n]\s*)(?:{ROLE_HEADINGS})\b\s*:?\s*"
-    r"|\b(?:what you'll (?:do|need)|what you (?:will do|need)|your tasks|ihre aufgaben|ihr profil|"
-    r"(?:minimum|preferred) qualifications)\s*:?\s*",
-    re.MULTILINE,
-)
-ROLE_PROSE_RE = re.compile(
-    r"(?:^|[.!?;\n]\s*)(?:"
-    r"(?:in this role,? |as (?:an?|the) [^.!?;\n]{2,65},? )?(?:you(?:'ll| will)|the successful candidate will) |"
-    r"(?:design|develop|build|maintain|implement|manage|lead|analyse|analyze|conduct|coordinate|"
-    r"support|evaluate|write|monitor|operate|research|oversee|collaborate|review) |"
-    r"(?:sie (?:entwickeln|betreuen|leiten|analysieren|koordinieren|uberwachen|verantworten|"
-    r"planen|implementieren|bearbeiten|unterstutzen|sind verantwortlich)|du (?:entwickelst|betreust|leitest|analysierst)|"
-    r"(?:entwicklung|betreuung|wartung|implementierung|betrieb) (?:von|der|des|fur)) |"
-    r"(?:experience (?:with|in)|erfahrung (?:mit|in)|(?:a )?(?:bachelor|master|ph\.?d\.?)(?:'s)? (?:degree )?in|"
-    r"degree in|abgeschlossenes studium|abgeschlossene (?:berufs)?ausbildung|"
-    r"\d+\+? (?:years|jahre)(?: of experience| berufserfahrung)?)\b\s*)",
-    re.MULTILINE,
-)
-# Reject recognizable shells and common non-role sections. Unclassified prose
-# remains eligible for review.
-NO_BODY_RE = re.compile(
-    r"^\s*(?:"
-    r"(?:please wait[,. ]+)?loading\b|(?:bitte warten[,. ]+)?(?:wird )?geladen\b|"
-    r"(?:you(?:'re| are) )?not logged in\b|(?:please )?(?:log|sign) in\b|(?:bitte )?melden sie sich an\b|anmelden\b|"
-    r"enable javascript\b|access denied\b|verify (?:that )?you are human\b)"
-)
-NON_ROLE_TEXT_RE = re.compile(
-    r"^(?:about (?:us|\w+)[.!:]|uber uns\b|careers\b|"
-    r"(?:(?:our|your) )?benefits\b|(?:unsere |ihre )?vorteile\b|(?:competitive )?salary\b|compensation\b|"
-    r"(?:we offer|wir bieten|learn more|read more|find out more|apply now|jetzt bewerben|"
-    r"skip to|contact us|privacy policy|cookie policy|deadline|bewerbungsfrist|paid time off|"
-    r"home|menu|browse jobs|equal opportunity|be redirected|enjoy|be eligible|have access to|"
-    r"receive (?:an? )?(?:competitive|generous|health|paid|equity|salary|benefits))\b)"
-)
-HTML_BLOCK_RE = re.compile(r"</?(?:h[1-6]|p|div|li|ul|ol|section|br)\b[^>]*>", re.IGNORECASE)
 NOTE_SECTION_RE = re.compile(r"(?:^|[;\n]\s*)([\w ]+):\s*")
 
 
@@ -122,10 +93,6 @@ def generated_at() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def normalize_whitespace(value: str) -> str:
-    return re.sub(r"\s+", " ", value or "").strip()
-
-
 def strip_html_fragment(value: str) -> str:
     return normalize_whitespace(unescape(HTML_TAG_RE.sub(" ", value or "")))
 
@@ -138,17 +105,6 @@ def truncate_text(value: str, limit: int = 400) -> str:
     if boundary == -1 or boundary < limit // 2:
         boundary = limit - 3
     return text[:boundary].rstrip() + "..."
-
-
-# Typographic apostrophes would be dropped by the ASCII step below, turning
-# "What you’ll do" into "what youll do", which no marker matches.
-APOSTROPHE_TRANSLATION = str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'"})
-
-
-def normalize_for_matching(value: str) -> str:
-    normalized = unicodedata.normalize("NFKD", (value or "").translate(APOSTROPHE_TRANSLATION))
-    ascii_text = normalized.encode("ascii", "ignore").decode("ascii")
-    return ascii_text.lower()
 
 
 def normalize_url_without_fragment(value: str) -> str:
@@ -235,68 +191,22 @@ def _suspicious_candidate(candidate: dict[str, Any]) -> list[str]:
     return reasons
 
 
-def _description_text(value: Any) -> str:
-    if not isinstance(value, str):
-        return ""
-    visible = SCRIPT_STYLE_RE.sub(" ", value)
-    visible = HTML_BLOCK_RE.sub("\n", visible)
-    visible = unescape(HTML_TAG_RE.sub(" ", visible))
-    return "\n".join(line for part in visible.splitlines() if (line := normalize_whitespace(part)))
-
-
-def _substantive_role_section(text: str) -> bool:
-    text = text.strip(" .:;-")
-    if not text or NO_BODY_RE.match(text) or NON_ROLE_TEXT_RE.match(text):
-        return False
-    chunks = re.split(r"[;.!?]\s+|\n", text)
-    end = next((index for index, chunk in enumerate(chunks) if NON_ROLE_TEXT_RE.match(chunk)), len(chunks))
-    text = " ".join(chunks[:end])
-    # A section label needs actual content. Empty placeholders and other
-    # headings alone do not describe duties or qualifications.
-    text = re.sub(r"\b(?:include[sd]?|the following|unknown|not available|n/a)\b", "", text).strip()
-    text = re.sub(rf"\b(?:{ROLE_HEADINGS})\b", "", text).strip(" .:;-")
-    return not NON_ROLE_TEXT_RE.match(text) and len(re.findall(r"\b[a-z0-9]{2,}\b", text)) >= 2
-
-
-def _role_excerpt(text: str) -> str:
-    headings = list(DESCRIPTION_ROLE_CONTEXT_RE.finditer(text))
-    for index, heading in enumerate(headings):
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
-        if _substantive_role_section(text[heading.end():end]):
-            return text[heading.start():end].lstrip(" .;!?:")
-    for match in ROLE_PROSE_RE.finditer(text):
-        if _substantive_role_section(text[match.end():]):
-            return text[match.start():].lstrip(" .;!?:")
-    return ""
-
-
-def description_status(value: Any) -> str:
-    text = normalize_for_matching(_description_text(value))
-    if text in {"", "unknown", "n/a", "none"} or NO_BODY_RE.match(text) or is_bundeswehr_loading_shell(text):
-        return "missing"
-    if _role_excerpt(text):
-        return "usable"
-    if DESCRIPTION_ROLE_CONTEXT_RE.match(text) or NON_ROLE_TEXT_RE.match(text):
-        return "missing"
-    return "ambiguous"
-
-
 def _detail_outside_description(candidate: dict[str, Any]) -> tuple[str, str] | None:
     for field in DETAIL_FIELD_KEYS:
         value = candidate.get(field)
         if isinstance(value, list):
             value = ". ".join(item for item in value if isinstance(item, str))
-        if _substantive_role_section(normalize_for_matching(_description_text(value))):
+        if substantive_role_section(normalize_for_matching(description_text(value))):
             return field, value
 
-    notes = _description_text(candidate.get("notes"))
+    notes = description_text(candidate.get("notes"))
     sections = list(NOTE_SECTION_RE.finditer(notes))
     for index, section in enumerate(sections):
         if not re.fullmatch(rf"{ROLE_HEADINGS}|job|description", section[1], re.IGNORECASE):
             continue
         end = sections[index + 1].start() if index + 1 < len(sections) else len(notes)
         excerpt = notes[section.end():end].strip()
-        if _substantive_role_section(normalize_for_matching(excerpt)):
+        if substantive_role_section(normalize_for_matching(excerpt)):
             return "notes", excerpt
     if not sections and description_status(notes) == "usable":
         return "notes", notes
@@ -320,7 +230,7 @@ def _assess_descriptions(
         excerpt = normalize_whitespace(normalize_for_matching(role_excerpt)).rstrip(" .")
         if heading := DESCRIPTION_ROLE_CONTEXT_RE.match(excerpt):
             excerpt = excerpt[heading.end():]
-        body = normalize_whitespace(normalize_for_matching(_description_text(candidate.get("description"))))
+        body = normalize_whitespace(normalize_for_matching(description_text(candidate.get("description"))))
         if excerpt and re.search(rf"(?<!\w){re.escape(excerpt)}(?!\w)", body):
             # The outside text is already stored. The body still needs semantic review.
             statuses[index] = "ambiguous"
@@ -344,14 +254,14 @@ def _assess_descriptions(
     unavailable = 0
     for url, index in pending_samples.items():
         try:
-            raw_text = normalize_for_matching(_description_text(fetcher(url, timeout_seconds)))
+            raw_text = normalize_for_matching(description_text(fetcher(url, timeout_seconds)))
         except Exception:
             unavailable += 1
             continue
         if NO_BODY_RE.match(raw_text) or is_bundeswehr_loading_shell(raw_text):
             unavailable += 1
             continue
-        if role_text := _role_excerpt(raw_text):
+        if role_text := find_role_excerpt(raw_text):
             record_role_evidence(index, "official posting", role_text)
 
     usable = statuses.count("usable")
@@ -378,7 +288,7 @@ def _description_omission(candidate: dict[str, Any], origin: str, role_excerpt: 
     return {
         "title": candidate.get("title") or "",
         "url": candidate.get("url") or "",
-        "description_excerpt": truncate_text(_description_text(candidate.get("description")), 140),
+        "description_excerpt": truncate_text(description_text(candidate.get("description")), 140),
         "role_text_source": origin,
         "role_text_excerpt": role_excerpt,
     }
@@ -962,6 +872,14 @@ def review_source_with_llm(
         artifact_path, source, canary_title, canary_url, timeout_seconds,
         ambiguous_description_urls=ambiguous_description_urls,
     )
+    # Verdict validation uses the original candidate objects in context.
+    prompt_source = {
+        **context["source"],
+        "candidates": [
+            {key: value for key, value in candidate.items() if key not in CANDIDATE_DESCRIPTION_DIAGNOSTICS}
+            for candidate in context["source"]["candidates"]
+        ],
+    }
     canary_instruction = (
         "If canary.title and canary.url are both empty, treat the canary as not provided and do not emit canary_missing.\n"
         "A raw_samples entry with kind listing_page is the source's listing page, sampled because generic html "
@@ -991,7 +909,7 @@ def review_source_with_llm(
           "official page that is absent from the saved body. The evaluator records the defect from this verdict. "
           "Headings, deadlines, benefits, navigation and loading or login messages alone are insufficient. "
           "Treat failed fetches or listing metadata alone as uncertainty. Keep other extraction defects separate.\n"
-        + json.dumps(context, ensure_ascii=False, indent=2)
+        + json.dumps({**context, "source": prompt_source}, ensure_ascii=False, indent=2)
     )
     print(policy.describe(), file=sys.stderr)
     try:
@@ -1102,7 +1020,7 @@ def review_description_verdicts(
                 samples.setdefault(candidate["url"], []).append(sample["raw_text"])
 
     def evidence_text(value: Any) -> str:
-        return normalize_whitespace(normalize_for_matching(_description_text(value)))
+        return normalize_whitespace(normalize_for_matching(description_text(value)))
 
     verdicts = []
     defects = []
@@ -1120,7 +1038,7 @@ def review_description_verdicts(
         body = evidence_text(candidate.get("description"))
         if verdict == "uncertain":
             verdicts.append({"candidate_url": url, "verdict": verdict, "excerpt": ""})
-        elif not evidence or not _substantive_role_section(evidence):
+        elif not evidence or not substantive_role_section(evidence):
             continue
         elif verdict == "usable" and url in ambiguous and evidence in body:
             verdicts.append({"candidate_url": url, "verdict": verdict, "excerpt": truncate_text(excerpt, 300)})
@@ -1134,7 +1052,7 @@ def review_description_verdicts(
             verdicts.append({"candidate_url": url, "verdict": verdict, "excerpt": truncate_text(excerpt, 300)})
             defects.append({
                 "type": "partial_description", "severity": "major", "candidate_url": url,
-                "observed": truncate_text(_description_text(candidate.get("description")) or "(empty)", 140),
+                "observed": truncate_text(description_text(candidate.get("description")) or "(empty)", 140),
                 "expected": truncate_text(excerpt, 300),
             })
         else:

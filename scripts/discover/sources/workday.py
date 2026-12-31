@@ -626,11 +626,13 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
         try:
             posting_info = fetch_workday_job_detail(source.url, external_path, timeout_seconds)
         except Exception as exc:
+            candidate.description_failure_reason = http.description_request_failure(exc)
             limitations.append(f"Detail fetch failed for {candidate_url}: {describe_workday_error(exc)}")
             continue
         direct_job_pages_opened += 1
         job_description_html = posting_info.get("jobDescription")
         if not isinstance(job_description_html, str) or not helpers.visible_text_from_html(job_description_html):
+            candidate.description_failure_reason = "extraction_failed"
             limitations.append(f"Workday detail response missing vacancy text for {candidate_url}")
             continue
         sections = extract_workday_detail_sections(job_description_html)
@@ -644,7 +646,7 @@ def discover_workday_api(source: SourceConfig, terms: list[str], timeout_seconds
         if page_terms:
             detail_parts.insert(0, f"Job page names {quote_workday_terms(page_terms)}")
         candidate.notes = "; ".join([candidate.notes, *detail_parts])
-        helpers.set_candidate_description(candidate, description)
+        helpers.set_candidate_description(candidate, description, source="detail_api")
         job_id = posting_info.get("jobReqId")
         if isinstance(job_id, str):
             candidate.posting_id = job_id

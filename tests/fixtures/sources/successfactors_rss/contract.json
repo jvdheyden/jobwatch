@@ -11,7 +11,9 @@
   "expected": [
     {
       "title": "Security Engineer",
-      "url": "https://careers.example.com/Example/job/Munich-Security-Engineer/123"
+      "url": "https://careers.example.com/Example/job/Munich-Security-Engineer/123",
+      "description_quality": "usable",
+      "description_source": "feed"
     }
   ],
   "empty_status": "complete",

@@ -372,6 +372,43 @@ candidates. Candidates with more configured terms matched in their titles are
 ordered first, followed by total matched-term count and stable discovery order.
 This priority affects bounded selection only, not eligibility or semantic fit.
 
+## Description diagnostics
+
+Discovery classifies each final stored description locally after deterministic
+filtering, deduplication and enrichment. The classifier is shared with the
+source quality evaluator. It recognizes common English and German role headings
+and prose.
+
+| Candidate field | Values and meaning |
+| --- | --- |
+| `description_quality` | `usable` when the text contains recognized responsibility or qualification evidence, `missing` for empty text and recognizable non-role content, or `ambiguous` for text whose usefulness is uncertain. |
+| `description_source` | `listing_api`, `detail_api`, `structured_data` (data embedded in a page), `html` (visible page text), `browser` (rendered page text), `feed` (RSS/XML), or `unknown` when the body has no established origin, including mixed or absent text. |
+| `description_failure_reason` | Evidence about why a description is still unfilled. `null` means there is no recorded failure, and `unknown` means an attempted read failed without a more specific reason. |
+| `description_truncated` | The existing independent flag. Quality describes the stored portion of the text. |
+
+Known failure reasons are `rate_limited` for an observed HTTP 429,
+`access_denied` for a denial or challenge, `timeout` for a reported timeout,
+`budget_exhausted` for a reached fetch limit or exhausted enrichment budget,
+and `request_deferred` when pacing refused a reservation without reporting a
+specific reason. `empty_response` denotes an observed blank response,
+`application_shell` an explicitly recognized shell discarded by acquisition,
+and `extraction_failed` a read that yielded no description. These fields
+contain only bounded values.
+
+Every source snapshot includes `description_coverage`. Its `total` is the
+number of emitted candidates before review history is applied. `usable`,
+`ambiguous` and `missing` are mutually exclusive and sum to `total`.
+`truncated` and `failure_reasons` count independent attributes of the same
+population. `failure_reasons` maps each observed, known reason to its count.
+`usable_fraction` is `usable / total`, or JSON `null` when `total` is zero.
+A complete scan can have no usable descriptions.
+
+These diagnostics do not affect admission, review history, ranking, discovery
+status or cadence. Candidate review assesses the actual evidence against track
+preferences. Prepared reviews omit the new fields and retain the description
+and its truncation flag. Historical discovery artifacts remain readable without
+diagnostics. The evaluator still applies its own sampling and acceptance checks.
+
 ## Retrieval maintenance and coverage
 
 `sources.json` owns deterministic retrieval vocabulary and native filters;

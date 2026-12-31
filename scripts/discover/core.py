@@ -6,6 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from discover.descriptions import DescriptionFailure, DescriptionSource
+
 
 @dataclass
 class SourceConfig:
@@ -42,6 +44,8 @@ class Candidate:
     # A suspended provider read could have supplied more searchable text.
     # Only needed until track filtering, never for description-only requests.
     search_evidence_incomplete: bool = False
+    description_source: DescriptionSource = "unknown"
+    description_failure_reason: DescriptionFailure | None = None
 
 
 @dataclass
@@ -184,6 +188,7 @@ def enrich_candidate_descriptions(
         JD_FETCH_HARD_CEILING,
         JD_FETCH_WALL_CLOCK_BUDGET_SECONDS,
     )
+    from discover.descriptions import is_bundeswehr_loading_shell
 
     if char_budget is None:
         char_budget = JD_DESCRIPTION_CHAR_BUDGET
@@ -196,9 +201,11 @@ def enrich_candidate_descriptions(
     failures = 0
     closed_urls: set[str] = set()
     budget_exhausted_at: int | None = None
+    unattempted_from = len(coverage.candidates)
     started_at = time.monotonic()
     deadline = started_at + max_seconds
 
+    # Fetchers return the body, its provenance and any observed empty-body reason.
     if coverage.discovery_mode == "notion_site":
         # A notion.site page's HTML is only a JavaScript shell, so read the
         # posting's blocks through the Notion API and never fall back to HTML.
@@ -206,38 +213,49 @@ def enrich_candidate_descriptions(
         # shared deadline before each one.
         from discover.sources.notion import fetch_notion_description
 
-        def fetch_description(url: str, timeout: int) -> str:
-            return fetch_notion_description(url, timeout, deadline=deadline)
-    elif coverage.discovery_mode == "bnd_career_search":
-        from discover.sources.public_service import BND_HTTP_HEADERS
-
-        def fetch_description(url: str, timeout: int) -> str:
-            return helpers.visible_text_from_html(http.fetch_text(url, timeout, headers=BND_HTTP_HEADERS))
+        def fetch_description(url: str, timeout: int) -> tuple[str | None, DescriptionSource, DescriptionFailure | None]:
+            return fetch_notion_description(url, timeout, deadline=deadline), "detail_api", None
     elif coverage.discovery_mode == "enbw_phenom":
-        from discover.sources.enbw import fetch_enbw_job_description as fetch_description
+        from discover.sources.enbw import fetch_enbw_job_description
+
+        def fetch_description(url: str, timeout: int) -> tuple[str | None, DescriptionSource, DescriptionFailure | None]:
+            return fetch_enbw_job_description(url, timeout), "structured_data", None
     else:
+        description_source: DescriptionSource = "html"
+        headers = None
+        if coverage.discovery_mode == "bnd_career_search":
+            from discover.sources.public_service import BND_HTTP_HEADERS
+
+            headers = BND_HTTP_HEADERS
         if coverage.discovery_mode in {"thales_html", "thales_browser"}:
             from discover.sources.thales import thales_description as extract_description
+
+            # This extractor can return embedded structured data or visible HTML.
+            description_source = "unknown"
         elif coverage.discovery_mode == "workday_api":
             from discover.sources.workday import workday_html_description as extract_description
+
+            description_source = "structured_data"
         else:
             extract_description = helpers.visible_text_from_html
 
-        def fetch_description(url: str, timeout: int) -> str:
-            html = http.fetch_text(url, timeout)
+        def fetch_description(url: str, timeout: int) -> tuple[str | None, DescriptionSource, DescriptionFailure | None]:
+            html = http.fetch_text(url, timeout, headers=headers) if headers else http.fetch_text(url, timeout)
+            empty_reason = "empty_response" if not html.strip() else None
             if coverage.discovery_mode == "eightfold_api":
                 from discover.sources.eightfold import extract_eightfold_json_ld_description
 
                 structured_description = extract_eightfold_json_ld_description(html)
                 if structured_description:
-                    return helpers.visible_text_from_html(structured_description)
-            return extract_description(html)
+                    return helpers.visible_text_from_html(structured_description), "structured_data", None
+            return extract_description(html), description_source, empty_reason
 
-    for candidate in coverage.candidates:
+    for index, candidate in enumerate(coverage.candidates):
         if candidate.description:
             continue
         if attempts >= max_fetches or time.monotonic() - started_at >= max_seconds:
             budget_exhausted_at = attempts
+            unattempted_from = index
             break
         url = candidate.url
         if not url or not url.lower().startswith(("http://", "https://")):
@@ -246,25 +264,34 @@ def enrich_candidate_descriptions(
         # dead links cannot spin through unbounded fetch attempts.
         attempts += 1
         try:
-            text = fetch_description(url, timeout_seconds)
+            text, provenance, empty_reason = fetch_description(url, timeout_seconds)
         except DescriptionBudgetExhausted:
+            candidate.description_failure_reason = "budget_exhausted"
             budget_exhausted_at = attempts
+            unattempted_from = index + 1
             break
-        except Exception:
+        except Exception as exc:
+            candidate.description_failure_reason = http.description_request_failure(exc)
             failures += 1
             continue
         if text is None:
             closed_urls.add(url)
             continue
-        if (coverage.discovery_mode in {"workday_api", "enbw_phenom"} and not text) or (
-            coverage.discovery_mode == "bundeswehr_jobsuche" and helpers.is_bundeswehr_loading_shell(text)
-        ):
+        if coverage.discovery_mode == "bundeswehr_jobsuche" and is_bundeswehr_loading_shell(text):
+            candidate.description_failure_reason = "application_shell"
             failures += 1
             continue
-        if coverage.discovery_mode == "thales_browser" and not text:
+        if not text and coverage.discovery_mode in {"workday_api", "enbw_phenom", "thales_browser"}:
+            candidate.description_failure_reason = empty_reason or "extraction_failed"
             failures += 1
             continue
-        helpers.set_candidate_description(candidate, text, char_budget=char_budget)
+        helpers.set_candidate_description(candidate, text, char_budget=char_budget, source=provenance)
+        if not candidate.description:
+            candidate.description_failure_reason = empty_reason or "extraction_failed"
+    for candidate in coverage.candidates[unattempted_from:]:
+        if (not candidate.description and candidate.description_failure_reason is None
+                and candidate.url and candidate.url.lower().startswith(("http://", "https://"))):
+            candidate.description_failure_reason = "budget_exhausted"
     if closed_urls:
         coverage.candidates[:] = [candidate for candidate in coverage.candidates if candidate.url not in closed_urls]
         coverage.matched_jobs = len(coverage.candidates)

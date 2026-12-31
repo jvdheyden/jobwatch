@@ -202,6 +202,7 @@ def discover_greenhouse_api(source: SourceConfig, terms: list[str], timeout_seco
         )
         helpers.set_candidate_description(
             candidate, greenhouse_content_text(content_html) if role_description is None else role_description,
+            source="listing_api",
         )
         helpers.merge_candidate(candidates_by_url, candidate)
 

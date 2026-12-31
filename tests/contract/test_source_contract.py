@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from discover import core, http, track_filters
+from discover import core, http, runner, track_filters
 from discover.pacing import RequestDeferred
 from discover.registry import SourceAdapter, load_registry
 from discover.sources import browser as browser_provider
@@ -130,16 +130,36 @@ def test_provider_extraction_contract(mode, adapter, case, repo_root, monkeypatc
     actual = {c.url: c for c in coverage.candidates}
     assert len(actual) == len(coverage.candidates), "Duplicate candidate URLs"
     assert set(actual) == {c["url"] for c in expected}, f"{mode}/{case}: expected vacancies were missed or unexpected links admitted"
+    snapshot = runner.coverage_to_dict(coverage)
+    serialized = {candidate["url"]: candidate for candidate in snapshot["candidates"]}
     for wanted in expected:
         candidate = actual[wanted["url"]]
         for field, value in wanted.items():
-            assert getattr(candidate, field) == value, f"{mode}/{case}: {field} for {wanted['url']}"
+            assert serialized[wanted["url"]][field] == value, f"{mode}/{case}: {field} for {wanted['url']}"
         assert candidate.employer
         assert candidate.source_url == source.url
         assert candidate.matched_terms
         assert set(candidate.matched_terms) <= set(contract["terms"])
         assert candidate.notes
         assert urlparse(candidate.url).scheme in {"http", "https"}
+    diagnostics = snapshot["description_coverage"]
+    assert snapshot["status"] == coverage.status
+    assert diagnostics["total"] == len(expected)
+    assert diagnostics["total"] == diagnostics["usable"] + diagnostics["ambiguous"] + diagnostics["missing"]
+    assert diagnostics["usable_fraction"] == (diagnostics["usable"] / len(expected) if expected else None)
+    assert diagnostics["truncated"] == sum(c.description_truncated for c in coverage.candidates)
+    for candidate in snapshot["candidates"]:
+        assert candidate["description_quality"] in {"usable", "ambiguous", "missing"}
+        assert candidate["description_source"] in {
+            "listing_api", "detail_api", "structured_data", "html", "browser", "feed", "unknown",
+        }
+        assert candidate["description_failure_reason"] in {
+            None, "rate_limited", "access_denied", "timeout", "budget_exhausted", "request_deferred",
+            "empty_response", "application_shell", "extraction_failed", "unknown",
+        }
+        if not candidate["description"].strip():
+            assert candidate["description_quality"] == "missing"
+            assert candidate["description_source"] == "unknown"
     if browser:
         assert browser.page.visited, "Provider must navigate the browser"
         assert browser.closed, "Provider must release the browser"

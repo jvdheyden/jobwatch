@@ -37,7 +37,9 @@
     {
       "title": "Security Engineer",
       "url": "https://job-boards.greenhouse.io/example/jobs/1",
-      "location": "Remote"
+      "location": "Remote",
+      "description_quality": "usable",
+      "description_source": "listing_api"
     }
   ],
   "duplicates_expected": [

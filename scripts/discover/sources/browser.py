@@ -746,7 +746,7 @@ def extract_google_jobs(page: Any, source: SourceConfig, term: str, terms: list[
                 )
                 if text
             )
-            helpers.set_candidate_description(candidate, description)
+            helpers.set_candidate_description(candidate, description, source="browser")
         candidates.append(candidate)
     page_signature = ",".join(sorted(set(raw_ids))) if raw_ids else f"{term}:{page_num}:empty"
     return BrowserPageResult(

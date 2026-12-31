@@ -258,6 +258,8 @@ def test_review_input_keeps_coverage_and_sends_only_new_or_changed_bodies(workfl
     first = review_input(root)
     assert len(first['sources'][0]['candidates']) == 100
     assert all(c['description'] for c in first['sources'][0]['candidates'])
+    assert all(not {'description_quality', 'description_source', 'description_failure_reason'} & c.keys()
+               for c in first['sources'][0]['candidates'])
     assert read(root, 'tracks/demo/seen_jobs.json')['jobs'] == []
 
     result, log = run('2030-01-16', behavior='no_reports', deliver=False)
@@ -269,8 +271,10 @@ def test_review_input_keeps_coverage_and_sends_only_new_or_changed_bodies(workfl
     assert second['sources'][0]['candidates'] == []
     full = read(root, 'artifacts/discovery/demo/2030-01-16.json')['sources'][0]
     assert len(full['candidates']) == 100
+    assert full['description_coverage']['total'] == 100
+    assert full['description_coverage']['usable'] == 100
     assert {k: v for k, v in second['sources'][0].items() if k not in {'candidates', 'review_counts'}} == {
-        k: v for k, v in full.items() if k != 'candidates'
+        k: v for k, v in full.items() if k not in {'candidates', 'description_coverage'}
     }
     note = read(root, 'artifacts/digests/demo/2030-01-16.json')['runs'][0]['source_notes'][0]
     assert note['note'] == '100 matches. 100 previously reviewed. 0 previously deferred.'

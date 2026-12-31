@@ -126,6 +126,10 @@ def test_eval_source_quality_runs_reviewer_and_writes_integration_ticket(tmp_job
                                 "matched_terms": ["security"],
                                 "notes": "",
                                 "description": "Advise department heads on privacy governance.",
+                                "description_quality": "ambiguous",
+                                "description_source": "html",
+                                "description_failure_reason": None,
+                                "description_truncated": True,
                             }
                         ],
                     }
@@ -140,7 +144,11 @@ def test_eval_source_quality_runs_reviewer_and_writes_integration_ticket(tmp_job
     reviewer_script.write_text(
         """#!/bin/bash
 set -euo pipefail
-cat >/dev/null
+prompt=$(cat)
+if grep -Eq '"description_(quality|source|failure_reason)"' <<< "$prompt"; then
+    exit 2
+fi
+grep -Fq '"description_truncated": true' <<< "$prompt"
 cat <<'JSON'
 {"defects":[{"type":"partial_description","severity":"major","candidate_url":"https://jobs.example.com/jobs/omission"}],"description_verdicts":[{"candidate_url":"https://jobs.example.com/jobs/omission","verdict":"missing_detail","excerpt":"Maintain secure systems across regional offices."}]}
 JSON

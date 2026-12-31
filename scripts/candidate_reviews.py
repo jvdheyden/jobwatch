@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from digest_json import DigestValidationError, ROOT, digest_artifact_path, normalize_digest_payload
+from discover.descriptions import CANDIDATE_DESCRIPTION_DIAGNOSTICS
 from source_config import file_lock, read_json_payload, write_json_atomic
 from source_evidence import identity_url
 
@@ -117,9 +118,11 @@ def project_source(source: dict, history: dict, criteria: str, run_id: str) -> d
                 and previous.get("evidence") == evidence_fingerprint(candidate)):
             counts["deferred" if status == "deferred" else "skipped"] += 1
             continue
-        queued.append({**candidate, "candidate_id": candidate_id})
+        evidence = {key: value for key, value in candidate.items() if key not in CANDIDATE_DESCRIPTION_DIAGNOSTICS}
+        queued.append({**evidence, "candidate_id": candidate_id})
     counts["queued"] = len(queued)
-    return {**source, "candidates": queued, "review_counts": counts}
+    projected = {key: value for key, value in source.items() if key != "description_coverage"}
+    return {**projected, "candidates": queued, "review_counts": counts}
 
 
 def prepare(root: Path, track: str, date: str, discovery_path: Path, *, after: Path | None = None) -> tuple[str, str]:

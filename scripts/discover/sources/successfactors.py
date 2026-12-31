@@ -175,7 +175,7 @@ def _discover_successfactors_rss(
                 matched_terms=matched_terms,
                 notes="; ".join(note_parts),
             )
-            helpers.set_candidate_description(rss_candidate, description_text)
+            helpers.set_candidate_description(rss_candidate, description_text, source="feed")
             helpers.merge_candidate(candidates_by_url, rss_candidate)
 
     if not listing_pages_scanned:

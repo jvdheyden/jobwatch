@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 import time
+from collections import Counter
 from dataclasses import asdict
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Any, Callable, TextIO
 
 from discover.constants import DEFAULT_TIMEOUT_SECONDS, JD_FETCH_HARD_CEILING, JD_FETCH_WALL_CLOCK_BUDGET_SECONDS
 from discover.core import Coverage, SourceConfig, SourceTermRule, discover_source, enrich_candidate_descriptions
+from discover.descriptions import description_status
 from discover.pacing import RequestPolicy, policy_context, request_budget
 from discover.track_filters import filter_coverage_for_track
 from source_config import SourceConfigError, load_source_state, load_sources_config
@@ -152,10 +154,40 @@ def source_to_dict(
     }
 
 
+def annotate_description_coverage(source: dict[str, Any]) -> None:
+    """Classify final stored bodies and summarize the full source snapshot."""
+    candidates = source["candidates"]
+    quality_counts = Counter()
+    failures = Counter()
+    truncated = 0
+    for candidate in candidates:
+        description = candidate.get("description")
+        quality = description_status(description)
+        candidate["description_quality"] = quality
+        quality_counts[quality] += 1
+        truncated += bool(candidate.get("description_truncated"))
+        candidate.setdefault("description_source", "unknown")
+        candidate.setdefault("description_failure_reason", None)
+        reason = candidate["description_failure_reason"]
+        if reason is not None and reason != "unknown":
+            failures[reason] += 1
+    total = len(candidates)
+    source["description_coverage"] = {
+        "total": total,
+        "usable": quality_counts["usable"],
+        "ambiguous": quality_counts["ambiguous"],
+        "missing": quality_counts["missing"],
+        "truncated": truncated,
+        "usable_fraction": quality_counts["usable"] / total if total else None,
+        "failure_reasons": dict(sorted(failures.items())),
+    }
+
+
 def coverage_to_dict(coverage: Coverage) -> dict[str, Any]:
     payload = asdict(coverage)
     for candidate in payload["candidates"]:
         candidate.pop("search_evidence_incomplete")
+    annotate_description_coverage(payload)
     return payload
 
 

@@ -216,16 +216,22 @@ def open_phenom_detail_page(candidate: Candidate, terms: list[str], timeout_seco
     """Store the page's description and return whether the page was read as intended and holds any text."""
     try:
         html = http.fetch_text(candidate.url, timeout_seconds)
-    except Exception:
+    except Exception as exc:
+        if not candidate.description:
+            candidate.description_failure_reason = http.description_request_failure(exc)
         return False
     try:
         description = phenom_detail_description(html)
     except Exception:
         # The embedded job is broken, but the page may still show its text.
         with suppress(Exception):
-            helpers.set_candidate_description(candidate, helpers.visible_text_from_html(html))
+            helpers.set_candidate_description(candidate, helpers.visible_text_from_html(html), source="html")
+        if not candidate.description:
+            candidate.description_failure_reason = "extraction_failed"
         return False
     helpers.set_candidate_description(candidate, description)
+    if not candidate.description:
+        candidate.description_failure_reason = "extraction_failed" if html.strip() else "empty_response"
     # A search can find a job for a term that only its description names, and track match rules read the notes.
     described_terms = sorted(set(helpers.match_terms(description, terms)) - set(candidate.matched_terms))
     if described_terms:
@@ -245,6 +251,8 @@ def enrich_phenom_candidate_details(
     for candidate in candidates_by_url.values():
         if time.monotonic() >= deadline:
             unopened += 1
+            if not candidate.description:
+                candidate.description_failure_reason = "budget_exhausted"
         elif not open_phenom_detail_page(candidate, terms, timeout_seconds):
             failed.append(candidate)
     failed = [

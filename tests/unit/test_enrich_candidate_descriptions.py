@@ -434,6 +434,11 @@ def test_runner_enriches_descriptions_only_after_track_filtering(tmp_path, monke
     assert len(candidates) == 1
     assert candidates[0]["url"] == "https://example.com/jobs/keep"
     assert "JD body for the kept security engineer role." in candidates[0]["description"]
+    assert candidates[0]["description_source"] == "html"
+    assert payload["sources"][0]["description_coverage"] == {
+        "total": 1, "usable": 0, "ambiguous": 1, "missing": 0, "truncated": 0,
+        "usable_fraction": 0.0, "failure_reasons": {},
+    }
 
 
 def test_enrich_rejects_bundeswehr_loading_shell(monkeypatch):

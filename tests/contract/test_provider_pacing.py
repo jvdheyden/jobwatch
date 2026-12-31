@@ -303,6 +303,7 @@ def test_suspended_description_enrichment(mode, monkeypatch):
     if missing and mode != "phenom_html":  # Phenom owns all details within its scan.
         assert len(result.limitations) > notes
         assert wire.calls and len(wire.calls) == len({pacing.origin_key(url) for _, url, _ in wire.calls})
+        assert all(job.description_failure_reason == "request_deferred" for job in missing)
         if mode in {"enbw_phenom", "thales_browser"}:
             status = "partial"  # These two modes require successful description coverage.
     else:

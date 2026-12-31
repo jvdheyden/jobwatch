@@ -56,7 +56,13 @@ and protocol exclusions explicit. URL normalization and alternate URLs are part
 of the interface.
 
 The shared suite checks extraction, identity, provenance, term evidence, counts,
-deduplication, network/response-decode failures, and empty semantics. Specialized
+deduplication, network/response-decode failures, and empty semantics.
+It also serializes provider results and checks the description diagnostic
+vocabulary, coverage totals, truncation counts and the undefined fraction for
+zero candidates. Add independently chosen `description_quality` and
+`description_source` fields to expected jobs when the fixture demonstrates
+what text was stored and how it was acquired. The interruption sweep verifies
+the recorded pacing outcome on the real transport path. Specialized
 suites named by each manifest cover parsing, paging and enrichment. An empty
 `tests` capability list requires an explanation of the unsupported behavior; it
 is not a skip. Every installed-browser provider also exercises raw DOM observations,

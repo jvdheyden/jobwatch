@@ -145,6 +145,7 @@ def test_extract_google_jobs_preserves_description_and_concise_notes(monkeypatch
 
     assert fetched_urls == []
     assert candidate.description == original_description
+    assert candidate.description_source == "browser"
     assert candidate.description_truncated is long_summary
     assert coverage.limitations == []
 

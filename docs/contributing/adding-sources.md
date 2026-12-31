@@ -119,6 +119,27 @@ and record failed reads without changing completion solely for a missing
 description. Preserve stricter provider contracts, including EnBW and Thales
 browser description coverage. Phenom manages details within its own scan.
 
+### Description metadata
+
+Use `helpers.set_candidate_description(candidate, text, source=...)` for a
+description written by a provider. Set the origin from the acquisition path
+that supplied the stored text. The helper also accepts the default `unknown`.
+A later body write replaces the provenance and clears prior failure metadata.
+Use `helpers.merge_candidate` when deduplicating by URL so diagnostics follow
+the retained text.
+
+When a provider already handles a failed description read and can attribute
+it to a candidate, record a bounded `description_failure_reason`.
+`http.description_request_failure(exc)` maps typed request outcomes. Leave the
+reason unset when no failure was observed or provenance is unavailable.
+An empty description on its own does not identify a failed read. Never copy
+exceptions, URLs or response text into these fields.
+
+The runner adds quality and coverage after its normal filtering and enrichment
+steps. Use these fields for diagnostics. Keep provider execution status and
+semantic candidate review on their existing criteria. See the [schema and
+vocabulary](../architecture.md#description-diagnostics).
+
 ### Browser boundary
 
 Playwright navigation and observing the page's own responses are outside HTTP
@@ -203,6 +224,7 @@ to the same registry-driven test. It cannot opt out of interruption checks.
 - [ ] Retain earlier matches, explain incomplete work and test filter exclusions.
 - [ ] Declare transport and exercised roles. Supply independent expected URLs,
       empty and duplicate examples, and evidence for each capability.
+- [ ] Specify expected quality and provenance for fixture descriptions whose origin is known.
 - [ ] Run the focused checks and both offline gates from the checkout root.
 
 ```bash
