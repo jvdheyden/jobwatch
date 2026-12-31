@@ -7,6 +7,36 @@ the prompt. This contract applies to prepared reviews in both manual and
 scheduled track runs. The [public digest schema](../shared/digest_schema.md)
 applies to the assembled daily digest and to agent output in discovery fallback.
 
+## Prepared input order
+
+`review_order` lists queued candidate IDs in one order across the track. Look
+up their bodies under `sources[].candidates` and review them in this order.
+Every queued ID appears once. Within a group, source and candidate order
+are preserved. An empty queue has an empty list. Audit the coverage of all
+sources, including those with no queued candidates.
+
+Each queued candidate has a `review_reason` that identifies its group.
+
+| Priority | Reason | Meaning |
+| --- | --- | --- |
+| First | `new` | No reusable reviewed or deferred history, including run-scoped IDs |
+| Second | `deferred_evidence_changed` | Evidence changed since the candidate was deferred |
+| Third | `reviewed_evidence_changed` | Evidence changed since the candidate was reviewed |
+| Fourth | `criteria_only` | Criteria changed while evidence stayed the same |
+
+If evidence and criteria both changed, use the evidence change group. Evidence
+changes can include edits to a title or location and provide no assurance of
+better evidence. The `new` reason describes acknowledgment history and makes
+no claim about posting age. Priority controls assessment order. Fit determines
+scores, recommendations and rankings.
+
+Continue through the full queue when possible. Combine work across slices into
+one batch per attempted source. If priority groups remain unfinished, identify
+them in the existing summary or observations and leave untouched IDs
+unacknowledged. The order and reasons belong to the prepared input. Decisions
+and review history retain their existing fields. Older prepared inputs can
+omit the order and reasons.
+
 ## Required fields
 
 | Field | Value |

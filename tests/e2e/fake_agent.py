@@ -53,18 +53,31 @@ seen = {(job['company'], job['title']) for job in json.loads(seen_path.read_text
 roles = []
 notes = []
 batches = []
+summary_note = ''
+if behavior == 'ordered_prefix':
+    candidates_by_id = {candidate['candidate_id']: candidate
+                        for source in discovery['sources'] for candidate in source['candidates']}
+    order = discovery['review_order']
+    prefix_ids = set(order[:2])
+    remaining = dict.fromkeys(candidates_by_id[cid]['review_reason'] for cid in order[2:])
+    summary_note = f" Unfinished groups: {', '.join(remaining)}." if remaining else ''
+partial = behavior in {'partial', 'ordered_prefix'}
 for source in discovery['sources']:
-    batch = {'source_id': source['source_id'], 'complete': behavior != 'partial'}
+    batch = {'source_id': source['source_id'], 'complete': not partial}
     candidates = source['candidates']
     if behavior == 'partial':
         candidates = candidates[:1]
+    elif behavior == 'ordered_prefix':
+        candidates = [candidate for candidate in candidates if candidate['candidate_id'] in prefix_ids]
+        if not candidates:
+            continue
     # The standalone smoke uses a file board and only tests plumbing.
     usable = [candidate for candidate in candidates if candidate['description'] or candidate['url'].startswith('file:')]
     if review_path:
-        if candidates and not usable and behavior != 'partial':
+        if candidates and not usable and not partial:
             batch.update(complete=False, defer_all=True)
         else:
-            if behavior == 'partial':
+            if partial:
                 batch['reviewed'] = [candidate['candidate_id'] for candidate in usable]
             deferred = [candidate['candidate_id'] for candidate in candidates if candidate not in usable]
             if deferred:
@@ -87,7 +100,8 @@ for source in discovery['sources']:
 
 if review_path:
     decisions = {'schema_version': 1, 'run_id': discovery['run_id'], 'batches': batches,
-                 'executive_summary': f'{len(roles)} synthetic matches.', 'top_matches': roles, 'other_new_roles': []}
+                 'executive_summary': f'{len(roles)} synthetic matches.{summary_note}',
+                 'top_matches': roles, 'other_new_roles': []}
     if behavior == 'unknown_id':
         roles[0]['candidate_id'] = 'not-in-artifact'
     elif behavior == 'wrong_run':

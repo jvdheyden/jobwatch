@@ -11,13 +11,14 @@ import pytest
 
 @pytest.fixture
 def workflow(tmp_path, repo_root, run_cmd):
-    board = {'jobs': [1, 2], 'status': 200, 'descriptions': {}}
+    board = {'jobs': [1, 2], 'later_jobs': [], 'status': 200, 'descriptions': {}}
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path == '/empty':
                 body, status = '<main>No open roles</main>', 200
-            elif self.path == '/careers':
-                body = ''.join(f'<a href="/jobs/{i}">Cryptography Engineer {i}</a>' for i in board['jobs'])
+            elif self.path in {'/careers', '/later'}:
+                jobs = board['jobs'] if self.path == '/careers' else board['later_jobs']
+                body = ''.join(f'<a href="/jobs/{i}">Cryptography Engineer {i}</a>' for i in jobs)
                 status = board['status']
             else:
                 details = board['descriptions'].get(self.path, 'Build cryptography libraries in Rust.')
@@ -268,6 +269,7 @@ def test_review_input_keeps_coverage_and_sends_only_new_or_changed_bodies(workfl
     assert (root / 'agent-invocations.txt').read_text().splitlines() == ['2030-01-15']
     assert second['run_id'] != first['run_id']
     assert second['review_counts'] == {'queued': 0, 'skipped': 100, 'deferred': 0}
+    assert second['review_order'] == []
     assert second['sources'][0]['candidates'] == []
     full = read(root, 'artifacts/discovery/demo/2030-01-16.json')['sources'][0]
     assert len(full['candidates']) == 100
@@ -325,6 +327,63 @@ def test_partial_review_deferral_and_same_day_receipt_without_digest_update(work
     ]
     roles = read(root, 'artifacts/digests/demo/2030-01-16.json')['runs'][0]['top_matches']
     assert [role['title'] for role in roles] == ['Cryptography Engineer 2']
+
+
+def test_partial_review_follows_track_wide_prefix_and_requeues_untouched_candidates(workflow):
+    root, board, run = workflow
+    track = root / 'tracks/demo'
+    config = read(track, 'sources.json')
+    config['sources'].append({
+        **config['sources'][0], 'id': 'later', 'name': 'Later Careers',
+        'url': config['sources'][0]['url'].removesuffix('/careers') + '/later',
+    })
+    (track / 'sources.json').write_text(json.dumps(config))
+    board['later_jobs'] = [3]
+    board['descriptions']['/jobs/2'] = ''
+    result, log = run(behavior='no_reports', deliver=False)
+    assert result.returncode == 0, log
+
+    (track / 'prefs.md').write_text('Prefer infrastructure roles.')
+    board['jobs'].append(6)
+    board['later_jobs'] += [4, 5]
+    board['descriptions']['/jobs/2'] = 'Build cryptography libraries in Go.'
+    board['descriptions']['/jobs/4'] = ''
+    result, log = run('2030-01-16', behavior='ordered_prefix', deliver=False)
+    assert result.returncode == 0, log
+    prompt = (root / 'agent-prompt.txt').read_text()
+    assert 'traverse review_order across sources' in prompt
+    assert 'one batch per attempted source' in prompt
+    assert 'Base fit scores, recommendations and rankings on fit.' in prompt
+    assert 'identify them in executive_summary or source_observations' in prompt
+    review = review_input(root)
+    ids_by_job = {int(c['url'].rsplit('/', 1)[1]): c['candidate_id']
+                  for source in review['sources'] for c in source['candidates']}
+    assert review['review_order'] == [ids_by_job[i] for i in (6, 4, 5, 2, 1, 3)]
+    receipt = read(root, f"artifacts/reviews/demo/{review['run_id']}.receipt.json")
+    assert receipt['batches'] == [
+        {'source_id': 'local', 'complete': False, 'reviewed': [ids_by_job[6]]},
+        {'source_id': 'later', 'complete': False, 'reviewed': [], 'deferred': [ids_by_job[4]]},
+    ]
+    history = read(track, 'candidate_review_history.json')['candidates']
+    assert {cid: entry['status'] for cid, entry in history.items()
+            if entry['prepared_at_ns'] == review['prepared_at_ns']} == {
+        ids_by_job[6]: 'reviewed', ids_by_job[4]: 'deferred',
+    }
+    [digest_run] = read(root, 'artifacts/digests/demo/2030-01-16.json')['runs']
+    assert 'Unfinished groups: new, deferred_evidence_changed, criteria_only.' in digest_run['executive_summary']
+    assert [row['note'] for row in digest_run['source_notes']] == [
+        '3 matches. 0 previously reviewed. 0 previously deferred. 1 reviewed this run. '
+        '0 newly deferred. 2 left untouched.',
+        '3 matches. 0 previously reviewed. 0 previously deferred. 0 reviewed this run. '
+        '1 newly deferred. 2 left untouched.',
+    ]
+
+    board['descriptions']['/jobs/4'] = 'Build cryptography services.'
+    result, log = run('2030-01-17', behavior='no_reports', deliver=False)
+    assert result.returncode == 0, log
+    retry = review_input(root)
+    assert retry['review_order'] == [ids_by_job[i] for i in (5, 2, 4, 1, 3)]
+    assert retry['review_counts'] == {'queued': 5, 'skipped': 1, 'deferred': 0}
 
 
 def test_delivery_failure_preserves_local_results_and_retry_is_idempotent(workflow):
@@ -395,6 +454,7 @@ def test_discovery_fallback_leaves_review_history_untouched(workflow):
     assert './tracks/demo/source_state.json' in prompt
     assert './shared/digest_schema.md' in prompt
     assert 'check-decisions' not in prompt
+    assert 'review_order' not in prompt
     digest_path = root / 'artifacts/digests/demo/2030-01-15.json'
     digest = digest_path.read_bytes()
     initial, update = json.loads(digest)['runs']

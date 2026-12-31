@@ -533,13 +533,17 @@ if [[ $DISCOVERY_STATUS -eq 0 && ! -f "$DISCOVERY_TIMEOUT_FLAG" ]]; then
     log "Wrote candidate review artifact to $REVIEW_PATH"
     DISCOVERY_PROMPT_BLOCK=$(cat <<EOF
 Use ./$REVIEW_PATH as the sole discovery input for this attempt. Audit its coverage and original match counts for every source, including sources with no queued roles. Review only the queued listing bodies. Do not open the full discovery snapshot or rerun discovery.
+
+Index the queued candidates in sources by candidate_id and traverse review_order across sources in manageable slices. Finish higher-priority work before criteria-only reassessment and continue through the entire queue when possible. The review_reason groups are new (no reusable review history), deferred_evidence_changed, reviewed_evidence_changed, and criteria_only, in that order. A changed evidence fingerprint means the posting evidence differs, with no assurance that it improved. Apply the usual deduplication, hard exclusions and evidence requirements throughout. Use priority solely for review order. Base fit scores, recommendations and rankings on fit.
+
 Write only one JSON object to ./$REVIEW_DECISIONS with all six required keys:
 {"schema_version":1,"run_id":"$REVIEW_RUN_ID","batches":[],"executive_summary":"...","top_matches":[],"other_new_roles":[]}
-Use unique JSON keys. Replace example IDs and text with IDs and evidence from this run. Use each source at most once:
+Use unique JSON keys. Replace example IDs and text with IDs and evidence from this run. Consolidate work across slices into one batch per attempted source:
   Complete: {"source_id":"lab","complete":true}
   Partial: {"source_id":"board","complete":false,"reviewed":["c_b"],"deferred":["c_c"]}
   All unusable: {"source_id":"archive","complete":false,"defer_all":true}
 Use complete true only when every queued ID was reviewed or explicitly deferred. Omit reviewed and list any deferred IDs in deferred. In partial batches, list only reviewed IDs and IDs explicitly deferred for unusable descriptions, with no overlap. Use defer_all with complete false and no ID lists, only after inspecting every queued description and finding all unusable. "inspected" is never a key. Omit unattempted batches and untouched IDs. Rejected and previously reported roles still count as reviewed.
+If any priority groups remain unfinished, identify them in executive_summary or source_observations. Acknowledge only what you actually reviewed or explicitly deferred, regardless of the order in which you reached it.
 
 Top match with an optional work arrangement correction:
 {"candidate_id":"c_a","fit_score":8,"recommendation":"watch","why_match":["Relevant systems work."],"remote_override":{"value":"hybrid","evidence":"Two office days per week."}}

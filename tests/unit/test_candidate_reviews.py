@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from candidate_reviews import assemble, commit, history_path, prepare, review_paths
+from candidate_reviews import assemble, commit, file_fingerprint, history_path, prepare, review_paths
 from digest_email import render_digest_email
 from digest_json import digest_artifact_path, render_digest_markdown
 from discover import http
@@ -88,9 +88,14 @@ def test_native_identity_survives_url_changes_and_colliding_identities_are_retri
     ids = {c["candidate_id"] for c in queued(second)}
     assert len(ids) == 2
     assert first_shared_id not in ids
+    assert second["review_order"] == [c["candidate_id"] for c in queued(second)]
+    assert {c["review_reason"] for c in queued(second)} == {"new"}
+    assert all(cid.startswith(f"run-{second['run_id']}-") for cid in ids)
     acknowledge(tmp_path, second, fingerprint, unchanged=True)
     third, _ = prepare_review(tmp_path, queued(second))
-    assert len(queued(third)) == 2
+    assert len(third["review_order"]) == 2
+    assert ids.isdisjoint(third["review_order"])
+    assert {c["review_reason"] for c in queued(third)} == {"new"}
 
 
 @pytest.mark.parametrize("changes", [
@@ -102,6 +107,7 @@ def test_posting_evidence_changes_reopen_review(tmp_path, changes):
     acknowledge(tmp_path, first, fingerprint)
     second, _ = prepare_review(tmp_path, [posting(**changes)])
     assert queued(second)[0]["candidate_id"] == queued(first)[0]["candidate_id"]
+    assert queued(second)[0]["review_reason"] == "reviewed_evidence_changed"
 
 
 def test_whitespace_and_diagnostics_do_not_reopen_review(tmp_path):
@@ -110,6 +116,7 @@ def test_whitespace_and_diagnostics_do_not_reopen_review(tmp_path):
     second, _ = prepare_review(tmp_path, [posting(description=" Build secure\n\tlibraries.  ", notes="New diagnostic",
                                                  matched_terms=["new term"], updated_at="2030-01-16")])
     assert queued(second) == []
+    assert second["review_order"] == []
     assert second["review_counts"]["skipped"] == 1
 
 
@@ -242,10 +249,11 @@ def test_criteria_changes_reopen_review(tmp_path, context_path):
     assert queued(second)[0]["candidate_id"] == queued(first)[0]["candidate_id"]
 
 
-def test_tampering_with_review_artifact_prevents_acknowledgment(tmp_path):
+@pytest.mark.parametrize("field", ["sources", "review_order"])
+def test_tampering_with_review_artifact_prevents_acknowledgment(tmp_path, field):
     first, fingerprint = prepare_review(tmp_path, [posting()])
     review_path, _ = review_paths(tmp_path, "demo", first["run_id"])
-    write_json_atomic(review_path, {**first, "sources": []})
+    write_json_atomic(review_path, {**first, field: []})
     with pytest.raises(ValueError, match="artifact changed"):
         acknowledge(tmp_path, first, fingerprint)
     second, _ = prepare_review(tmp_path, [posting()])
@@ -375,7 +383,8 @@ def workspace_snapshot(root):
     }
 
 
-def test_documented_example_checks_and_assembles_without_optional_arrays(tmp_path, repo_root, run_cmd):
+@pytest.mark.parametrize("legacy_input", [False, True])
+def test_documented_example_checks_and_assembles_without_optional_arrays(tmp_path, repo_root, run_cmd, legacy_input):
     evidence = "Two office days per week."
     board = source("board", [
         posting(f"{BOARD}?req=board", title="Adjacent Role"),
@@ -395,6 +404,13 @@ def test_documented_example_checks_and_assembles_without_optional_arrays(tmp_pat
     ):
         example = example.replace(json.dumps(placeholder), json.dumps(actual))
     path, receipt = review_paths(tmp_path, "demo", review["run_id"])
+    if legacy_input:
+        del review["review_order"]
+        for prepared_source in review["sources"]:
+            for candidate in prepared_source["candidates"]:
+                del candidate["review_reason"]
+        write_json_atomic(path, review)
+        fingerprint = file_fingerprint(path)
     path.with_suffix(".decisions.json").write_text(example)
     before = workspace_snapshot(tmp_path)
     result = decision_cli(run_cmd, repo_root, tmp_path, "check-decisions", review, fingerprint)
@@ -586,6 +602,88 @@ def test_assembly_joins_rankings_and_preserves_partial_review_and_source_failure
     next_review, _ = prepare_review(tmp_path, examples, board, offline, unattempted)
     assert next_review["review_counts"] == {"queued": 3, "skipped": 3, "deferred": 1}
     assert [c["candidate_id"] for c in next_review["sources"][1]["candidates"]] == [untouched]
+
+
+def test_preparation_prioritizes_across_sources_and_partial_review_preserves_history(tmp_path):
+    early = [
+        posting(f"{BOARD}?req=first", title="Early criteria"),
+        posting(f"{BOARD}?req=second", title="Early reviewed"),
+        posting(f"{BOARD}?req=third", title="Early deferred", description=""),
+        posting(f"{BOARD}?req=fourth", title="Unchanged deferred", description=""),
+    ]
+    later = [
+        posting(f"{BOARD}?req=fifth", title="Later criteria"),
+        posting(f"{BOARD}?req=sixth", title="Later reviewed"),
+        posting(f"{BOARD}?req=seventh", title="Later deferred", description=""),
+    ]
+    empty = source("empty", [], status="failed", limitations=["Connection failed."])
+    initial, checksum = prepare_review(tmp_path, early, source("later", later), empty)
+    (criteria, reviewed, deferred, unchanged_deferred), (later_criteria, later_reviewed, later_deferred), () = [
+        [c["candidate_id"] for c in s["candidates"]] for s in initial["sources"]
+    ]
+    stage_decisions(tmp_path, initial, checksum, decisions_for(initial, batches=[
+        {"source_id": "example", "complete": True, "deferred": [deferred, unchanged_deferred]},
+        {"source_id": "later", "complete": True, "deferred": [later_deferred]},
+    ]))
+    commit(tmp_path, "demo", DATE, initial["run_id"], checksum)
+
+    (tmp_path / "tracks/demo/prefs.md").write_text("Prefer systems engineering.")
+    early[1] = {**early[1], "location": "Paris"}
+    early[2] = {**early[2], "title": "Changed deferred"}
+    later[1] = {**later[1], "description": "Build storage libraries."}
+    later[2] = {**later[2], "description": "Build networking libraries."}
+    # The same URL on a different board has its own identity. Ignore discovery's reason.
+    later.append({**early[0], "title": "Later new", "review_reason": "criteria_only"})
+    review, checksum = prepare_review(tmp_path, early, source("later", later), empty)
+    later_candidates = review["sources"][1]["candidates"]
+    new = later_candidates[-1]["candidate_id"]
+    assert new != criteria
+    assert [(c["candidate_id"], c["review_reason"]) for c in queued(review)] == [
+        (criteria, "criteria_only"), (reviewed, "reviewed_evidence_changed"),
+        (deferred, "deferred_evidence_changed"), (unchanged_deferred, "criteria_only"),
+    ]
+    assert [(c["candidate_id"], c["review_reason"]) for c in later_candidates] == [
+        (later_criteria, "criteria_only"), (later_reviewed, "reviewed_evidence_changed"),
+        (later_deferred, "deferred_evidence_changed"), (new, "new"),
+    ]
+    assert review["review_order"] == [
+        new, deferred, later_deferred, reviewed, later_reviewed, criteria, unchanged_deferred, later_criteria,
+    ]
+    assert review["sources"][2] == {**empty, "review_counts": {"queued": 0, "skipped": 0, "deferred": 0}}
+    assert [s["review_counts"] for s in review["sources"][:2]] == [
+        {"queued": 4, "skipped": 0, "deferred": 0}, {"queued": 4, "skipped": 0, "deferred": 0},
+    ]
+    assert review["review_counts"] == {"queued": 8, "skipped": 0, "deferred": 0}
+
+    # Decisions remain valid when a partial review handled candidates out of order.
+    draft, receipt = stage_decisions(tmp_path, review, checksum, decisions_for(
+        review, batches=[
+            {"source_id": "example", "complete": False, "reviewed": [criteria], "deferred": [deferred]},
+            {"source_id": "later", "complete": False, "reviewed": [later_deferred]},
+        ],
+        top_matches=[top_match(criteria, fit_score=10), top_match(later_deferred, fit_score=7)],
+    ))
+    assert [role["title"] for role in json.loads(draft.read_text())["runs"][-1]["top_matches"]] == [
+        "Early criteria", "Later deferred",
+    ]
+    assert json.loads(receipt.read_text())["batches"] == [
+        {"source_id": "example", "complete": False, "reviewed": [criteria], "deferred": [deferred]},
+        {"source_id": "later", "complete": False, "reviewed": [later_deferred]},
+    ]
+    commit(tmp_path, "demo", DATE, review["run_id"], checksum)
+    entries = json.loads(history_path(tmp_path, "demo").read_text())["candidates"]
+    assert new not in entries
+    assert {cid for cid, entry in entries.items() if entry["prepared_at_ns"] == review["prepared_at_ns"]} == {
+        criteria, deferred, later_deferred,
+    }
+
+    retry, _ = prepare_review(tmp_path, early, source("later", later), empty)
+    assert retry["review_order"] == [new, reviewed, later_reviewed, unchanged_deferred, later_criteria]
+    assert retry["review_counts"] == {"queued": 5, "skipped": 2, "deferred": 1}
+    early[2] = {**early[2], "description": "Build server libraries."}
+    reopened, _ = prepare_review(tmp_path, early, source("later", later), empty)
+    assert reopened["review_order"] == [new, deferred, reviewed, later_reviewed, unchanged_deferred, later_criteria]
+    assert queued(reopened)[1]["review_reason"] == "deferred_evidence_changed"
 
 
 def test_untitled_lever_deferral_preserves_ranked_job_and_history(tmp_path, monkeypatch):
