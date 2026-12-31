@@ -59,6 +59,26 @@ if [[ -f "$RANKED_OVERVIEW" ]]; then
   cp "$RANKED_OVERVIEW" "$RANKED_OVERVIEW_PAGE_FILE"
 fi
 
+if [[ -n "${JOBWATCH_HEALTH_RUN_ID:-}" && -f "$ROOT/tracks/$TRACK/source_health.md" ]]; then
+  PYTHON_BIN="$ROOT/.venv/bin/python"
+  [[ -x "$PYTHON_BIN" ]] || PYTHON_BIN=python3
+  HEALTH_PAGE="$PAGES_DIR/$TRACK_DISPLAY_NAME Source Health.md"
+  if ! "$PYTHON_BIN" - "$SCRIPT_DIR" "$ROOT" "$TRACK" "$STAMP" "$HEALTH_PAGE" 2>/dev/null <<'PY'
+import os
+from pathlib import Path
+import sys
+
+_, scripts, root, track, stamp, target = sys.argv
+sys.path.insert(0, scripts)
+from health.notifications import sync_health_page
+
+sync_health_page(Path(root), track, stamp, os.environ["JOBWATCH_HEALTH_RUN_ID"], Path(target))
+PY
+  then
+    echo "Skipping unavailable source health page" >&2
+  fi
+fi
+
 if [[ ! -f "$DIGEST" ]]; then
   exit 0
 fi

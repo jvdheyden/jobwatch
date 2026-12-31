@@ -16,6 +16,7 @@ from urllib import error, request
 
 from digest_email import DEFAULT_RANKED_LIMIT, DigestEmailError, load_json_payload, render_digest_email
 from digest_json import digest_artifact_path
+from health.notifications import digest_notices
 from runtime_env import RuntimeEnvError, apply_runtime_env
 
 
@@ -52,6 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
+    run_id = "" if args.digest_input or args.ranked_input else os.environ.get("JOBWATCH_HEALTH_RUN_ID", "")
     try:
         apply_runtime_env(load_secrets=not args.dry_run)
     except RuntimeEnvError as exc:
@@ -70,6 +72,7 @@ def main() -> int:
             ranked_payload,
             ranked_limit=args.ranked_limit,
             as_of=date.fromisoformat(args.date),
+            health_notices=digest_notices(root, args.track, args.date, run_id, digest_payload),
         )
         messages = render_telegram_messages(rendered.subject, rendered.body)
     except (DigestEmailError, DigestTelegramError) as exc:

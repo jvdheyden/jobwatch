@@ -234,6 +234,17 @@ bash scripts/install_scheduler.sh
 
 `configure_schedule.py` keeps one active schedule entry per track, replaces that track's old entry, and preserves other scheduled tracks.
 
+## Source health in digests
+
+Markdown, email and Telegram digests flag persistent source problems when they
+first appear or worsen, and report confirmed recoveries. Each digest shows up to
+three changes for its own track, with a suggested next step and a count of any
+others. Unchanged issues stay in `tracks/<track-slug>/source_health.md`.
+
+These notices require a fresh monitored run. Historical exports and custom inputs
+omit them. The operator overview across tracks stays local. Health checks never
+trigger a separate delivery or change which jobs are ranked.
+
 ## Email Digest
 
 Daily digest emails are rendered from the structured digest JSON and ranked overview JSON, not from the Logseq/Markdown output.
@@ -294,6 +305,8 @@ If you prefer a password manager, point `JOB_AGENT_TELEGRAM_BOT_TOKEN_CMD` at it
 ## Logseq Delivery
 
 Logseq delivery copies the rendered daily digest and ranked overview into a Logseq graph.
+When the current track report is available, the same sync updates the stable
+`<Track Name> Source Health` page. Only the digest gets a journal entry.
 
 Set `LOGSEQ_GRAPH_DIR` in `.env.local`, either by rerunning setup:
 
