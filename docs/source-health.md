@@ -40,8 +40,9 @@ suppressed updates. A suppressed update is another check during an open incident
 without a new alert or confirmed recovery.
 
 Each change records its triggering date and run. `detected_after_days` measures
-calendar days from the first contributing check to detection.
-`recovered_after_days` measures days from detection to confirmed recovery.
+calendar days from the first contributing check to detection of the reported
+problem. Worsening uses the new trigger's own timing. `recovered_after_days`
+measures days from the first detection in the episode to confirmed recovery.
 `--compare` adds a second simulation requiring one extra qualifying check for
 each escalation threshold. Recovery requirements stay fixed. Compare how often
 problems surface, which disappear and how long detection takes. Check examples

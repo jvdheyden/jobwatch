@@ -89,13 +89,44 @@ def test_import_only_dated_snapshots_without_fabricating_scope_or_review(tmp_pat
     {"track": "other"}, {"mode": "plan_only"}, {"today": "2030-01-14"}, {"generated_at": "yesterday"},
     {"sources": [source(), source()]}, {"sources": [source(due_today=False)]},
     {"sources": [source(matched_jobs=0)]}, {"sources": [source(enumerated_jobs=-1)]},
-    {"sources": [source(matched_jobs=True)]}, {"sources": [source(source="https://example.org/?secret")]},
+    {"sources": [source(matched_jobs=True)]}, {"sources": [source(source=None)]},
 ])
 def test_record_rejects_wrong_or_invalid_input(tmp_path, changes):
     _, marker = attempt(tmp_path, **changes)
     with pytest.raises(ValueError):
         record(tmp_path, "demo", DAY, RUN, marker)
     assert not (tmp_path / "artifacts/source-health").exists()
+
+
+def test_unusual_labels_preserve_other_sources_and_keep_queries_private(tmp_path):
+    rows = [source(), source(source_id="which", source="Which?"),
+            source(source_id="équipe/ops", source="https://example.org/?secret"),
+            source(source_id="long", source="Employer " * 20)]
+    directory = tmp_path / "tracks/demo"
+    directory.mkdir(parents=True)
+    (directory / "sources.json").write_text(json.dumps({
+        "schema_version": 1, "track": "demo", "track_terms": [],
+        "sources": [{"id": row["source_id"], "name": row["source"], "url": row["source_url"],
+                     "discovery_mode": "html", "cadence_group": "every_run"} for row in rows],
+    }))
+    config = configured_sources(tmp_path, "demo")
+    assert [row["source"] for row in config[:2]] == ["Example", "Which?"]
+    assert config[2]["source"] == config[2]["source_id"]
+    assert config[3]["source"] == "long"
+    assert "secret" not in json.dumps(config)
+
+    path, marker = attempt(tmp_path, sources=rows)
+    assert backfill(tmp_path, "demo")["imported"] == 1
+    record(tmp_path, "demo", DAY, RUN, marker)
+    rid, fingerprint = candidate_reviews.prepare(tmp_path, "demo", DAY, path)
+    _, receipt_path = candidate_reviews.review_paths(tmp_path, "demo", rid)
+    receipt = {"run_id": rid, "digest_unchanged": False, "batches": []}
+    receipt_path.write_text(json.dumps(receipt))
+    finalize(tmp_path, "demo", DAY, RUN, rid, fingerprint, candidate_reviews.fingerprint([RUN, receipt]))
+    [event] = read_observations(tmp_path, "demo")
+    assert [row["source_id"] for row in event["sources"]] == [row["source_id"] for row in config]
+    assert all(row["review"]["untouched"] == 1 for row in event["sources"])
+    assert "secret" not in json.dumps(event)
 
 
 def test_stale_mismatched_and_concurrent_attempts(tmp_path):
