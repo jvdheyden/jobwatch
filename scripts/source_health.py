@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Record compact local discovery observations and optional committed review counts."""
+"""Record discovery evidence, rebuild current assessments or replay source health history."""
 
 import argparse
+from datetime import date
 import json
 import os
 from pathlib import Path
@@ -17,11 +18,16 @@ ROOT = Path(os.environ.get("JOB_AGENT_ROOT", Path(__file__).resolve().parents[1]
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("record", "finalize", "backfill"):
+    today = os.environ.get("JOB_AGENT_TODAY") or date.today().isoformat()
+    for name in ("record", "finalize", "backfill", "rebuild", "replay"):
         command = commands.add_parser(name)
         command.add_argument("--root", type=Path, default=ROOT)
-        command.add_argument("--track", required=True)
-        if name != "backfill":
+        command.add_argument("--track", required=name != "replay")
+        if name == "replay":
+            command.add_argument("--since", required=True)
+            command.add_argument("--as-of", default=today)
+            command.add_argument("--compare", action="store_true")
+        if name in ("record", "finalize"):
             command.add_argument("--date", required=True)
             command.add_argument("--run-id", required=True)
         if name == "record":
@@ -35,13 +41,31 @@ def main() -> int:
         # A stuck file lock must not hold up the scheduled runner indefinitely.
         signal.alarm(30)
     try:
+        if args.track is not None:
+            observations.validate_track(args.track)
         if args.command == "backfill":
             print(json.dumps(observations.backfill(args.root, args.track)))
-        elif args.command == "record":
+            return 0
+        if args.command == "record":
             observations.record(args.root, args.track, args.date, args.run_id, args.after)
-        else:
+        elif args.command == "finalize":
             observations.finalize(args.root, args.track, args.date, args.run_id, args.review_id,
                                   args.fingerprint, args.receipt_fingerprint)
+
+        # Persist an attempt before deriving any views, even if a view fails.
+        from health import evaluation
+
+        if args.command == "replay":
+            if observations.validate_date(args.since) > observations.validate_date(args.as_of):
+                parser.error("--since must be on or before --as-of")
+            tracks = [args.track] if args.track else observations.configured_tracks(args.root)
+            result = {
+                track: evaluation.replay(args.root, track, args.since, args.as_of, compare=args.compare)
+                for track in tracks
+            }
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            evaluation.refresh(args.root, args.track, getattr(args, "date", today))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
         print("Source health data unavailable.", file=sys.stderr)
         return 1

@@ -59,6 +59,7 @@ flowchart LR
     RunTrack[run_track.sh]:::script
     Discover[discover_jobs.py]:::script
     Review[candidate_reviews.py]:::script
+    Monitor[source_health.py]:::script
     Agent[(agent: claude, codex, or gemini<br/>uses find-jobs / rank-jobs)]:::agent
     UpdState[update_source_state.py]:::script
     Render[render_digest.py]:::script
@@ -86,6 +87,7 @@ flowchart LR
 
   subgraph Artifacts["On-disk artifacts"]
     DiscArt[(artifacts/discovery/&lt;track&gt;/&lt;date&gt;.json)]:::artifact
+    HealthStore[(artifacts/source-health/)]:::artifact
     ReviewInput[(Prepared review input)]:::artifact
     Decisions[(Scheduled review decisions)]:::artifact
     StructDigest[(artifacts/digests/&lt;track&gt;/&lt;date&gt;.json)]:::artifact
@@ -103,6 +105,9 @@ flowchart LR
   Sched -->|reads .schedule.local| RunTrack
   RunTrack --> Discover
   Discover -.writes.-> DiscArt
+  RunTrack --> Monitor
+  Monitor -.reads.-> DiscArt
+  Monitor -.writes.-> HealthStore
   RunTrack --> Agent
   RunTrack --> Review
   Review -.reads.-> DiscArt
@@ -418,7 +423,11 @@ discovery contributes no source observations. A failed review leaves discovery
 intact. The monitor is best effort and has no role in cadence or ranking.
 
 The local store under `artifacts/source-health/` uses schema version 1.
-Each file is immutable and published atomically under a short track lock.
+Each observation and review file is immutable and published atomically under
+a track lock. The [health policy](source-health.md) rebuilds a replaceable
+assessment at `current/<track>.json` from that history. It measures execution,
+enumeration and description quality independently. These assessments have no
+effect on the source integration queue.
 
 - `observations/<track>/<date>/<run_id>.json` records the UTC observation
   time, origin, snapshot fingerprint and one row per attempted source.
