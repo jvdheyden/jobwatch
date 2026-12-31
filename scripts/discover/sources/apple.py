@@ -89,7 +89,10 @@ def set_apple_detail_description(candidate: Candidate, html: str, *, char_budget
 
     def body(key: str) -> str:
         value = parser.posting.get(key)
-        return helpers.visible_text_from_html(value) if isinstance(value, str) else ""
+        # JSON may decode an unpaired surrogate, which cannot enter UTF-8 review artifacts.
+        if not isinstance(value, str) or re.search(r"[\ud800-\udfff]", value):
+            return ""
+        return helpers.visible_text_from_html(value)
 
     sections = [
         ("Responsibilities", body("description")),
