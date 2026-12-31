@@ -1,0 +1,595 @@
+"""Render subscriber and operator reports from local source health assessments."""
+
+from __future__ import annotations
+
+import json
+import re
+import tempfile
+import unicodedata
+from datetime import date
+from html import escape
+from pathlib import Path
+
+from source_config import VALID_CADENCE_GROUPS, file_lock
+
+
+_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+_DIGEST = re.compile(r"[a-f0-9]{64}")
+_RUN_ID = re.compile(r"[a-f0-9]{32}")
+_MARKDOWN = re.compile(r'([\\`*_{}\[\]()#!|~@])')
+_URL = re.compile(r"[a-z][a-z0-9+.-]*://|\bwww\.", re.IGNORECASE)
+_STATES = ("failing", "degraded", "recovering", "unknown", "healthy")
+_DIMENSIONS = ("availability", "enumeration", "descriptions")
+_BOARD_SIGNALS = {"access_denied", "rate_limited"}
+_COVERAGE_COUNTS = ("total", "usable", "ambiguous", "missing")
+_COUNT_LABELS = {
+    "enumerated_jobs": "Enumerated jobs",
+    "matched_jobs": "Matched jobs",
+    "listing_pages_scanned": "Listing pages scanned",
+    "direct_job_pages_opened": "Direct job pages opened",
+    "duration_ms": "Duration in milliseconds",
+}
+_RECOVERY_DAYS = 30
+
+
+def _match(pattern: re.Pattern, value: object) -> str | None:
+    return value if isinstance(value, str) and pattern.fullmatch(value) else None
+
+
+def _id(value: object) -> str | None:
+    return _match(_IDENTIFIER, value)
+
+
+def _track(value: object) -> str:
+    from health.observations import validate_track
+
+    try:
+        return validate_track(value)
+    except ValueError:
+        raise ValueError("Invalid source health track slug.") from None
+
+
+def _path(root: Path, *parts: str) -> Path:
+    """Reject symlinks so a track cannot address another track's files."""
+    path = root
+    for part in parts:
+        path = path / part
+        if path.is_symlink():
+            raise ValueError("Unexpected symbolic link in source health paths.")
+    return path
+
+
+def _store(root: Path, *parts: str) -> Path:
+    return _path(root, "artifacts", "source-health", *parts)
+
+
+def _date(value: object) -> str | None:
+    if isinstance(value, str) and len(value) == 10:
+        try:
+            if date.fromisoformat(value).isoformat() == value:
+                return value
+        except ValueError:
+            pass
+    return None
+
+
+def _name(value: object, fallback: str) -> str:
+    if not isinstance(value, str):
+        return fallback
+    label = " ".join(value[:160].split())
+    label = "".join(char for char in label if not unicodedata.category(char).startswith("C"))
+    if "?" in value or _URL.search(label):
+        return fallback
+    return label.strip() or fallback
+
+
+def _md(value: str) -> str:
+    return _MARKDOWN.sub(r"\\\1", escape(value, quote=False))
+
+
+def _count(value: object) -> int | None:
+    return value if type(value) is int and 0 <= value < 2**63 else None
+
+
+def _coverage(value: object) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    counts = {key: _count(value.get(key)) for key in _COVERAGE_COUNTS}
+    if None in counts.values():
+        return None
+    if sum(counts[key] for key in _COVERAGE_COUNTS[1:]) != counts["total"]:
+        return None
+    return counts
+
+
+def _coverage_text(value: dict | None) -> str:
+    if value is None:
+        return "Unknown"
+    if not value["total"]:
+        return "0 emitted candidates"
+    return (
+        f"{value['usable']}/{value['total']} usable "
+        f"({value['ambiguous']} ambiguous, {value['missing']} missing)"
+    )
+
+
+def _codes(value: object, allowed: set | dict | tuple) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return sorted({code for code in value if isinstance(code, str) and code in allowed})
+
+
+def _advice(source: dict) -> tuple[str, str] | None:
+    code = source["action_code"]
+    if not code:
+        return None
+    from health.evaluation import ADVICE
+
+    return ADVICE.get(code)
+
+
+def _source(record: object, stamp: str) -> dict:
+    if not isinstance(record, dict) or not (source_id := _id(record.get("source_id"))):
+        raise ValueError("Invalid source in source health assessment.")
+    states = {field: record.get(field) for field in ("overall", *_DIMENSIONS)}
+    if any(state not in _STATES for state in states.values()):
+        raise ValueError("Invalid state in source health assessment.")
+    source = {
+        **states,
+        "source_id": source_id,
+        "source": _name(record.get("source"), source_id),
+        "source_key": _match(_DIGEST, record.get("source_key")),
+        "provider_id": _id(record.get("provider_id")),
+        "subscription_id": _match(_DIGEST, record.get("subscription_id")),
+        "config_fingerprint": _match(_DIGEST, record.get("config_fingerprint")),
+        "persistent": record.get("persistent") is True,
+        "stale": record.get("stale") is True,
+        "action_code": _id(record.get("action_code")),
+        "checks": _count(record.get("checks")),
+        "description_coverage": _coverage(record.get("description_coverage")),
+    }
+    cadence = record.get("cadence_group")
+    source["cadence_group"] = cadence if isinstance(cadence, str) and cadence in VALID_CADENCE_GROUPS else None
+    for field in ("last_checked", "last_complete", "since", "last_recovered"):
+        value = _date(record.get(field))
+        source[field] = value if value and value <= stamp else None
+    evidence = record.get("evidence")
+    source["evidence"] = evidence if (
+        isinstance(evidence, dict)
+        and source["last_checked"]
+        and evidence.get("date") == source["last_checked"]
+        and all(evidence.get(key) == source[key] and source[key] for key in (
+            "source_id", "subscription_id", "source_key", "provider_id",
+        ))
+        and evidence.get("config_fingerprint") in (None, source["config_fingerprint"])
+    ) else {}
+    streaks = record.get("streaks")
+    source["streaks"] = {
+        key: _count(streaks.get(key))
+        for key in ("failed", "no_results", "partial", "missing", "low_usable", "complete", "usable")
+    } if isinstance(streaks, dict) else {}
+    return source
+
+
+def _assessment(payload: object, track: str) -> dict:
+    if (
+        not isinstance(payload, dict)
+        or type(payload.get("schema_version")) is not int
+        or payload["schema_version"] != 1
+        or payload.get("track") != track
+        or not (stamp := _date(payload.get("date")))
+        or not isinstance(payload.get("sources"), list)
+    ):
+        raise ValueError("Invalid source health assessment.")
+    sources = [_source(source, stamp) for source in payload["sources"]]
+    if len({source["source_id"] for source in sources}) != len(sources):
+        raise ValueError("Duplicate source IDs in source health assessment.")
+    return {"track": track, "date": stamp, "sources": sources}
+
+
+def _current(root: Path, track: str) -> dict:
+    if not _path(root, "tracks", track).is_dir():
+        raise ValueError("Source health track directory was not found.")
+    path = _store(root, "current", f"{track}.json")
+    try:
+        return _assessment(json.loads(path.read_text(encoding="utf-8")), track)
+    except FileNotFoundError:
+        raise ValueError("No current source health assessment for this track.") from None
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("Current source health assessment is invalid or unreadable.") from None
+
+
+def _by_name(source: dict) -> tuple:
+    return (source["source"].casefold(), source["source_id"])
+
+
+def _priority(source: dict) -> str:
+    if source["overall"] == "failing":
+        return "High"
+    if source["persistent"] and source["overall"] == "degraded":
+        return "Investigate"
+    return "Monitor"
+
+
+def _needs_follow_up(source: dict) -> bool:
+    return source["overall"] in ("failing", "degraded", "recovering") or source["stale"]
+
+
+def _counts(sources: list[dict]) -> dict[str, int]:
+    counts = dict.fromkeys(_STATES, 0)
+    for source in sources:
+        counts[source["overall"]] += 1
+    return counts
+
+
+def _counts_text(counts: dict[str, int]) -> str:
+    return ", ".join(f"{count} {state}" for state, count in counts.items() if count)
+
+
+def _subscriber(current: dict, unhealthy: bool = False) -> str:
+    stamp = current["date"]
+    sources = current["sources"]
+    concerns = sorted(
+        (source for source in sources if source["overall"] in ("failing", "degraded")),
+        key=lambda source: (_STATES.index(source["overall"]), not source["persistent"], _by_name(source)),
+    )
+    counts = _counts_text(_counts(sources))
+    lines = [f"# Source health — {_md(current['track'])}", "", f"Assessment dated {stamp}."]
+    if counts:
+        lines.append(f"{len(sources)} configured sources ({counts}).")
+    lines.append("")
+    lines += ["## Priority items", ""]
+    for source in concerns:
+        if _priority(source) == "Monitor":
+            continue
+        advice = _advice(source)
+        next_step = advice[1] if advice else "Inspect the saved evidence for this source."
+        since = f" since {source['since']}" if source["since"] else ""
+        lines.append(f"- **{_md(source['source'])}** ({source['overall']}{since}). {next_step}")
+    if not lines[-1]:
+        lines.append("No priority items.")
+
+    lines += ["", "## Degraded sources and other follow-up", ""]
+    for source in sorted(sources, key=_by_name):
+        if not _needs_follow_up(source):
+            continue
+        name = _md(source["source"])
+        state = "unknown, evidence stale" if source["stale"] else source["overall"]
+        persistence = " Persistent across comparable checks." if source["persistent"] else ""
+        action = _advice(source)
+        next_step = f" {action[1]}" if action and _priority(source) == "Monitor" else ""
+        lines.append(f"- **{name}** ({state}).{persistence}{next_step}")
+    if not lines[-1]:
+        lines.append("No sources currently need follow-up.")
+
+    if not unhealthy:
+        lines += ["", "## Recent confirmed recoveries", ""]
+        recovered = sorted(
+            (
+                source for source in sources
+                if source["last_recovered"]
+                and (date.fromisoformat(stamp) - date.fromisoformat(source["last_recovered"])).days
+                <= _RECOVERY_DAYS
+            ),
+            key=lambda source: source["last_recovered"],
+            reverse=True,
+        )
+        lines.extend(f"- **{_md(source['source'])}** on {source['last_recovered']}." for source in recovered)
+        if not recovered:
+            lines.append(f"No confirmed recoveries in the last {_RECOVERY_DAYS} days.")
+
+    lines += ["", "## Sources requiring follow-up" if unhealthy else "## All configured sources", ""]
+    displayed = [source for source in sources if not unhealthy or _needs_follow_up(source)]
+    if not displayed:
+        lines.append("No configured sources." if not sources else "No sources currently need follow-up.")
+    else:
+        lines += [
+            "| Source | Overall | Availability | Enumeration | Descriptions | Last checked | Last complete | Description sample |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+        for source in sorted(displayed, key=_by_name):
+            name = _md(source["source"])
+            source_id = source["source_id"]
+            label = name if source_id == source["source"] else f"{name} (`{source_id}`)"
+            cells = [
+                label, source["overall"], *(source[field] for field in _DIMENSIONS),
+                source["last_checked"] or "Unknown", source["last_complete"] or "Unknown",
+                _coverage_text(source["description_coverage"]),
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
+    lines += [
+        "",
+        "Unknown means comparable evidence is missing or stale. Description counts cover emitted candidates. "
+        "A successful enumeration does not establish complete recall.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _issues(current: dict) -> list[dict]:
+    issues = []
+    for source in current["sources"]:
+        if not _needs_follow_up(source):
+            continue
+        categories = [field for field in _DIMENSIONS if source[field] in _STATES[:3] and not source["stale"]]
+        if not categories:
+            categories = ["stale evidence" if source["stale"] else "insufficient evidence"]
+        advice = _advice(source)
+        issues.append({
+            "track": current["track"],
+            "assessment_date": current["date"],
+            "source": source["source"],
+            "source_id": source["source_id"],
+            "overall": source["overall"],
+            "categories": categories,
+            "priority": _priority(source),
+            "persistent": source["persistent"],
+            "last_checked": source["last_checked"],
+            "since": source["since"],
+            "description_coverage": source["description_coverage"],
+            "impact": advice[0] if advice else None,
+            "action": advice[1] if advice else None,
+        })
+    return issues
+
+
+def _shared_evidence(currents: dict[str, dict]) -> list[dict]:
+    groups: dict[tuple[str, ...], set[str]] = {}
+    for track, current in currents.items():
+        for source in current["sources"]:
+            if (
+                source["overall"] not in ("failing", "degraded")
+                or not source["source_key"]
+                or not source["provider_id"]
+                or not source["config_fingerprint"]
+                or not source["last_checked"]
+            ):
+                continue
+            evidence = source["evidence"]
+            if evidence.get("origin") != "live" or evidence.get("date") != source["last_checked"]:
+                continue
+            if evidence.get("config_fingerprint") != source["config_fingerprint"]:
+                continue
+            inferred = _codes(evidence.get("inferred_reasons"), _BOARD_SIGNALS)
+            for reason in _codes(evidence.get("reasons"), _BOARD_SIGNALS):
+                is_inferred = reason in inferred
+                dimension = "availability" if is_inferred else "descriptions"
+                if source[dimension] in ("failing", "degraded"):
+                    provenance = "inferred" if is_inferred else "description fetches"
+                    key = (source["source_key"], source["provider_id"], source["last_checked"], reason, provenance)
+                    groups.setdefault(key, set()).add(track)
+    return [
+        {"source_key": board, "provider_id": provider, "date": stamp, "signal": reason,
+         "provenance": provenance, "tracks": sorted(tracks)}
+        for (board, provider, stamp, reason, provenance), tracks in sorted(groups.items())
+        if len(tracks) > 1
+    ]
+
+
+def _overview(root: Path, selected: dict | None = None, *, unhealthy: bool = False) -> dict:
+    from health.observations import configured_tracks
+
+    _path(root, "tracks")
+    currents = {selected["track"]: selected} if selected else {}
+    warnings = []
+    for track in sorted(set(configured_tracks(root)) - currents.keys()):
+        try:
+            currents[track] = _current(root, track)
+        except ValueError as exc:
+            warnings.append({"track": track, "message": str(exc)})
+    issues = [issue for current in currents.values() for issue in _issues(current)]
+    issues.sort(key=lambda issue: (
+        _STATES.index(issue["overall"]), not issue["persistent"], issue["track"], _by_name(issue),
+    ))
+    tracks = []
+    for track, current in sorted(currents.items()):
+        counts = _counts(current["sources"])
+        if not unhealthy or any(_needs_follow_up(source) for source in current["sources"]):
+            tracks.append({"track": track, "assessment_date": current["date"], "counts": counts})
+    return {
+        "schema_version": 1,
+        "track_count": len(currents),
+        "counts": _counts([source for current in currents.values() for source in current["sources"]]),
+        "tracks": tracks,
+        "issues": issues,
+        "shared_evidence": _shared_evidence(currents),
+        "warnings": warnings,
+    }
+
+
+def _operator(overview: dict) -> str:
+    lines = ["# Source health overview", ""]
+    counts = overview["counts"]
+    lines += [
+        f"{overview['track_count']} tracks assessed with {sum(counts.values())} configured sources "
+        f"({_counts_text(counts) or 'no evidence to summarize'}).",
+        "",
+    ]
+    for warning in overview["warnings"]:
+        lines += [f"- Warning for `{warning['track']}`. {warning['message']}"]
+    if overview["warnings"]:
+        lines.append("")
+    lines += ["## Tracks", ""]
+    if not overview["tracks"]:
+        lines.append("No matching track assessments.")
+    for track in overview["tracks"]:
+        counts = _counts_text(track["counts"])
+        lines.append(f"- `{track['track']}` assessed {track['assessment_date']} ({counts or 'no configured sources'}).")
+    lines += ["", "## Issues and follow-up", ""]
+    if not overview["issues"]:
+        lines.append("No active issues in the available assessments.")
+    for issue in overview["issues"]:
+        categories = ", ".join(issue["categories"])
+        lines.append(
+            f"- **{issue['priority']}** · `{issue['track']}` · {_md(issue['source'])} "
+            f"(`{issue['source_id']}`) · {issue['overall']} ({categories}). "
+            f"Last checked {issue['last_checked'] or 'unknown'}."
+        )
+        if issue["action"]:
+            lines.append(f"  {issue['impact']} {issue['action']}")
+    lines += ["", "## Shared board evidence", ""]
+    if not overview["shared_evidence"]:
+        lines.append("No same-day corroboration in the available assessments.")
+    for group in overview["shared_evidence"]:
+        tracks = ", ".join(f"`{track}`" for track in group["tracks"])
+        signal = group["signal"].replace("_", " ")
+        lines.append(
+            f"- {signal.capitalize()} ({group['provenance']}) on {group['date']} for the same board "
+            f"via `{group['provider_id']}` in {tracks}."
+        )
+    lines += [
+        "",
+        "Each subscription is assessed separately. Shared signals are supporting evidence and cannot establish "
+        "a provider-wide outage.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _publish(files: dict[Path, str]) -> None:
+    staged = {}
+    try:
+        for path, contents in files.items():
+            with tempfile.NamedTemporaryFile(
+                dir=path.parent, encoding="utf-8", mode="w", prefix=f".{path.name}.", delete=False,
+            ) as output:
+                staged[path] = Path(output.name)
+                output.write(contents)
+        for path, temporary in staged.items():
+            temporary.replace(path)
+    finally:
+        for temporary in staged.values():
+            temporary.unlink(missing_ok=True)
+
+
+def render(root: Path, current: dict) -> None:
+    """Publish a subscriber report and regenerate the locked operator overview."""
+    root = root.resolve()
+    track = _track(current.get("track") if isinstance(current, dict) else None)
+    selected = _assessment(current, track)
+    subscriber = _path(root, "tracks", track, "source_health.md")
+    if not subscriber.parent.is_dir():
+        raise ValueError("Source health track directory was not found.")
+    operator = _store(root, "overview.md")
+    machine = _store(root, "overview.json")
+    _store(root, "overview.json.lock")
+    with file_lock(machine):
+        # A concurrent evaluation can supersede the caller before it gets the overview lock.
+        if _store(root, "current", f"{track}.json").exists():
+            selected = _current(root, track)
+        overview = _overview(root, selected)
+        _publish({
+            subscriber: _subscriber(selected),
+            operator: _operator(overview),
+            machine: json.dumps(overview, ensure_ascii=False, indent=2) + "\n",
+        })
+
+
+def report(root: Path, track: str | None = None, unhealthy: bool = False) -> str:
+    """Read assessments and return a subscriber report or operator overview."""
+    root = root.resolve()
+    if track is not None:
+        return _subscriber(_current(root, _track(track)), unhealthy)
+    return _operator(_overview(root, unhealthy=unhealthy))
+
+
+def _attempts(root: Path, track: str, as_of: str, source: dict) -> list[tuple[dict, dict]]:
+    if not source["subscription_id"] or not source["config_fingerprint"]:
+        return []
+    _store(root, "observations", track)
+    from health.observations import read_observations
+
+    identity = ("source_id", "subscription_id", "source_key", "provider_id", "config_fingerprint")
+    attempts = []
+    for run in read_observations(root, track):
+        if run["track"] != track or run["date"] > as_of:
+            continue
+        for observation in run["sources"]:
+            if all(observation[key] == source[key] for key in identity):
+                attempts.append((run, observation))
+    return list(reversed(attempts[-5:]))
+
+
+def _details(evidence: dict) -> list[str]:
+    if not evidence:
+        return []
+    from health.observations import EXECUTION_STATUSES, REASONS
+
+    status = evidence.get("execution_status")
+    lines = []
+    if isinstance(status, str) and status in EXECUTION_STATUSES:
+        lines.append(f"- Execution status **{status.replace('_', ' ')}**.")
+    for field, label in _COUNT_LABELS.items():
+        if (value := _count(evidence.get(field))) is not None:
+            lines.append(f"- {label} **{value}**.")
+    lines.append(f"- Description sample **{_coverage_text(_coverage(evidence.get('description_coverage')))}**.")
+    inferred = _codes(evidence.get("inferred_reasons"), REASONS)
+    observed = [code for code in _codes(evidence.get("reasons"), REASONS) if code not in inferred]
+    if observed:
+        lines.append(f"- Observed reasons {', '.join(observed)}.")
+    if inferred:
+        lines.append(f"- Inferred reasons {', '.join(inferred)}.")
+    review = evidence.get("review")
+    if isinstance(review, dict):
+        fields = ("queued", "skipped", "previously_deferred", "reviewed", "deferred", "untouched")
+        counts = [
+            f"{count} {field.replace('_', ' ')}"
+            for field in fields
+            if (count := _count(review.get(field))) is not None
+        ]
+        if counts:
+            lines.append(f"- Candidate review counts ({', '.join(counts)}).")
+    return lines
+
+
+def inspect_source(root: Path, track: str, source_id: str) -> str:
+    """Inspect one subscription without changing assessments or reports."""
+    root = root.resolve()
+    track = _track(track)
+    if not _id(source_id):
+        raise ValueError("Invalid source health source ID.")
+    current = _current(root, track)
+    source = next((row for row in current["sources"] if row["source_id"] == source_id), None)
+    if source is None:
+        raise ValueError("Source ID was not found in this track's current assessment.")
+
+    lines = [
+        f"# {_md(source['source'])} source health",
+        "",
+        f"Track `{track}`, source `{source_id}`, assessed {current['date']}.",
+        "",
+        f"- Overall **{source['overall']}**.",
+        *(f"- {field.capitalize()} **{source[field]}**." for field in _DIMENSIONS),
+        f"- Latest check **{source['last_checked'] or 'unknown'}**. "
+        f"Latest complete check **{source['last_complete'] or 'unknown'}**.",
+        f"- Current assessment sample **{_coverage_text(source['description_coverage'])}**.",
+    ]
+    if source["stale"]:
+        lines.append("- Evidence is stale for this source's cadence.")
+    if source["cadence_group"]:
+        lines.append(f"- Configured cadence `{source['cadence_group']}`.")
+    if source["since"]:
+        lines.append(f"- Current issue since **{source['since']}**.")
+    if source["last_recovered"]:
+        lines.append(f"- Last confirmed recovery **{source['last_recovered']}**.")
+    if source["checks"] is not None:
+        lines.append(f"- Comparable checks **{source['checks']}**.")
+    if source["persistent"]:
+        lines.append("- Issue persisted across comparable checks.")
+    streaks = [f"{count} {key.replace('_', ' ')}" for key, count in source["streaks"].items() if count]
+    if streaks:
+        lines.append(f"- Current streaks ({', '.join(streaks)}).")
+    if advice := _advice(source):
+        lines += ["", *advice]
+
+    latest = _details(source["evidence"])
+    lines += ["", "## Latest assessment evidence", "", *(latest or ["No execution evidence in this assessment."])]
+    lines += ["", "## Recent attempts under this configuration", ""]
+    attempts = _attempts(root, track, current["date"], source)
+    for run, observation in attempts:
+        stamp = _date(run["date"])
+        run_id = _match(_RUN_ID, run["run_id"])
+        if stamp and run_id:
+            origin = "backfill" if run.get("origin") == "backfill" else "live"
+            lines += [f"### {stamp} · {origin} · `{run_id}`", "", *_details(observation), ""]
+    if not attempts:
+        lines.append("No comparable attempts in local history.")
+    return "\n".join(lines).rstrip() + "\n"
