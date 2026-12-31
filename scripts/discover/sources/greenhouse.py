@@ -10,7 +10,9 @@ Expected source URL shape:
 
 from __future__ import annotations
 
+import re
 from html import unescape
+from html.parser import HTMLParser
 from urllib.parse import urlparse
 
 from discover import helpers, http
@@ -63,6 +65,63 @@ GREENHOUSE_DETAIL_IGNORED_LINES = {
 GREENHOUSE_FALLBACK_IGNORED_HEADINGS = {
     helpers.normalize_heading_line(heading) for heading in GREENHOUSE_DETAIL_STOP_HEADINGS
 }
+
+# Cloudflare repeats this product blurb across its board. Require both ends
+# and the distinctive middle, and keep any surrounding text on the same line.
+CLOUDFLARE_DNS_BLURB = re.compile(
+    r"\b1\.1\.1\.1\s*:\s*We released\s*1\.1\.1\.1\b.{0,150}?privacy-centric public DNS resolver"
+    r".{0,270}?privacy commitment.{0,100}?used to target consumers\.",
+    re.IGNORECASE,
+)
+
+
+class _SearchText(HTMLParser):
+    """Keep words intact across inline formatting and separate block elements."""
+
+    blocks = {"p", "div", "li", "tr", "td", "th", "section", "article", "h1", "h2", "h3", "h4", "h5", "h6"}
+    void = {"area", "base", "col", "embed", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self.ignored: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self.void:
+            return
+        if self.ignored:
+            if tag == self.ignored[-1]:
+                self.ignored.append(tag)
+            return
+        if tag in {"br", "hr"}:
+            self.parts.append("\n")
+        elif tag in {"head", "script", "style", "template", "noscript"} or "hidden" in dict(attrs):
+            self.ignored.append(tag)
+        elif tag in self.blocks:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.ignored:
+            if tag == self.ignored[-1]:
+                self.ignored.pop()
+        elif tag in self.blocks:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self.ignored:
+            self.parts.append(data)
+
+
+def greenhouse_search_text(content_html: str, token: str) -> str:
+    parser = _SearchText()
+    parser.feed(content_html.replace("\n", " ") if token == "cloudflare" else content_html)
+    parser.close()
+    lines = helpers.split_visible_lines("".join(parser.parts))
+    if token == "coinbase":
+        return " ".join(coinbase_role_lines(lines))
+    if token == "cloudflare":
+        return " ".join(CLOUDFLARE_DNS_BLURB.sub(" ", line) for line in lines)
+    return " ".join(lines)
 
 
 def greenhouse_board_token(source_url: str) -> str:
@@ -142,16 +201,21 @@ def build_greenhouse_candidate_notes(content: str) -> str:
     return "; ".join(note_parts)
 
 
-def coinbase_description(content_html: str) -> str:
-    lines = helpers.extract_visible_text_lines_from_html(content_html)
+def coinbase_role_lines(lines: list[str]) -> list[str]:
     for index, line in enumerate(lines):
         if line.casefold().startswith(("application limit:", "equal opportunity employer:", "data privacy & arbitration:")):
-            return "\n".join(lines[:index])
-    return "\n".join(lines)
+            return lines[:index]
+    return lines
+
+
+def coinbase_description(content_html: str) -> str:
+    return "\n".join(coinbase_role_lines(helpers.extract_visible_text_lines_from_html(content_html)))
 
 
 def discover_greenhouse_api(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     token = greenhouse_board_token(source.url)
+    board = token.casefold()
+    description = coinbase_description if board == "coinbase" else greenhouse_content_text
     api_url = f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs?content=true"
     payload = http.fetch_json(api_url, timeout_seconds)
     jobs = payload.get("jobs") if isinstance(payload, dict) else None
@@ -168,7 +232,7 @@ def discover_greenhouse_api(source: SourceConfig, terms: list[str], timeout_seco
         if not isinstance(title, str) or not title.strip() or (content is not None and not isinstance(content, str)):
             continue
         candidate_url = job.get("absolute_url")
-        if token.casefold() == "consensys" and job.get("id"):
+        if board == "consensys" and job.get("id"):
             candidate_url = consensys_greenhouse_job_url(source.url, job)
         try:
             if not isinstance(candidate_url, str):
@@ -183,10 +247,7 @@ def discover_greenhouse_api(source: SourceConfig, terms: list[str], timeout_seco
         location = location if isinstance(location, str) and location.strip() else "unknown"
         enumerated_jobs += 1
         content_html = unescape(content or "")
-        # Coinbase appends the same hiring and privacy text to each posting.
-        # Preserve the raw-content matching behavior on other Greenhouse boards.
-        role_description = coinbase_description(content_html) if token.casefold() == "coinbase" else None
-        searchable_text = f"{title} {location} {content if role_description is None else role_description}"
+        searchable_text = f"{title} {location} {greenhouse_search_text(content_html, board)}"
         matched = helpers.match_terms(searchable_text, terms)
         if not matched:
             continue
@@ -200,10 +261,7 @@ def discover_greenhouse_api(source: SourceConfig, terms: list[str], timeout_seco
             notes=build_greenhouse_candidate_notes(content_html),
             posting_id=str(job.get("id") or ""),
         )
-        helpers.set_candidate_description(
-            candidate, greenhouse_content_text(content_html) if role_description is None else role_description,
-            source="listing_api",
-        )
+        helpers.set_candidate_description(candidate, description(content_html), source="listing_api")
         helpers.merge_candidate(candidates_by_url, candidate)
 
     if jobs and not enumerated_jobs:

@@ -10,7 +10,7 @@
       "title": "Marketing Manager",
       "absolute_url": "https://job-boards.greenhouse.io/example/jobs/2",
       "location": {"name": "Remote"},
-      "content": "Campaign planning."
+      "content": "&lt;p data-id=&quot;zero-knowledge&quot;&gt;Plan a &lt;a href=&quot;https://example.test/security&quot;&gt;campaign&lt;/a&gt;.&lt;/p&gt;"
     }
   ]
 }

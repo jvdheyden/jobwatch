@@ -236,7 +236,7 @@ New source support should usually add or extend one of these provider modules ra
 - Supported filters/options: none
 - Contract fixtures: `tests/fixtures/sources/greenhouse_api/`
 - Requirements: none
-- Known limitations: Uses the Greenhouse public job-board API shape.
+- Known limitations: Matches title, location and visible job text before description truncation. Excludes Coinbase's shared application footer and Cloudflare's 1.1.1.1 promotion from matching.
 
 ### `hackernews_jobs`
 
