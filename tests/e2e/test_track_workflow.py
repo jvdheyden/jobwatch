@@ -313,6 +313,10 @@ def test_partial_review_deferral_and_same_day_receipt_without_digest_update(work
         'queued': 3, 'skipped': 0, 'previously_deferred': 0, 'reviewed': 1, 'deferred': 0, 'untouched': 2,
     }
     assert 'review' not in failed['sources'][0]
+    current = read(root, 'artifacts/source-health/current/demo.json')
+    assert current['run_id'] == failed['run_id']
+    assert current['sources'][0]['checks'] == 1
+    assert 'review' not in current['sources'][0]['evidence']
     assert failed['sources'][0]['description_coverage']['missing'] == 1
     assert 'source_health' not in review_input(root)
 

@@ -334,3 +334,18 @@ def read_observations(root: Path, track: str) -> list[dict]:
         # A concurrent import may have reconstructed the snapshot before record.
         snapshots[key] = event
     return sorted(snapshots.values(), key=lambda event: (event["date"], event["generated_at"], event["run_id"]))
+
+
+def configured_tracks(root: Path) -> list[str]:
+    """List local subscriptions, excluding the bundled workflow fixture."""
+    tracks = []
+    for path in sorted((root / "tracks").glob("*/sources.json")):
+        track = path.parent.name
+        if track == "test_workflow" or path.parent.is_symlink() or path.is_symlink():
+            continue
+        try:
+            validate_track(track)
+        except ValueError:
+            continue
+        tracks.append(track)
+    return tracks

@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 
 import pytest
 
@@ -99,3 +100,31 @@ def test_replay_preserves_context_compares_thresholds_and_never_writes_to_the_st
     with pytest.raises(ValueError):
         evaluation.replay(store, "one", "2026-02-03", "2026-02-01")
     assert files() == before
+
+
+def test_health_commands_validate_scope_and_only_rebuild_publishes_current(store, repo_root, run_cmd, monkeypatch):
+    monkeypatch.setenv("JOB_AGENT_ROOT", str(store))
+    monkeypatch.setenv("JOB_AGENT_TODAY", "2026-02-02")
+
+    def invoke(*args):
+        return run_cmd(sys.executable, str(repo_root / "scripts/source_health.py"), *args)
+
+    assert invoke("rebuild", "--track", "../one").returncode != 0
+    assert invoke("replay", "--since", "2026-02-03").returncode != 0
+    for day in (1, 2):
+        snapshot(store, day, "failed")
+    result = invoke("backfill", "--track", "one")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["imported"] == 2
+    result = invoke("replay", "--since", "2026-02-02", "--compare")
+    assert result.returncode == 0, result.stderr
+    replay = json.loads(result.stdout)["one"]
+    assert replay["summary"]["new"] == 1
+    assert replay["comparison"]["summary"]["new"] == 0
+    path = store / "artifacts/source-health/current/one.json"
+    assert not path.exists()
+    result = invoke("rebuild", "--track", "one")
+    assert result.returncode == 0, result.stderr
+    current = json.loads(path.read_text())
+    assert current["sources"][0]["overall"] == "unknown"
+    assert current["changes"] == []
