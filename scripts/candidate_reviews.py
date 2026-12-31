@@ -131,7 +131,8 @@ def project_source(source: dict, history: dict, criteria: str, run_id: str) -> d
     return {**projected, "candidates": queued, "review_counts": counts}
 
 
-def prepare(root: Path, track: str, date: str, discovery_path: Path, *, after: Path | None = None) -> tuple[str, str]:
+def prepare(root: Path, track: str, date: str, discovery_path: Path, *, after: Path | None = None,
+            include_discovery_id: bool = False) -> tuple[str, ...]:
     if after is not None and discovery_path.stat().st_mtime_ns <= after.stat().st_mtime_ns:
         raise ValueError("Discovery artifact predates the scheduled attempt")
     snapshot = read_json_payload(discovery_path)
@@ -149,6 +150,7 @@ def prepare(root: Path, track: str, date: str, discovery_path: Path, *, after: P
         if not isinstance(source.get("candidates"), list):
             raise ValueError(f"Discovery artifact is missing candidates for {source_id}")
 
+    metadata = snapshot.pop("source_health", None)
     run_id = uuid4().hex
     prepared_at_ns = time.time_ns()
     history = load_history(history_path(root, track))["candidates"]
@@ -174,7 +176,13 @@ def prepare(root: Path, track: str, date: str, discovery_path: Path, *, after: P
     review_path, _ = review_paths(root, track, run_id)
     write_json_atomic(review_path, artifact)
     print(f"Candidate review counts: {totals}", file=sys.stderr)
-    return run_id, sha256(review_path.read_bytes()).hexdigest()
+    result = run_id, sha256(review_path.read_bytes()).hexdigest()
+    if include_discovery_id:
+        # Report the identity read from this exact input only to the runner.
+        discovery_id = metadata.get("run_id") if isinstance(metadata, dict) else None
+        if isinstance(discovery_id, str) and len(discovery_id) == 32 and discovery_id.isalnum():
+            return (*result, discovery_id)
+    return result
 
 
 def receipt_ids(batch: dict, field: str, available: dict, label: str) -> set[str]:
@@ -575,7 +583,8 @@ def write_empty_review(
     return True
 
 
-def commit(root: Path, track: str, date: str, run_id: str, expected_fingerprint: str) -> None:
+def commit(root: Path, track: str, date: str, run_id: str, expected_fingerprint: str,
+           *, discovery_id: str | None = None) -> str | None:
     review_path, receipt_path = review_paths(root, track, run_id)
     review = load_prepared_review(root, track, date, run_id, expected_fingerprint)
     receipt = read_json_payload(receipt_path)
@@ -609,6 +618,9 @@ def commit(root: Path, track: str, date: str, run_id: str, expected_fingerprint:
                     raise ValueError("Daily digest changed during the scheduled attempt")
                 write_json_atomic(digest_path, digest)
         record_history(history_path(root, track), updates)
+    if discovery_id:
+        return fingerprint([discovery_id, receipt])
+    return None
 
 
 def main() -> int:
@@ -620,16 +632,20 @@ def main() -> int:
     prepare_parser = commands.add_parser("prepare")
     prepare_parser.add_argument("--discovery", type=Path, required=True)
     prepare_parser.add_argument("--after", type=Path)
+    prepare_parser.add_argument("--include-discovery-id", action="store_true")
     for name in ("commit", "assemble", "check-decisions", "write-empty"):
         command = commands.add_parser(name)
         command.add_argument("--run-id", required=True)
         command.add_argument("--fingerprint", required=True)
         if name == "write-empty":
             command.add_argument("--discovery", type=Path, required=True)
+        if name == "commit":
+            command.add_argument("--receipt-fingerprint", metavar="DISCOVERY_ID")
     args = parser.parse_args()
     try:
         if args.command == "prepare":
-            print(*prepare(args.root, args.track, args.date, args.discovery, after=args.after))
+            print(*prepare(args.root, args.track, args.date, args.discovery, after=args.after,
+                           include_discovery_id=args.include_discovery_id))
         elif args.command == "write-empty":
             if not write_empty_review(args.root, args.track, args.date, args.run_id, args.fingerprint, args.discovery):
                 return 3
@@ -639,7 +655,10 @@ def main() -> int:
             validate_decisions(args.root, args.track, args.date, args.run_id, args.fingerprint)
             print("Decisions are valid.")
         else:
-            commit(args.root, args.track, args.date, args.run_id, args.fingerprint)
+            receipt_hash = commit(args.root, args.track, args.date, args.run_id, args.fingerprint,
+                                  discovery_id=args.receipt_fingerprint)
+            if receipt_hash:
+                print(receipt_hash)
     except (OSError, ValueError, AttributeError, TypeError, KeyError, OverflowError, RecursionError) as exc:
         print(f"candidate_reviews.py: {exc}", file=sys.stderr)
         return 1

@@ -409,6 +409,44 @@ preferences. Prepared reviews omit the new fields and retain the description
 and its truncation flag. Historical discovery artifacts remain readable without
 diagnostics. The evaluator still applies its own sampling and acceptance checks.
 
+## Source health observations
+
+The track runner assigns each discovery attempt a random ID. After successful
+discovery it checks the dated snapshot's identity and freshness and records
+the evidence before preparing the candidate review. A failed or timed-out
+discovery contributes no source observations. A failed review leaves discovery
+intact. The monitor is best effort and has no role in cadence or ranking.
+
+The local store under `artifacts/source-health/` uses schema version 1.
+Each file is immutable and published atomically under a short track lock.
+
+- `observations/<track>/<date>/<run_id>.json` records the UTC observation
+  time, origin, snapshot fingerprint and one row per attempted source.
+  `source_key` identifies the normalized board URL, `provider_id` identifies
+  the discovery mode and `subscription_id` identifies the track and source ID.
+  Only opaque fingerprints of URLs and retrieval settings are kept. The scope
+  covers the configured URL, mode, effective terms, native filters and applicable
+  match rules. The runner captures this scope and duration in the discovery
+  snapshot's `source_health` metadata and omits that metadata from agent input.
+- Each row retains execution status, available counts, description coverage
+  and bounded reason codes. `inferred_reasons` marks hints from provider prose.
+  Unknown metrics are null. The store excludes listing bodies and raw errors.
+- `reviews/<track>/<date>/<run_id>.json` adds optional counts after a successful
+  commit. The runner checks the discovery ID from review preparation and the
+  fingerprints of the prepared input and committed receipt. A review has its
+  own ID. Counts distinguish skipped, previously deferred, queued, reviewed,
+  newly deferred and untouched candidates. No receipt means unknown review
+  counts. Repeated attempts on a day have separate records.
+
+To reconstruct available history locally, run
+`./.venv/bin/python scripts/source_health.py backfill --track <slug>`.
+The command reads dated discovery snapshots only and skips duplicates, invalid
+files and known manual scans. Reconstructed observations have `origin: backfill`
+and no verified configuration or review counts. Legacy snapshots may omit
+source IDs, earlier attempts or the metadata that identifies a manual scan.
+When stored candidates provide sufficient evidence, the same local description
+classifier supplies missing coverage and marks it as derived.
+
 ## Retrieval maintenance and coverage
 
 `sources.json` owns deterministic retrieval vocabulary and native filters;

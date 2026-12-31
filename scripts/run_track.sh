@@ -490,6 +490,10 @@ trap on_exit EXIT
 log "Starting $TRACK daily run"
 log "Discovery phase started"
 
+# Never reuse a previous attempt's health evidence, including on live fallback.
+unset JOBWATCH_HEALTH_RUN_ID
+HEALTH_ID="$("$PYTHON_BIN" -c 'from uuid import uuid4; print(uuid4().hex)' 2>/dev/null)" || HEALTH_ID=""
+JOBWATCH_HEALTH_RUN_ID="$HEALTH_ID" \
 "$PYTHON_BIN" "$ROOT/scripts/discover_jobs.py" \
   --track "$TRACK" \
   --today "$TODAY" \
@@ -516,15 +520,24 @@ stop_helper "$DISCOVERY_HEARTBEAT_PID"
 
 DISCOVERY_PROMPT_BLOCK=""
 REVIEW_RUN_ID=""
+source_health() {
+  "$PYTHON_BIN" "$ROOT/scripts/source_health.py" "$@" --root "$ROOT" --track "$TRACK" \
+    --date "$TODAY" --run-id "$HEALTH_ID" >/dev/null 2>&1
+}
+
 if [[ $DISCOVERY_STATUS -eq 0 && ! -f "$DISCOVERY_TIMEOUT_FLAG" ]]; then
   log "Discovery phase finished successfully"
   if [[ -f "$DISCOVERY_ARTIFACT" ]]; then
     log "Wrote discovery artifact to $DISCOVERY_ARTIFACT"
   fi
+  if [[ -z "$HEALTH_ID" ]] || ! source_health record --after "$PROMPT_FILE"; then
+    log "Source health recording unavailable"
+    HEALTH_ID=""
+  fi
   if REVIEW_PREPARATION="$("$PYTHON_BIN" "$ROOT/scripts/candidate_reviews.py" \
       --root "$ROOT" --track "$TRACK" --date "$TODAY" prepare \
-      --discovery "$DISCOVERY_ARTIFACT" --after "$PROMPT_FILE")"; then
-    read -r REVIEW_RUN_ID REVIEW_FINGERPRINT <<< "$REVIEW_PREPARATION"
+      --discovery "$DISCOVERY_ARTIFACT" --after "$PROMPT_FILE" --include-discovery-id)"; then
+    read -r REVIEW_RUN_ID REVIEW_FINGERPRINT PREPARED_DISCOVERY_ID <<< "$REVIEW_PREPARATION"
     REVIEW_PATH="artifacts/reviews/$TRACK/$REVIEW_RUN_ID.json"
     REVIEW_DECISIONS="artifacts/reviews/$TRACK/$REVIEW_RUN_ID.decisions.json"
     printf -v REVIEW_CHECK_COMMAND '%q ' "$PYTHON_BIN" -B ./scripts/candidate_reviews.py \
@@ -572,6 +585,7 @@ else
 fi
 
 if [[ -z "$REVIEW_RUN_ID" ]]; then
+  unset JOBWATCH_HEALTH_RUN_ID
   DISCOVERY_PROMPT_BLOCK=$(cat <<EOF
 $DISCOVERY_FALLBACK_REASON
 Determine which sources are due on $TODAY from ./tracks/$TRACK/sources.json and ./tracks/$TRACK/source_state.json using source_due_today in ./scripts/discover/runner.py. Work only on those sources.
@@ -723,9 +737,14 @@ if [[ -n "$REVIEW_RUN_ID" ]]; then
       assemble --run-id "$REVIEW_RUN_ID" --fingerprint "$REVIEW_FINGERPRINT"
     log "Assembled candidate review artifacts from decisions"
   fi
-  "$PYTHON_BIN" "$ROOT/scripts/candidate_reviews.py" --root "$ROOT" --track "$TRACK" --date "$TODAY" \
-    commit --run-id "$REVIEW_RUN_ID" --fingerprint "$REVIEW_FINGERPRINT"
+  RECEIPT_FINGERPRINT="$("$PYTHON_BIN" "$ROOT/scripts/candidate_reviews.py" --root "$ROOT" --track "$TRACK" --date "$TODAY" \
+    commit --run-id "$REVIEW_RUN_ID" --fingerprint "$REVIEW_FINGERPRINT" --receipt-fingerprint "$PREPARED_DISCOVERY_ID")"
   log "Validated candidate review receipt and recorded acknowledgments"
+  if [[ -n "$HEALTH_ID" && "$HEALTH_ID" == "$PREPARED_DISCOVERY_ID" ]]; then
+    export JOBWATCH_HEALTH_RUN_ID="$HEALTH_ID"
+    source_health finalize --review-id "$REVIEW_RUN_ID" --fingerprint "$REVIEW_FINGERPRINT" \
+      --receipt-fingerprint "$RECEIPT_FINGERPRINT" || log "Source health review counts unavailable"
+  fi
 else
   # macOS Bash compares file times at whole-second precision. Use Python for
   # the fallback workflow's fresh-digest check.

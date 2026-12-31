@@ -8,6 +8,8 @@ import threading
 
 import pytest
 
+from health.observations import backfill, configured_sources, read_observations
+
 
 @pytest.fixture
 def workflow(tmp_path, repo_root, run_cmd):
@@ -305,6 +307,14 @@ def test_partial_review_deferral_and_same_day_receipt_without_digest_update(work
     result, log = run(behavior='unknown_id', deliver=False)
     assert result.returncode != 0, log
     assert digest.read_bytes() == first
+    initial, failed = read_observations(root, 'demo')
+    assert initial['run_id'] != failed['run_id']
+    assert initial['sources'][0]['review'] == {
+        'queued': 3, 'skipped': 0, 'previously_deferred': 0, 'reviewed': 1, 'deferred': 0, 'untouched': 2,
+    }
+    assert 'review' not in failed['sources'][0]
+    assert failed['sources'][0]['description_coverage']['missing'] == 1
+    assert 'source_health' not in review_input(root)
 
     # A subsequent attempt handles the remaining candidates, but neither is
     # reportable on this attempt. The earlier digest stays byte-for-byte intact.
@@ -318,6 +328,13 @@ def test_partial_review_deferral_and_same_day_receipt_without_digest_update(work
     assert result.returncode == 0, log
     assert latest_prepared_review(root)['review_counts'] == {'queued': 0, 'skipped': 2, 'deferred': 1}
     assert digest.read_bytes() == first
+    assert backfill(root, 'demo') == {'imported': 0, 'existing': 1, 'invalid': 0}
+    runs = read_observations(root, 'demo')
+    assert len(runs) == 4 and runs[:2] == [initial, failed]
+    assert runs[-1]['review_run_id'] == latest_prepared_review(root)['run_id']
+    assert runs[-1]['sources'][0]['review']['previously_deferred'] == 1
+    assert runs[-1]['sources'][0]['config_fingerprint'] == configured_sources(root, 'demo')[0]['config_fingerprint']
+    assert runs[-1]['sources'][0]['duration_ms'] >= 0
 
     board['descriptions'].update({'/jobs/1': 'Now using Go.', '/jobs/2': 'Build cryptography services.'})
     result, log = run('2030-01-16', deliver=False)
@@ -467,6 +484,17 @@ def test_discovery_fallback_leaves_review_history_untouched(workflow):
     assert digest_path.read_bytes() == digest
     assert history_path.read_bytes() == previous
     assert len(list((root / 'artifacts/reviews/demo').glob('*.decisions.json'))) == 1
+    assert len(read_observations(root, 'demo')) == 1
+
+
+def test_source_health_errors_cannot_fail_the_track_or_leak_details(workflow):
+    root, _, run = workflow
+    (root / 'scripts/source_health.py').write_text('raise RuntimeError("private diagnostic")\n')
+    result, log = run(deliver=False)
+    assert result.returncode == 0, log
+    assert 'private diagnostic' not in log
+    assert read_observations(root, 'demo') == []
+    assert len(read(root, 'tracks/demo/seen_jobs.json')['jobs']) == 2
 
 
 
