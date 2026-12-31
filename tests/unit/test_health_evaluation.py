@@ -117,6 +117,16 @@ def test_partial_results_without_matches_are_not_failed_enumeration():
     assert worsened["changes"][0]["overall"] == "failing"
 
 
+def test_persistent_incident_advice_describes_current_results():
+    empty = [check(day, "partial") for day in (1, 2)]
+    result = current(*empty, check(3, "partial", jobs=100, descriptions=(20, 20, 0)))
+    assert not result["changes"]
+    source, = result["sources"]
+    assert source["persistent"]
+    assert source["action_code"] == "partial"
+    assert "no listings" not in source["impact"]
+
+
 def test_alternating_failures_and_empty_partials_do_not_hide_persistent_gaps():
     failed, empty = check(1, "failed"), check(2, "partial")
     assert current(failed, empty)["changes"][0]["overall"] == "failing"
@@ -165,6 +175,7 @@ def test_competing_issues_report_the_new_problem_and_require_both_to_clear():
     partial = [check(day, "partial", descriptions=missing) for day in (3, 4)]
     change, = current(*failed_first, *partial)["changes"]
     assert change["kind"] == "worsened" and change["action_code"] == "missing_descriptions"
+    assert change["started"] == "2026-01-03" and change["detected"] == "2026-01-04"
 
 
 def test_description_recovery_waits_until_execution_is_also_healthy():
