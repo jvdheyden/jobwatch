@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
 from discover import helpers, http
-from discover.core import Candidate, Coverage, SourceConfig, failed_coverage
+from discover.core import Candidate, Coverage, DescriptionSections, SourceConfig, failed_coverage
 from discover.descriptions import SCRIPT_STYLE_RE
 from discover.registry import SourceAdapter
 from discover.sources.service_bund import should_keep_service_bund_candidate
@@ -219,21 +219,23 @@ def _aa_endpoint(source_url: str, html: str) -> str:
     return endpoint
 
 
-def auswaertiges_amt_description(html: str) -> str | list[tuple[str, str]]:
+def auswaertiges_amt_description(html: str) -> str | DescriptionSections:
     """Extract role sections from a vacancy, falling back to visible page text."""
     markup = re.sub(r"<!--.*?-->", "", SCRIPT_STYLE_RE.sub("", html), flags=re.DOTALL)
     main = AUSWAERTIGES_AMT_MAIN_RE.search(markup)
-    sections: list[tuple[str, str]] = []
+    sections = DescriptionSections()
     if main:
         body = main[1]
         headings = list(AUSWAERTIGES_AMT_HEADING_RE.finditer(body))
         section_level = 0
         in_duties = False
+        target = sections.primary
         for index, match in enumerate(headings):
             level = int(match["level"])
             label = helpers.visible_text_from_html(match["label"]).rstrip(": ")
             key = label.casefold()
-            if key in {"ihre aufgaben", "ihr profil", "ihr profil (erforderlich)"}:
+            if key in {"ihre aufgaben", "ihr profil", "ihr profil (erforderlich)", "wir freuen uns ergänzend über"}:
+                target = sections.extra if key == "wir freuen uns ergänzend über" else sections.primary
                 section_level = level
                 in_duties = key == "ihre aufgaben"
             elif not section_level or (
@@ -245,8 +247,8 @@ def auswaertiges_amt_description(html: str) -> str | list[tuple[str, str]]:
             end = headings[index + 1].start() if index + 1 < len(headings) else len(body)
             text = helpers.visible_text_from_html(body[match.end():end])
             if text:
-                sections.append((label, text))
-    return sections or helpers.visible_text_from_html(html)
+                target.append((label, text))
+    return sections if sections.primary else helpers.visible_text_from_html(html)
 
 
 def _aa_request_failure(source: SourceConfig, terms: list[str], stage: str, exc: Exception) -> Coverage:

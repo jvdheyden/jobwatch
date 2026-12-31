@@ -460,6 +460,8 @@ def test_discover_auswaertiges_amt_json_extracts_structured_listings(monkeypatch
       <p>Flexible Arbeitszeiten am Standort.</p>
       <h3>Ihr <em>Profil</em> (erforderlich)</h3>
       <ul><li>Abgeschlossenes Hochschulstudium der Informatik.</li></ul>
+      <h3>Wir freuen uns ergänzend über:</h3>
+      <p>Erfahrung im Ausland.</p>
       <h3>Haben wir Ihr Interesse geweckt?</h3>
       <p>Informationen zur Bewerbung.</p>
     </main>
@@ -517,6 +519,7 @@ def test_discover_auswaertiges_amt_json_extracts_structured_listings(monkeypatch
     assert "Schwerpunkte Ihrer Arbeit im Bereich Netzbetrieb: Sie bewerten die Netzwerksegmentierung." in candidate.description
     assert "Schwerpunkte im Bereich Client & Software: Sie prüfen Softwareupdates vor der Freigabe." in candidate.description
     assert "Ihr Profil (erforderlich): Abgeschlossenes Hochschulstudium der Informatik." in candidate.description
+    assert "Erfahrung im Ausland" not in candidate.description  # No space after mandatory sections.
     assert "Navigation und Sprachauswahl" not in candidate.description
     assert "Informationen zur Bewerbung." not in candidate.description
     assert candidate.description_source == "html"
@@ -525,6 +528,13 @@ def test_discover_auswaertiges_amt_json_extracts_structured_listings(monkeypatch
 
 
 @pytest.mark.parametrize(("detail_html", "expected_description", "expected_failure"), [
+    (
+        "<main><h3>Ihr Profil (erforderlich)</h3><p>Studium der Informatik.</p>"
+        "<h3>Wir freuen uns ergänzend über:</h3><p>Erfahrung im Ausland.</p>"
+        "<h3>Unser Angebot</h3><p>Flexible Arbeitszeiten.</p></main>",
+        "Ihr Profil (erforderlich): Studium der Informatik. Wir freuen uns ergänzend über: Erfahrung im Ausland.",
+        None,
+    ),
     (
         "<main><h1>IT-Sicherheit</h1><h3>Ihre Aufgaben</h3><p> </p>"
         "<h3>Ihr Profil (erforderlich)</h3><p>Sie kennen sichere Netzwerkarchitekturen.</p></main>",
