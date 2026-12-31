@@ -10,11 +10,25 @@ Expected source URL shape:
 
 from __future__ import annotations
 
+import re
 from urllib.parse import urlparse
 
 from discover import helpers, http
 from discover.core import Candidate, Coverage, SourceConfig
 from discover.registry import SourceAdapter
+
+
+ROLE_HEADING = re.compile(
+    r"\b(?:responsibilit(?:y|ies)|responsiblities|duties|tasks|qualifications?|requirements?|"
+    r"must have|nice to have|what we (?:require|required|value)|"
+    r"what you(?:['’]ll| will) (?:do|need)|what we(?:['’]re| are) looking for)\b",
+    re.IGNORECASE,
+)
+CONTEXT_HEADING = re.compile(
+    r"\b(?:benefits|perks|compensation|equal opportunity|about us|about the company|overview|"
+    r"to apply)\b",
+    re.IGNORECASE,
+)
 
 
 def lever_api_url(source_url: str) -> str:
@@ -50,6 +64,59 @@ def _posting_notes(posting: dict[str, object]) -> str:
     return "Description: " + helpers.truncate_text(detail_text, 480)
 
 
+def _list_fragment_text(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    try:
+        return helpers.visible_text_from_html(value)
+    except AssertionError:
+        # Some HTMLParser versions raise on malformed declarations.
+        return ""
+
+
+def _set_posting_description(candidate: Candidate, posting: dict[str, object]) -> None:
+    lists = posting.get("lists")
+    role_sections: list[tuple[str, str]] = []
+    other_sections: list[tuple[str, str]] = []
+    context_sections: list[tuple[str, str]] = []
+    if isinstance(lists, list):
+        for item in lists:
+            if not isinstance(item, dict):
+                continue
+            body = _list_fragment_text(item.get("content"))
+            if not body:
+                continue
+            heading = _list_fragment_text(item.get("text"))
+            section = (heading, body)
+            if ROLE_HEADING.search(heading):
+                role_sections.append(section)
+            elif CONTEXT_HEADING.search(heading):
+                context_sections.append(section)
+            else:
+                other_sections.append(section)
+
+    if not (role_sections or other_sections):
+        plain_text = _posting_detail_text(posting)
+        # Keep detail enrichment available when the listing contains only optional context.
+        if not context_sections or not plain_text:
+            helpers.set_candidate_description(candidate, plain_text, source="listing_api")
+            return
+
+    overview = posting.get("descriptionPlain")
+    closing = posting.get("additionalPlain")
+    helpers.set_candidate_description_sections(
+        candidate,
+        role_sections,
+        extra_sections=[
+            *other_sections,
+            ("", overview if isinstance(overview, str) else ""),
+            *context_sections,
+            ("", closing if isinstance(closing, str) else ""),
+        ],
+        source="listing_api",
+    )
+
+
 def discover_lever_json(source: SourceConfig, terms: list[str], timeout_seconds: int) -> Coverage:
     postings = http.fetch_json(lever_api_url(source.url), timeout_seconds)
     if not isinstance(postings, list):
@@ -64,12 +131,13 @@ def discover_lever_json(source: SourceConfig, terms: list[str], timeout_seconds:
         if not isinstance(categories, dict):
             categories = {}
         location = categories.get("location") or "unknown"
+        description = posting.get("descriptionPlain")
         payload = " ".join(
             filter(
                 None,
                 [
                     title,
-                    posting.get("descriptionPlain", ""),
+                    description if isinstance(description, str) else "",
                     categories.get("team", ""),
                     location,
                 ],
@@ -89,7 +157,7 @@ def discover_lever_json(source: SourceConfig, terms: list[str], timeout_seconds:
             notes=_posting_notes(posting),
             posting_id=posting.get("id") or "",
         )
-        helpers.set_candidate_description(candidate, _posting_detail_text(posting), source="listing_api")
+        _set_posting_description(candidate, posting)
         helpers.merge_candidate(candidates_by_url, candidate)
 
     return Coverage(
