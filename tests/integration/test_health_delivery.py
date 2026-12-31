@@ -195,9 +195,21 @@ def test_logseq_sync_requires_current_track_page_and_keeps_health_failures_local
     sync()
     assert not page.exists()
     reports.render(store, json.loads((store / CURRENT).read_text()))
+    page.write_text("Personal notes")
     sync()
+    assert page.read_text() == "Personal notes"
+    page.unlink()
     sync()
-    assert page.read_text() == saved.read_text() and "PRIVATE" not in page.read_text()
+    original = page.read_bytes()
+    assert original.startswith(saved.read_bytes()) and b"PRIVATE" not in original
+    recovered = _assess(store, {NAME: ["failed", "failed", "complete", "complete"]})
+    reports.render(store, recovered)
+    sync()
+    assert page.read_bytes() != original and page.read_bytes().startswith(saved.read_bytes())
+    edited = page.read_bytes().replace(b"Source health", b"Personal notes", 1)
+    page.write_bytes(edited)
+    sync()
+    assert page.read_bytes() == edited
     page.unlink()
     saved.write_text("PRIVATE stale subscriber report")
     sync()

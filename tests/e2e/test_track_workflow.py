@@ -554,7 +554,7 @@ def test_persistent_source_failure_is_visible_even_without_a_review_queue(workfl
         assert bool(current["changes"]) == (expected == "failing")
         assert "Local Careers" in (root / "tracks/demo/source_health.md").read_text()
         page = root / "graph/pages/Demo Source Health.md"
-        assert page.read_bytes() == (root / "tracks/demo/source_health.md").read_bytes()
+        assert page.read_bytes().startswith((root / "tracks/demo/source_health.md").read_bytes())
         digest = (root / f"tracks/demo/digests/{day}.md").read_text()
         assert ("Source health changes" in digest) == (expected == "failing")
         assert (root / f"graph/pages/Demo Job Digest {day}.md").read_text() == digest

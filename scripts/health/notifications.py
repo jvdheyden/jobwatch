@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 import re
 from pathlib import Path
+import tempfile
 
 from health import reports
 
@@ -105,6 +107,15 @@ def markdown_section(notices: tuple[str, ...]) -> str:
     return "\n## Source health changes\n\n" + "".join(f"- {reports._md(line)}\n" for line in notices)
 
 
+_PAGE_MARKER = b"<!-- jobwatch-source-health "
+
+
+def _managed_page(track: str, body: bytes) -> bytes:
+    # Bind the marker to the exact track and contents so edits stop future writes.
+    checksum = sha256(track.encode() + b"\0" + body).hexdigest().encode("ascii")
+    return body + _PAGE_MARKER + checksum + b" -->\n"
+
+
 def sync_health_page(root: Path, track: str, stamp: str, run_id: str, destination: Path) -> None:
     """Only copy the canonical subscriber page from this attempt, never an old export."""
     current, _ = _current(root, track, stamp, run_id)
@@ -112,4 +123,16 @@ def sync_health_page(root: Path, track: str, stamp: str, run_id: str, destinatio
     text = reports._subscriber(current)
     if path.read_text(encoding="utf-8") != text or destination.is_symlink():
         raise ValueError("Source health page unavailable.")
-    reports._publish({destination: text})
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".jobwatch-") as directory:
+        staged = Path(directory) / "page"
+        staged.write_bytes(_managed_page(track, text.encode("utf-8")))
+        staged.chmod(0o600)
+        if not destination.is_file():
+            # Exclusive first publication. A racing creator keeps their page.
+            destination.hardlink_to(staged)
+            return
+        existing = destination.read_bytes()
+        body, _, _ = existing.rpartition(_PAGE_MARKER)
+        if existing != _managed_page(track, body):
+            raise ValueError("Existing or edited Logseq page.")
+        staged.replace(destination)
