@@ -21,6 +21,7 @@ from source_evidence import identity_url
 
 SCHEMA_VERSION = 1
 EVIDENCE_FIELDS = ("employer", "title", "location", "remote", "description")
+REVIEW_REASON_ORDER = ("new", "deferred_evidence_changed", "reviewed_evidence_changed", "criteria_only")
 
 
 def fingerprint(value):
@@ -114,12 +115,17 @@ def project_source(source: dict, history: dict, criteria: str, run_id: str) -> d
             candidate_id = f"run-{run_id}-{source['source_id']}-{index}"
         previous = history.get(candidate_id, {})
         status = previous.get("status")
-        if (status in {"reviewed", "deferred"} and previous.get("criteria") == criteria
-                and previous.get("evidence") == evidence_fingerprint(candidate)):
+        if status not in {"reviewed", "deferred"}:
+            reason = "new"
+        elif previous.get("evidence") != evidence_fingerprint(candidate):
+            reason = f"{status}_evidence_changed"
+        elif previous.get("criteria") != criteria:
+            reason = "criteria_only"
+        else:
             counts["deferred" if status == "deferred" else "skipped"] += 1
             continue
         evidence = {key: value for key, value in candidate.items() if key not in CANDIDATE_DESCRIPTION_DIAGNOSTICS}
-        queued.append({**evidence, "candidate_id": candidate_id})
+        queued.append({**evidence, "candidate_id": candidate_id, "review_reason": reason})
     counts["queued"] = len(queued)
     projected = {key: value for key, value in source.items() if key != "description_coverage"}
     return {**projected, "candidates": queued, "review_counts": counts}
@@ -148,6 +154,10 @@ def prepare(root: Path, track: str, date: str, discovery_path: Path, *, after: P
     history = load_history(history_path(root, track))["candidates"]
     criteria = criteria_fingerprint(root, track)
     sources = [project_source(source, history, criteria, run_id) for source in snapshot["sources"]]
+    buckets = {reason: [] for reason in REVIEW_REASON_ORDER}
+    for source in sources:
+        for candidate in source["candidates"]:
+            buckets[candidate["review_reason"]].append(candidate["candidate_id"])
     totals = {key: sum(source["review_counts"][key] for source in sources)
               for key in ("queued", "skipped", "deferred")}
     artifact = {
@@ -158,6 +168,7 @@ def prepare(root: Path, track: str, date: str, discovery_path: Path, *, after: P
         "criteria_fingerprint": criteria,
         "previous_digest_fingerprint": file_fingerprint(digest_artifact_path(track, date, root)),
         "review_counts": totals,
+        "review_order": [candidate_id for bucket in buckets.values() for candidate_id in bucket],
         "sources": sources,
     }
     review_path, _ = review_paths(root, track, run_id)
