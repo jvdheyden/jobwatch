@@ -171,6 +171,7 @@ for one source. These commands read local data.
 Use `rebuild --track <track-slug>` to regenerate assessments and reports from local
 evidence. Use `replay --since YYYY-MM-DD` to see how the health policy would have
 classified saved observations. Add `--track <track-slug>` to limit replay to one track.
+See [source health](docs/source-health.md) for historical imports and alert thresholds.
 
 <!--
 

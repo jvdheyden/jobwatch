@@ -49,6 +49,28 @@ problems surface, which disappear and how long detection takes. Check examples
 against the original board before changing policy. Replay cannot reconstruct
 overwritten attempts or establish actual delivery.
 
+## Reports and follow-up
+
+After an assessment, `tracks/<track>/source_health.md` lists that track's
+sources and next steps. For a persistent issue, inspect the last checks for
+the affected source. For example, to review source ID `careers` on track
+`example`, run
+
+```bash
+./.venv/bin/python scripts/source_health.py report --track example --unhealthy
+./.venv/bin/python scripts/source_health.py inspect --track example --source careers
+```
+
+The local operator overview in `artifacts/source-health/overview.md` and
+`overview.json` spans configured tracks. Treat it as private to the operator.
+Run `report --unhealthy` without a track to focus on active problems and
+stale evidence across tracks. Shared board signals can guide investigation.
+Check the source and retrieval scope before attributing a problem to a provider.
+
+Reports are replaceable views. Rebuild the affected track after an interrupted
+publication. The overview lock coordinates writers and each file is replaced
+atomically. The set of files can briefly reflect different generations.
+
 ## Which checks count
 
 * Each track subscription has its own history. The latest valid attempt for
