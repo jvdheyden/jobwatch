@@ -94,6 +94,7 @@ def render_digest_email(
     ranked_limit: int | None = DEFAULT_RANKED_LIMIT,
     as_of: date | None = None,
     recent_days: int = RECENT_CUTOFF_DAYS,
+    health_notices: tuple[str, ...] = (),
 ) -> RenderedDigestEmail:
     if ranked_limit is not None and ranked_limit < 1:
         raise DigestEmailError("ranked_limit must be at least 1")
@@ -126,6 +127,11 @@ def render_digest_email(
         lines.extend(f"- {action}" for action in actions)
         lines.append("")
 
+    if health_notices:
+        lines.append("Source health changes")
+        lines.extend(f"- {notice}" for notice in health_notices)
+        lines.append("")
+
     lines.extend(["New jobs"])
     if new_roles:
         for index, role in enumerate(new_roles, start=1):
@@ -153,6 +159,7 @@ def render_digest_email(
         ranked=ranked,
         ranked_limit=ranked_limit,
         status_counts=status_counts,
+        health_notices=health_notices,
     )
 
     return RenderedDigestEmail(
@@ -538,6 +545,7 @@ def _render_html_email(
     ranked: dict[str, Any] | None,
     ranked_limit: int | None,
     status_counts: dict[str, int],
+    health_notices: tuple[str, ...],
 ) -> str:
     date_str = as_of.isoformat() if as_of else date.today().isoformat()
 
@@ -574,6 +582,14 @@ def _render_html_email(
 <div style="margin-top:24px;">
   <h2 style="margin:0 0 10px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:#9ca3af;">Recommended actions</h2>
   <ul style="margin:0;padding-left:0;">{items}</ul>
+</div>"""
+
+    if health_notices:
+        items = "".join(f"<li>{_h(notice)}</li>" for notice in health_notices)
+        actions_html += f"""
+<div style="margin-top:24px;">
+  <h2 style="margin:0 0 10px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:#9ca3af;">Source health changes</h2>
+  <ul style="margin:0;padding-left:20px;font-size:14px;line-height:1.6;color:#374151;">{items}</ul>
 </div>"""
 
     # --- new roles ---

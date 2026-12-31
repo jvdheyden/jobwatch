@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import date
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -17,6 +18,7 @@ from digest_json import (
     load_digest_payload,
     render_digest_markdown,
 )
+from health.notifications import digest_notices, markdown_section
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -43,7 +45,9 @@ def main() -> int:
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     latest_output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(render_digest_markdown(payload))
+    run_id = "" if args.input_path else os.environ.get("JOBWATCH_HEALTH_RUN_ID", "")
+    notices = digest_notices(ROOT, args.track, args.date, run_id, payload)
+    output_path.write_text(render_digest_markdown(payload) + markdown_section(notices))
     shutil.copyfile(input_path, latest_output_path)
     return 0
 
