@@ -378,3 +378,61 @@ def test_second_attempt_history_uses_latest_unresolved_targets_on_sample_failure
     assert second["sample"] == "inconclusive"
     assert second["unresolved"] == latest["unresolved"] == [board.url + "/jobs/1"]
     assert board.provider.read_bytes() == board.original
+
+
+@pytest.mark.parametrize("case", ["check_to_baseline", "baseline_to_verified", "retry", "role_swap", "late_id"])
+def test_known_ids_survive_across_scans_without_a_stored_id(board, case):
+    if case == "check_to_baseline":
+        board.jobs[1]["id"] = "100"
+    if case in {"role_swap", "late_id"}:
+        board.responses["/jobs/1"] = vacancy(board, 1, "Systems Engineer", "100")
+    if case == "retry":
+        behavior(board, "improve")
+    check = board.run("check")
+    assert "provider_approvals" in check
+
+    def change(path):
+        if path == "/postings.json":
+            coded = board.calls.exists()
+            if case in {"check_to_baseline", "baseline_to_verified", "retry"}:
+                changed = (case == "check_to_baseline" or case == "baseline_to_verified" and coded
+                           or case == "retry" and board.requests.count(path) >= 4)
+                value = "200" if changed else "100"
+                board.jobs[1]["id"] = value
+                board.responses["/jobs/2"] = vacancy(board, 2, "Privacy Engineer", value)
+            elif coded and case == "role_swap":
+                board.responses["/jobs/1"] = vacancy(board, 1, "Systems Engineer", "200")
+            elif coded and case == "late_id":
+                board.jobs[0]["id"] = "200"
+        feed(board)
+
+    board.on_request = change
+    result = board.run("repair-provider", *authorize(check, "activate"), code=1)
+    assert len(result["attempts"]) == (0 if case == "check_to_baseline" else 1)
+    assert board.provider.read_bytes() == board.original
+    assert "posting IDs" in result["error"] or "identity" in result["error"]
+
+
+@pytest.mark.parametrize("case", ["München", "東京", "conflict", "changed"])
+def test_verified_role_preserves_original_characters(board, case):
+    city = "München" if case == "München" else "東京"
+    text = DETAIL.replace("customer data", city)
+    data = {"@type": "JobPosting", "title": "Systems Engineer", "description": text,
+            "url": board.url + "/jobs/1"}
+    board.responses["/jobs/1"] = (200, text + f'<script type="application/ld+json">{json.dumps(data)}</script>', {})
+    board.jobs[1]["title"] = "Privacy Engineer"
+
+    def body(path):
+        wrong = case == "conflict" or case == "changed" and board.calls.exists()
+        board.jobs[0]["jobDescription"] = text.replace(city, "北京") if wrong else text
+        feed(board)
+
+    board.on_request = body
+    check = board.run("check")
+    if case == "conflict":
+        assert "provider_approvals" not in check and not board.calls.exists()
+        return
+    target, = check["diagnosis"]["provider_plan"]["targets"]
+    assert city.casefold() in target["expected"]
+    result = board.run("repair-provider", *authorize(check, "activate"), code=int(case == "changed"))
+    assert (result["patch_state"] == "active") == (case != "changed")

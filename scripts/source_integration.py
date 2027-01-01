@@ -1559,6 +1559,7 @@ def _repair_provider(root, args, directory, summary, inputs, before):
     (directory / "original.py").write_bytes(original)
     loop = CodingLoop(policy["attempts"], policy["timeout"], policy["idle"], isolated=True)
     retry = None
+    known_ids = plan["posting_ids"]
 
     def save():
         write_json_atomic(directory / "summary.json", summary)
@@ -1581,8 +1582,11 @@ def _repair_provider(root, args, directory, summary, inputs, before):
         baseline = step / "baseline"
         run, fresh = _reproduce(baseline, inputs, root, REPO_ROOT, plan, plan["base"])
         repair.validate_sample(before, fresh, inputs)
-        current = repair.proposal(baseline, inputs, *fresh)
-        evidence.require(current == dict(plan, feed=current["feed"]), "Provider defect or repair strategy changed.")
+        current = repair.proposal(baseline, inputs, *fresh, known_ids=known_ids)
+        known_ids = current["posting_ids"]
+        run["posting_ids"] = known_ids
+        evidence.require(current == dict(plan, feed=current["feed"], posting_ids=current["posting_ids"]),
+                         "Provider defect or repair strategy changed.")
         frozen, red = _regression(REPO_ROOT, baseline, plan, plan["base"])
         evidence.require(not any(ok for items in red.values() for ok in items.values()),
                          "The raw adapter regression did not reproduce every omission.")
@@ -1623,6 +1627,9 @@ def _repair_provider(root, args, directory, summary, inputs, before):
             summary.update(status="inconclusive", unresolved=record["unresolved"])
             record["sample"] = "inconclusive"
             repair.validate_sample(fresh, after, inputs)
+            known_ids = repair.posting_ids(verification, plan["targets"], raw, evaluation_result, known_ids)
+            known_ids = repair.posting_ids(verification, plan["targets"], *after, known_ids)
+            result["posting_ids"] = known_ids
             record["sample"] = "passed"
             if remaining:
                 summary["status"] = "exhausted" if loop.exhausted else "inconclusive"
@@ -1651,6 +1658,8 @@ def _repair_provider(root, args, directory, summary, inputs, before):
                 for sample, checked in ((baseline, run), (verification, result)):
                     evidence.require(repair.validate_roles(sample, plan["targets"]) == checked["roles"],
                                      "Official vacancy evidence changed.")
+                evidence.require(repair.posting_ids(verification, plan["targets"], *after, known_ids) == known_ids,
+                                 "Verified posting identities changed.")
                 if args.provider_scope == "activate":
                     summary["status"] = "committing"
                     save()

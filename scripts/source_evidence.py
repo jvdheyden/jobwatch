@@ -386,7 +386,11 @@ def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, m
                 result['evidence_note'] = 'The structured vacancy conflicts with the expected open posting.'
                 return result
         if maintenance and include_posting:
-            result["posting"] = dict(candidate, description=posting["description"])
+            from discover.descriptions import description_text, role_excerpt
+            # Keep Unicode from the actual vacancy. The evaluator's classifier
+            # folds characters to detect headings, which loses identity evidence.
+            result["posting"] = dict(candidate, description=posting["description"],
+                                     visible_role=role_excerpt(description_text(html).casefold()))
         result.update(availability='live', evidence_note='Matching official JobPosting has title and role detail; no expired validity date.',
                       expires_on=(date.fromisoformat(today) + timedelta(days=14)).isoformat())
         return result

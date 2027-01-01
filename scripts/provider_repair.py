@@ -10,12 +10,15 @@ import ast
 from hashlib import sha256
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
+import unicodedata
 from unittest.mock import patch
 
 from candidate_reviews import file_fingerprint, fingerprint
 from discover import core, http, runner
+from discover.constants import JD_DESCRIPTION_CHAR_BUDGET
 from discover.descriptions import description_status, description_text
 from discover.helpers import match_terms
 from discover.registry import load_registry
@@ -90,7 +93,11 @@ def _records(data):
 
 def _normalize(value):
     # The classifier's ASCII folding is unsuitable for establishing identity.
-    return " ".join(description_text(value).casefold().split())
+    return unicodedata.normalize("NFC", " ".join(description_text(value).casefold().split()))
+
+
+def _includes_role(value, expected):
+    return bool(re.search(rf"(?<!\w){re.escape(expected)}(?!\w)", _normalize(value)))
 
 
 def confirm_roles(directory, inputs, action):
@@ -118,6 +125,39 @@ def _same_ids(*values):
     return len({str(value) for value in values if value not in (None, "")}) <= 1
 
 
+def posting_ids(directory, targets, row, result, known):
+    """Accumulate comparable IDs by vacancy URL. Absence never erases a known ID."""
+    ids = dict(known)
+    wanted = {target["url"] for target in targets}
+    canaries = [c for c in result["canaries"] if c["availability"] == "live" and c["scope"] == "in_scope"]
+    wanted.update(identity_url(c["url"]) for c in canaries if c["url"])
+
+    def observe(url, *values):
+        if url not in wanted:
+            return
+        for value in values:
+            if value not in (None, ""):
+                require(type(value) in (int, str) and (url not in ids or ids[url] == str(value)),
+                        "Conflicting posting IDs for " + url)
+                ids[url] = str(value)
+
+    for target in targets:
+        observe(target["url"], target["posting_id"])
+    for canary in canaries:
+        observe(identity_url(canary["url"]), canary["posting_id"], canary.get("confirmed_posting_id"))
+    for job in row["candidates"]:
+        observe(identity_url(job["url"]), job.get("posting_id"), job.get("job_id"), job.get("requisition_id"))
+    if any(t["dimension"] == "descriptions" for t in targets):
+        for url, posting in read_json_payload(directory / "roles.json").items():
+            if posting:
+                observe(url, posting.get("posting_id"))
+    for record in _records(read_json_payload(directory / "feed.json")["payload"]):
+        for key in ("url", "absolute_url", "hostedUrl"):
+            if isinstance(record.get(key), str):
+                observe(identity_url(record[key]), record.get("id"), record.get("posting_id"))
+    return ids
+
+
 def validate_roles(directory, targets):
     roles = [target for target in targets if target["dimension"] == "descriptions"]
     if roles:
@@ -127,7 +167,8 @@ def validate_roles(directory, targets):
             require(posting and identity_url(posting["url"]) == target["url"]
                     and _normalize(posting["title"]) == _normalize(target["title"])
                     and _same_ids(target["posting_id"], posting["posting_id"])
-                    and target["expected"] in _normalize(posting["description"]),
+                    and target["expected"] == _normalize(posting["visible_role"])
+                    and _includes_role(posting["description"], target["expected"]),
                     "The official vacancy no longer confirms the affected identity and role text.")
         return fingerprint(postings)
     return None
@@ -167,7 +208,7 @@ def _sites(code: str, keys: dict) -> list[dict]:
     return sorted(sites, key=lambda site: (site["line"], site["start"]))
 
 
-def proposal(directory, inputs, row, result):
+def proposal(directory, inputs, row, result, *, known_ids=None):
     """Return a repair plan only for observed, independently testable omissions."""
     source = inputs["source"]
     ticket = result.get("integration_ticket") or {}
@@ -195,23 +236,27 @@ def proposal(directory, inputs, row, result):
         require(url and len(matches) == 1 and is_allowed_candidate_domain(source["url"], url),
                 "No unambiguous listing record for the affected vacancy.")
         record = matches[0]
-        require(_same_ids(item.get("posting_id"), record.get("id"), record.get("posting_id"),
-                          item.get("confirmed_posting_id")), "The listing and independent posting IDs conflict.")
         if dimension == "discovery":
             require(not record.get("title") and not any(matches_posting(j, item) for j in row["candidates"]),
                     "Cannot attribute this omission to title extraction.")
         fields = {key for key in FIELDS[dimension] if isinstance(record.get(key), str)
                   and (expected == _normalize(record[key]) if dimension == "discovery"
-                       else expected in _normalize(record[key]))}
+                       else _includes_role(record[key], expected))}
         require(expected and fields, "The feed does not corroborate the missing field.")
         keys.setdefault(dimension, set()).update(fields)
         targets.append(dict(dimension=dimension, url=url, posting_id=item.get("posting_id", ""),
                             title=item["title"], expected=expected, fields=sorted(fields)))
 
+    # The folded evaluator sample proves an omission. Only the independent
+    # vacancy probe can supply the actual text to recover.
+    official = read_json_payload(directory / "roles.json") if detail["affected_postings"] else {}
     for posting, sample in zip(detail["affected_postings"], detail["evidence"], strict=True):
-        expected = _normalize(sample["role_text_excerpt"].removesuffix("..."))
+        vacancy = official.get(identity_url(posting["url"]))
+        require(vacancy, "No current structured vacancy confirms the affected role.")
+        expected = _normalize(vacancy["visible_role"])
         require(sample["url"] == posting["url"] and sample["role_text_source"] == "official posting"
-                and description_status(expected) == "usable", "Need independently observed role text for every target.")
+                and len(expected) <= JD_DESCRIPTION_CHAR_BUDGET and description_status(expected) == "usable",
+                "Need independently observed role text within the description budget for every target.")
         add("descriptions", dict(posting, title=sample["title"]), expected)
     roles = validate_roles(directory, targets)
     for positive, resolved in zip(ticket["canary_results"], result["canaries"], strict=True):
@@ -234,7 +279,8 @@ def proposal(directory, inputs, row, result):
     modes = sorted(mode for mode, adapter in load_registry().items()
                    if adapter.discover.__code__.co_filename == str(path))
     return {"file": str(path.relative_to(path.parents[3])), "base": sha256(original).hexdigest(),
-            "modes": modes, "feed": fingerprint(feed), "roles": roles, "targets": targets, "sites": sites}
+            "modes": modes, "feed": fingerprint(feed), "roles": roles, "targets": targets, "sites": sites,
+            "posting_ids": posting_ids(directory, targets, row, result, known_ids or {})}
 
 
 def model_input(plan, retry):
@@ -299,7 +345,7 @@ def target_results(jobs, targets):
             job = matches[0]
             if target["dimension"] == "descriptions":
                 passed = (description_status(job.get("description")) == "usable"
-                          and target["expected"] in _normalize(job["description"]))
+                          and _includes_role(job["description"], target["expected"]))
             else:
                 passed = target["expected"] == _normalize(job["title"]) and bool(job["matched_terms"])
         results.setdefault(target["dimension"], {})[target["url"]] = passed
