@@ -49,130 +49,6 @@ def test_select_next_source_force_allows_same_day_attempt():
     assert selected["id"] == "attempted"
 
 
-def test_apply_config_tuning_updates_url_and_discovery_mode():
-    config = {
-        "sources": [
-            {
-                "id": "example",
-                "name": "Example",
-                "url": "https://example.com/karriere",
-                "discovery_mode": "html",
-                "cadence_group": "every_run",
-            }
-        ]
-    }
-    ticket = {
-        "suggested_strategy": "config_url_correction",
-        "config_suggestion": {
-            "source_url": "https://jobs.example.com",
-            "discovery_mode": "workday_api",
-        }
-    }
-
-    changed, note = integrate_next_source.apply_config_tuning(
-        config,
-        source_id="example",
-        integration={},
-        ticket=ticket,
-    )
-
-    assert changed is True
-    assert config["sources"][0]["url"] == "https://jobs.example.com"
-    assert config["sources"][0]["discovery_mode"] == "workday_api"
-
-
-def test_apply_config_tuning_omits_unsupported_discovery_mode():
-    config = {
-        "sources": [
-            {
-                "id": "example",
-                "name": "Example",
-                "url": "https://example.com/karriere",
-                "discovery_mode": "html",
-                "cadence_group": "every_run",
-            }
-        ]
-    }
-    ticket = {
-        "suggested_strategy": "config_url_correction",
-        "config_suggestion": {
-            "source_url": "https://jobs.example.com",
-            "discovery_mode": "unsupported_mode",
-        }
-    }
-
-    changed, _note = integrate_next_source.apply_config_tuning(
-        config,
-        source_id="example",
-        integration={},
-        ticket=ticket,
-    )
-
-    assert changed is True
-    assert config["sources"][0]["url"] == "https://jobs.example.com"
-    assert config["sources"][0]["discovery_mode"] == "html"
-
-
-def test_apply_config_tuning_updates_search_terms_before_code():
-    config = {
-        "sources": [
-            {
-                "id": "example",
-                "name": "Example",
-                "url": "https://jobs.example.com",
-                "discovery_mode": "html",
-                "cadence_group": "every_run",
-            }
-        ]
-    }
-    integration = {"suggested_search_terms": {"mode": "override", "terms": ["privacy engineering"]}}
-    ticket = {"suggested_strategy": "config_terms_override"}
-
-    changed, note = integrate_next_source.apply_config_tuning(
-        config,
-        source_id="example",
-        integration=integration,
-        ticket=ticket,
-    )
-
-    assert changed is True
-    assert "config_terms_override" in note
-    assert config["sources"][0]["search_terms"] == {
-        "mode": "override",
-        "terms": ["privacy engineering"],
-    }
-
-
-def test_apply_config_tuning_merges_native_filters():
-    config = {
-        "sources": [
-            {
-                "id": "example",
-                "name": "Example",
-                "url": "https://jobs.example.com",
-                "discovery_mode": "browser",
-                "cadence_group": "every_run",
-                "filters": {"location": ["Berlin, Germany"]},
-            }
-        ]
-    }
-    integration = {"suggested_filters": {"location": ["Berlin, Germany", "Munich, Germany"], "degree": ["Ph.D."]}}
-    ticket = {"suggested_strategy": "config_native_filters"}
-
-    changed, _note = integrate_next_source.apply_config_tuning(
-        config,
-        source_id="example",
-        integration=integration,
-        ticket=ticket,
-    )
-
-    assert changed is True
-    assert config["sources"][0]["filters"] == {
-        "location": ["Berlin, Germany", "Munich, Germany"],
-        "degree": ["Ph.D."],
-    }
-
-
 def test_update_integration_state_clears_stale_ticket_fields_on_pass():
     state_entry = {
         "last_checked": None,
@@ -205,9 +81,24 @@ def test_passed_source_with_unverified_canaries_still_gets_selected():
     assert selected['id'] == 'example'
 
 
-def test_term_append_preserves_deliberate_override_and_previous_terms():
-    config = {'sources': [{'id': 'example', 'search_terms': {'mode': 'override', 'terms': ['cryptography']}}]}
-    changed, _ = integrate_next_source.apply_config_tuning(config, source_id='example', integration={},
-        ticket={'suggested_strategy': 'config_terms_append', 'config_suggestion': {'search_terms': ['privacy']}})
-    assert changed
-    assert config['sources'][0]['search_terms'] == {'mode': 'override', 'terms': ['cryptography', 'privacy']}
+def test_independently_verified_source_stays_out_of_the_default_queue():
+    config = {"sources": [{"id": "example", "name": "Example"}]}
+    state = {"example": {"integration": {
+        "status": "pass",
+        "verification": "independently_verified",
+        "canaries": [{
+            "id": "known_role", "source_id": "example", "title": "Known role",
+            "url": "https://jobs.example.test/42", "provenance": "user_supplied",
+            "availability": "live", "scope": "in_scope", "checked_on": "2026-11-17",
+            "expires_on": "2026-12-01", "evidence_url": "https://jobs.example.test/42",
+            "evidence_note": "User confirmed the posting on the official board.",
+        }],
+    }}}
+
+    selected, _ = integrate_next_source.select_next_source(config, state, today="2026-11-18")
+    assert selected is None
+
+    selected, _ = integrate_next_source.select_next_source(
+        config, state, today="2026-11-18", requested_source="example",
+    )
+    assert selected["id"] == "example"

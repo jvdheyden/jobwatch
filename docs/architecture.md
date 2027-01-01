@@ -703,6 +703,35 @@ New sources should be integrated in layers. First choose the best existing `disc
 
 Both scaffolding and existing-track registration queue sources in `source_state.json`. The first setup digest completes before expensive verification. `start_source_integration.py` starts bounded background work through `integrate_next_source.py`; explicit maintenance can queue affected sources through `curate_sources.py queue`. The same discovery/evaluator/config-tuning path handles all sources, including those reporting complete execution. Available, in-scope canaries must be found. Inconclusive availability defers integration, and track-rule changes require preference review. This queue is never drained by scheduled track runs.
 
+`scripts/source_repair.py` is the shared boundary between an evaluator ticket and
+a source change. `propose_source_config(source, strategy, values, track_terms=...,
+supported_modes=...)` returns a detached canonical source record, returns
+`None` for a no-op, or raises `SourceConfigError` on invalid or unsupported
+values. Values use `source_url` with optional `discovery_mode`, `search_terms`
+with append or override semantics, or concrete native `filters`. Append
+preserves the source's term mode and prior terms. For mode changes, callers
+supply the current registry's mode names.
+
+`decide_repair(source, evaluation, track_terms=..., supported_modes=...,
+reviewed_values=...)` returns a `RepairDecision` with a kind, explanatory note,
+and optional proposed source. The kinds are `config`, `review`, `provider`,
+and `insufficient`. A concrete evaluator suggestion may yield a record for
+review. A configuration action requires concrete values reviewed for the current
+workflow. Only the queue supplies its queued term or filter values. Inferred
+official URLs, missing values, unsupported filters, and match-rule changes go
+to review. Provider routing requires a check that shows a defect in emitted
+postings or a specific evaluator-recognized reviewer defect supported by
+reviewable coverage. Execution failures, empty results, missing canaries and
+volume checks on their own do not establish the cause. Both functions operate on the supplied data without writing
+configuration or evidence. The caller owns scope checks, verification and writes.
+
+The queue writes an actionable proposal under its existing source lock, renders
+the source list, then rediscovers and reevaluates. It applies at most one proposal
+per attempt. If it invokes `source_integration.py` for provider work, the child
+checks each new evaluator result before launching a coder and scopes the prompt
+to the provider. The queue records the child's latest ticket if it needs review.
+Direct invocations keep their existing integration workflow.
+
 The reviewer role lives **inside each re-eval cycle**, not as a separate step between attempts. `scripts/eval_source_quality.py` runs a deterministic validator (`source_quality.validate_source_coverage`) and an LLM reviewer (`source_quality.review_source_with_llm`) over the discovery output; if defects remain, the eval emits an `integration_ticket` with a next action such as `config_terms_override`, `config_terms_append`, `config_native_filters`, `provider_filter_support`, or `dedicated_provider_logic`.
 
 ```mermaid

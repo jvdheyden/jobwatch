@@ -75,6 +75,13 @@ def test_queued_integration_forwards_timeouts_through_config_retry(
             "cadence_group": "every_run", "discovery_mode": "html",
         }],
     }))
+    (track_dir / "source_state.json").write_text(json.dumps({
+        "schema_version": 1, "track": "test", "sources": {
+            "example": {"last_checked": None, "integration": {
+                "status": "pending", "suggested_search_terms": ["Security"],
+            }},
+        },
+    }))
     monkeypatch.setattr(start_source_integration, "ROOT", tmp_path)
     monkeypatch.setattr(integrate_next_source, "ROOT", tmp_path)
     monkeypatch.setenv("JOB_AGENT_ROOT", str(tmp_path))
@@ -92,7 +99,10 @@ def test_queued_integration_forwards_timeouts_through_config_retry(
 
     eval_tickets = iter([
         {"suggested_strategy": "config_terms_override", "config_suggestion": {"search_terms": ["Security"]}},
-        {"suggested_strategy": "dedicated_provider_logic"},
+        {
+            "suggested_strategy": "dedicated_provider_logic", "failing_checks": ["duplicate_jobs"],
+            "primary_evidence": ["The same job was returned twice under the same posting identity."],
+        },
     ])
     commands = []
 
@@ -113,6 +123,7 @@ def test_queued_integration_forwards_timeouts_through_config_retry(
                 "final_status": "integration_needed", "integration_ticket": next(eval_tickets),
             }))
         elif script == "source_integration.py":
+            assert kwargs["env"]["JOBWATCH_QUEUED_SOURCE_INTEGRATION"] == "1"
             output = Path(command[command.index("--summary-output") + 1])
             output.write_text(json.dumps({"final_status": "pass"}))
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")

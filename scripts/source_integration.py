@@ -15,6 +15,7 @@ from typing import Any
 
 from agent_provider import build_coder_command, resolve_agent_bin, resolve_agent_provider, resolve_model_policy
 from discover.constants import DEFAULT_TIMEOUT_SECONDS
+from discover.registry import load_registry
 from runtime_env import RuntimeEnvError, apply_runtime_env
 from source_config import SourceConfigError, load_sources_config
 from source_evidence import matches_posting
@@ -27,6 +28,7 @@ from source_quality import (
     source_slug,
     truncate_text,
 )
+from source_repair import decide_repair
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -686,27 +688,32 @@ def run_discovery(
     )
 
 
+def load_configured_source(track: str, source: str) -> tuple[dict[str, Any], list[str]]:
+    path = WORK_ROOT / "tracks" / track / "sources.json"
+    config = load_sources_config(path, track)
+    for item in config["sources"]:
+        if item["name"] == source:
+            return item, config["track_terms"]
+    raise SourceConfigError(f"source {source!r} not found in {path}")
+
+
 def load_source_config_context(track: str, source: str) -> dict[str, Any]:
     track_dir = WORK_ROOT / "tracks" / track
     try:
-        config = load_sources_config(track_dir / "sources.json", track)
+        item, track_terms = load_configured_source(track, source)
     except SourceConfigError as exc:
         return {"error": str(exc)}
-    for item in config["sources"]:
-        if item.get("name") != source:
-            continue
-        return {
-            "source_id": item.get("id", ""),
-            "source": item.get("name", ""),
-            "url": item.get("url", ""),
-            "discovery_mode": item.get("discovery_mode", ""),
-            "track_terms": config.get("track_terms", []),
-            "source_search_terms": item.get("search_terms"),
-            "source_filters": item.get("filters", {}),
-            "sources_json": str(track_dir / "sources.json"),
-            "sources_md": str(track_dir / "sources.md"),
-        }
-    return {"error": f"source {source!r} not found in {track_dir / 'sources.json'}"}
+    return {
+        "source_id": item["id"],
+        "source": item["name"],
+        "url": item["url"],
+        "discovery_mode": item["discovery_mode"],
+        "track_terms": track_terms,
+        "source_search_terms": item.get("search_terms"),
+        "source_filters": item["filters"],
+        "sources_json": str(track_dir / "sources.json"),
+        "sources_md": str(track_dir / "sources.md"),
+    }
 
 
 def build_coder_prompt(
@@ -721,6 +728,7 @@ def build_coder_prompt(
     canary_title: str,
     canary_url: str,
     prior_postmortem: dict[str, Any] | None,
+    queued_provider: bool = False,
 ) -> str:
     failure_mode = str(integration_ticket.get("failure_mode", "unknown") or "unknown")
     target_outcome = str(integration_ticket.get("target_outcome", "") or integration_ticket.get("success_condition", ""))
@@ -787,7 +795,8 @@ def build_coder_prompt(
             json.dumps(current_evidence, ensure_ascii=False, indent=2),
             "Layered strategy order:",
             "1. Inspect the current discovery mode and evaluate whether existing mode support can work.",
-            "2. Tune this source's `search_terms` or native `filters` in `sources.json` when the ticket's suggested strategy is `config_terms_override`, `config_terms_append`, or `config_native_filters`.",
+            "2. Report any required source configuration changes in the handoff."
+            if queued_provider else "2. Tune this source's `search_terms` or native `filters` in `sources.json` when the ticket's suggested strategy is `config_terms_override`, `config_terms_append`, or `config_native_filters`.",
             "3. Add provider filter support when the config is right but the provider ignores stable native filters.",
             "4. If the board family is shared by multiple accepted sources (Applied, Jobvite, Workable, Recruitee, Personio, Ashby, Lever, Greenhouse, Workday, or similar), prefer a reusable provider module under `scripts/discover/sources/` over a one-off branch.",
             "5. Add dedicated provider parsing/enumeration logic only when config and generic provider support cannot satisfy the canary and quality checks.",
@@ -799,10 +808,10 @@ def build_coder_prompt(
             f"- Target outcome: {target_outcome}",
             f"- Suggested strategy: {suggested_strategy}",
             f"- Suggested strategy label: {strategy_label}",
-            f"- If the suggested strategy is config tuning, update only this source's `sources.json` entry, run `./.venv/bin/python scripts/render_sources_md.py --track {track}`, then run source-scoped discovery before considering code.",
+            *([] if queued_provider else [f"- If the suggested strategy is config tuning, update only this source's `sources.json` entry, run `./.venv/bin/python scripts/render_sources_md.py --track {track}`, then run source-scoped discovery before considering code."]),
             "- If the suggested strategy is provider_filter_support, keep the existing config and add reusable provider support for those configured native filters.",
             "- If the suggested strategy is dedicated_provider_logic, make the narrowest provider change needed for this source or source family.",
-            f"- URL/mode pivot exception: if your investigation shows the configured URL points at a dead, deprecated, or wrong endpoint (HTTP 500 maintenance, decommissioned ATS tenant, migrated to a different platform) and a different host serves the same employer's current jobs under a `discovery_mode` already implemented in `scripts/discover/sources/` (e.g., greenhouse_api, workday_api, eightfold_api, lever_json, ashby_api, personio_page, recruitee_inline, workable_api, getro_api), update this source's `url` and `discovery_mode` in `tracks/{track}/sources.json` to point at the working endpoint, run `./.venv/bin/python scripts/render_sources_md.py --track {track}`, then run source-scoped rediscovery to validate. This pivot is allowed even when the suggested strategy is `dedicated_provider_logic`, because writing new provider logic is wasteful when an existing provider already covers the employer's new ATS. Do not invent a new `discovery_mode`; only pivot to one already registered.",
+            *([] if queued_provider else [f"- URL/mode pivot exception: if your investigation shows the configured URL points at a dead, deprecated, or wrong endpoint (HTTP 500 maintenance, decommissioned ATS tenant, migrated to a different platform) and a different host serves the same employer's current jobs under a `discovery_mode` already implemented in `scripts/discover/sources/` (e.g., greenhouse_api, workday_api, eightfold_api, lever_json, ashby_api, personio_page, recruitee_inline, workable_api, getro_api), update this source's `url` and `discovery_mode` in `tracks/{track}/sources.json` to point at the working endpoint, run `./.venv/bin/python scripts/render_sources_md.py --track {track}`, then run source-scoped rediscovery to validate. This pivot is allowed even when the suggested strategy is `dedicated_provider_logic`, because writing new provider logic is wasteful when an existing provider already covers the employer's new ATS. Do not invent a new `discovery_mode`; only pivot to one already registered."]),
             "- Avoid one-off branches in `scripts/discover/sources/generic_html.py` when the source is part of a reusable ATS or job-board family.",
             "- Config suggestion:",
             json.dumps(config_suggestion, ensure_ascii=False, indent=2),
@@ -816,8 +825,9 @@ def build_coder_prompt(
             f"- Your first concrete step in quick_fix_mode must be either updating/adding a focused test for the source path or patching the source-specific parser/helper in {likely_file}.",
             "- Only change another file when required for a focused test, a directly related helper, or when the source integration ticket clearly indicates a validator bug.",
             "- Do not use external web search or raw HTTP/network probes unless local code, existing tests, and the eval artifact are insufficient to design the first patch.",
-            "- Do not modify unrelated sources. Modify this source's track configuration only when the suggested strategy is config tuning or when the URL/mode pivot exception above applies for this same source.",
-            "- Do not broaden search terms unless the ticket explicitly requires it.",
+            "- Keep the configured source URL, discovery mode, search terms, filters and track match rules."
+            if queued_provider else "- Do not modify unrelated sources. Modify this source's track configuration only when the suggested strategy is config tuning or when the URL/mode pivot exception above applies for this same source.",
+            *([] if queued_provider else ["- Do not broaden search terms unless the ticket explicitly requires it."]),
             "- Do not edit discovery or eval artifacts directly.",
             "- Apply .agents/skills/testing/SKILL.md and docs/testing.md: capture a sanitized regression fixture with independent expected jobs; a missed vacancy must fail the test.",
             "- New provider registrations need tests/fixtures/sources/<mode>/contract.json and required response/empty/duplicate fixtures. Run the affected registry contracts plus relevant pagination/detail/browser checks; do not skip required evidence.",
@@ -875,6 +885,7 @@ def run_coder(
     stdout_log_path: Path,
     stderr_log_path: Path,
     last_message_path: Path,
+    queued_provider: bool = False,
 ) -> subprocess.Popen[str]:
     prompt = build_coder_prompt(
         track=track,
@@ -887,6 +898,7 @@ def run_coder(
         canary_title=canary_title,
         canary_url=canary_url,
         prior_postmortem=prior_postmortem,
+        queued_provider=queued_provider,
     )
     env = os.environ.copy()
     env.update(
@@ -1007,6 +1019,7 @@ def main() -> int:
 
     global WORK_ROOT
     WORK_ROOT = Path(os.environ.get("JOB_AGENT_ROOT", REPO_ROOT))
+    queued_provider = os.environ.get("JOBWATCH_QUEUED_SOURCE_INTEGRATION") == "1"
 
     artifact_path = Path(args.artifact_path) if args.artifact_path else default_artifact_path(args.track, args.today)
     fresh_artifact_path = default_fresh_artifact_path(args.track, args.source, args.today)
@@ -1129,6 +1142,23 @@ def main() -> int:
             attempts.append(attempt_record)
             break
 
+        if queued_provider:
+            try:
+                configured, track_terms = load_configured_source(args.track, args.source)
+            except SourceConfigError as exc:
+                final_status = "blocked"
+                attempt_record["error"] = str(exc)
+                attempts.append(attempt_record)
+                break
+            decision = decide_repair(
+                configured, eval_payload, track_terms=track_terms, supported_modes=load_registry(),
+            )
+            if decision.kind != "provider":
+                final_status = "blocked"
+                attempt_record["error"] = decision.note
+                attempts.append(attempt_record)
+                break
+
         affected_postings = [
             *eval_payload["deterministic"]["description_coverage"]["affected_postings"],
             *reviewer_description_targets(active_artifact_path, args.source, integration_ticket),
@@ -1217,6 +1247,7 @@ def main() -> int:
                 stdout_log_path=stdout_log_path,
                 stderr_log_path=stderr_log_path,
                 last_message_path=last_message_path,
+                queued_provider=queued_provider,
             )
         except Exception as exc:
             final_status = "blocked"
