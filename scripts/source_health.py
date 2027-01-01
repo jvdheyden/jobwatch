@@ -47,7 +47,9 @@ def main() -> int:
         if name == "snooze":
             command.add_argument("--until", required=True, metavar="YYYY-MM-DD")
         if name == "report":
-            command.add_argument("--unhealthy", action="store_true")
+            view = command.add_mutually_exclusive_group()
+            view.add_argument("--unhealthy", action="store_true")
+            view.add_argument("--json", action="store_true", help="List configured sites and current issue IDs for one track.")
         if name == "inspect":
             command.add_argument("--source", required=True)
         if name == "replay":
@@ -64,6 +66,8 @@ def main() -> int:
             command.add_argument("--fingerprint", required=True)
             command.add_argument("--receipt-fingerprint", required=True)
     args = parser.parse_args()
+    if args.command == "report" and args.json and args.track is None:
+        parser.error("report --json requires --track")
     if args.command in ("record", "finalize"):
         # A stuck file lock must not hold up the scheduled runner indefinitely.
         signal.alarm(30)
@@ -74,7 +78,10 @@ def main() -> int:
             from health import reports
 
             if args.command == "report":
-                print(reports.report(args.root, args.track, args.unhealthy))
+                if args.json:
+                    print(json.dumps(reports.track_index(args.root, args.track, today), ensure_ascii=False))
+                else:
+                    print(reports.report(args.root, args.track, args.unhealthy))
             elif args.command == "incidents":
                 print(reports.incident_list(args.root, args.track, include_closed=args.all))
             else:

@@ -71,6 +71,20 @@ Reports are replaceable views. Rebuild the affected track after an interrupted
 publication. The overview lock coordinates writers and each file is replaced
 atomically. The set of files can briefly reflect different generations.
 
+## Ask about a job site update
+
+Mention the site as it appears in the digest or continue from the issue you've
+been discussing. For example, ask “What's going on with IBM?” or “Why are so
+many IBM listings missing descriptions?” Jobwatch can explain whether the last
+saved search finished, how many of the listings it found were missing details,
+and what the saved checks suggest about the cause. The answer uses local
+evidence. If several tracks or boards match, name the one you mean.
+
+Say “Snooze IBM for two weeks”, “I've seen this issue”, or “Resume notifications
+for IBM”. Jobwatch applies the choice to the current issue in the selected track
+and confirms the exact date for a snooze. A request about an older issue stays
+with that episode, even if a new problem has since appeared.
+
 ## Managing incidents
 
 When a problem persists across comparable live checks, Jobwatch opens one
@@ -88,7 +102,7 @@ classifier can be uncertain. The digest offers a next step when the problem
 first appears or worsens. Use the source ID for `inspect`. The issue ID in
 the job site status report is the incident ID used by the commands below.
 
-List open incidents for the `example` track with
+For command-line use, list open incidents for the `example` track with
 `./.venv/bin/python scripts/source_health.py incidents --track example`.
 Add `--all` to include past incidents. Copy the incident ID from that list
 and choose one of the following commands. For a snooze, supply a future date.

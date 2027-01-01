@@ -221,20 +221,32 @@ def test_invalid_or_unrelated_evidence_cannot_add_a_notice(store):
     assert not _notices(store)
 
 
-def test_renderers_escape_notices_and_preserve_the_validated_digest(store, repo_root, run_cmd):
+@pytest.mark.parametrize("recovery", [False, True])
+def test_renderers_escape_notices_and_preserve_the_validated_digest(store, repo_root, run_cmd, recovery):
+    if recovery:
+        _assess(store, {NAME: ["failed", "failed", "complete", "complete"]})
     notices = _notices(store)
     email = render_digest_email(DIGEST, health_notices=notices)
     assert email.subject == render_digest_email(DIGEST).subject
     assert NAME in email.body
     assert "München &amp; [Careers] &lt;test&gt;" in email.html_body
     assert "<test>" not in email.html_body
+    def check_guidance(output):
+        assert output.count("Job site updates") == 1
+        if recovery:
+            assert "Back to normal" in output and "Ask Jobwatch" not in output
+        else:
+            assert "⚠️" in output and "check this site" in output
+            assert output.count("Ask Jobwatch about a site") == 1 and "resume notifications" in output
+            assert "snooze reminders" in output and "mark an issue as seen" in output
+            assert ATTENTION["id"] not in output
+
     for output in (email.body, email.html_body):
-        assert output.count("Job site updates") == 1 and output.count("Ask Jobwatch to investigate") == 1
-        assert "⚠️" in output and "check this site" in output
-        assert "snooze reminders" in output and "mark an issue as seen" in output
+        check_guidance(output)
     messages = render_telegram_messages(email.subject, email.body, limit=180)
     assert len(messages) > 1 and all(len(message) <= 180 for message in messages)
     assert sum(NAME in message for message in messages) == 1
+    check_guidance(" ".join(messages))
 
     digest = store / f"artifacts/digests/demo/{STAMP}.json"
     markdown = store / f"tracks/demo/digests/{STAMP}.md"
@@ -246,11 +258,11 @@ def test_renderers_escape_notices_and_preserve_the_validated_digest(store, repo_
         assert result.returncode == 0, result.stderr
         if script == "render_digest":
             assert r"München &amp; \[Careers\] &lt;test&gt;" in markdown.read_text()
-            assert "## Job site updates" in markdown.read_text()
+            check_guidance(markdown.read_text())
             assert digest.with_name("latest.json").read_bytes() == digest.read_bytes()
         else:
             assert NAME in result.stdout
-            assert "Job site updates" in result.stdout
+            check_guidance(result.stdout)
         assert "PRIVATE" not in result.stdout + result.stderr + markdown.read_text()
         custom = run_cmd(*args, "--input", str(digest))
         assert custom.returncode == 0, custom.stderr

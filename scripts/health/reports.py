@@ -222,13 +222,15 @@ def _assessment(payload: object, track: str) -> dict:
     return {"track": track, "date": stamp, "sources": sources}
 
 
-def _current(root: Path, track: str) -> dict:
+def _current(root: Path, track: str, *, missing_ok: bool = False) -> dict | None:
     if not _path(root, "tracks", track).is_dir():
         raise ValueError("Source health track directory was not found.")
     path = _store(root, "current", f"{track}.json")
     try:
         return _assessment(json.loads(path.read_text(encoding="utf-8")), track)
     except FileNotFoundError:
+        if missing_ok:
+            return None
         raise ValueError("No current source health assessment for this track.") from None
     except (OSError, ValueError, RecursionError):
         raise ValueError("Current source health assessment is invalid or unreadable.") from None
@@ -304,7 +306,7 @@ def _subscriber(current: dict, unhealthy: bool = False) -> str:
     lines += ["", "## Needs attention", ""]
     lines.extend(_site_issue(s) for s in priority)
     if priority:
-        lines += ["", "Ask Jobwatch to investigate a site. You can also snooze reminders or mark an issue as seen."]
+        lines += ["", wording.FOLLOW_UP_TIP]
     else:
         lines.append("No issues need your attention.")
 
@@ -546,6 +548,55 @@ def report(root: Path, track: str | None = None, unhealthy: bool = False) -> str
     return _operator(_overview(root, unhealthy=unhealthy))
 
 
+def track_index(root: Path, track: str, today: str) -> dict:
+    """Resolve configured sites and usable incident IDs without refreshing health."""
+    from health import evaluation, incidents, observations
+
+    root = root.resolve()
+    track = _track(track)
+    day = date.fromisoformat(observations.validate_date(today))
+    _path(root, "tracks", track, "sources.json")
+    _path(root, "tracks", track, "match_rules.json")
+    configured = observations.configured_sources(root, track)
+    current = _current(root, track, missing_ok=True)
+    if current and current["date"] > today:
+        raise ValueError("A newer source health assessment exists.")
+    saved = {source["source_id"]: source for source in current["sources"]} if current else {}
+    active = {
+        record["source_id"]: record for record in incidents.read(root, track, as_of=today)
+        if record["status"] in _OPEN_STATUSES
+    }
+
+    def stale(last_checked: str) -> bool:
+        return (day - date.fromisoformat(last_checked)).days > evaluation.STALE_DAYS
+
+    rows = []
+    for config in sorted(configured, key=_by_name):
+        source_id = config["source_id"]
+        assessment = saved.get(source_id)
+        last_checked = None
+        evidence_status = "missing"
+        if assessment:
+            if evaluation._scope(assessment) != evaluation._scope(config):
+                evidence_status = "configuration_changed"
+            else:
+                last_checked = assessment["last_checked"]
+                if last_checked:
+                    evidence_status = "stale" if stale(last_checked) else "saved"
+                if assessment["action_code"] in ("configuration_changed", "unverified_configuration"):
+                    evidence_status = assessment["action_code"]
+
+        episode = active.get(source_id)
+        incident = None
+        if episode and evaluation._scope(episode) == evaluation._scope(config) and not stale(episode["last_checked"]):
+            incident = {key: episode[key] for key in ("id", "status", "last_checked", "snoozed_until")}
+        rows.append({
+            "source": config["source"], "source_id": source_id, "evidence_status": evidence_status,
+            "last_checked": last_checked, "incident": incident,
+        })
+    return {"track": track, "today": today, "assessment_date": current["date"] if current else None, "sources": rows}
+
+
 def incident_list(root: Path, track: str, include_closed: bool = False) -> str:
     """List validated incidents from one track without refreshing any views."""
     from health import incidents
@@ -589,7 +640,7 @@ def _attempts(root: Path, track: str, as_of: str, source: dict) -> list[tuple[di
 def _details(evidence: dict) -> list[str]:
     if not evidence:
         return []
-    from health.observations import EXECUTION_STATUSES, REASONS
+    from health.observations import DESCRIPTION_REASONS, EXECUTION_STATUSES, REASONS
 
     status = evidence.get("execution_status")
     lines = []
@@ -600,11 +651,11 @@ def _details(evidence: dict) -> list[str]:
             lines.append(f"- {label} **{value}**.")
     lines.append(f"- Description sample **{_coverage_text(_coverage(evidence.get('description_coverage')))}**.")
     inferred = _codes(evidence.get("inferred_reasons"), REASONS)
-    observed = [code for code in _codes(evidence.get("reasons"), REASONS) if code not in inferred]
+    observed = [code for code in _codes(evidence.get("reasons"), DESCRIPTION_REASONS) if code not in inferred]
     if observed:
-        lines.append(f"- Observed reasons {', '.join(observed)}.")
+        lines.append(f"- Observed reasons from description checks: {', '.join(observed)}.")
     if inferred:
-        lines.append(f"- Inferred reasons {', '.join(inferred)}.")
+        lines.append(f"- Inferred reasons for the incomplete search: {', '.join(inferred)}.")
     review = evidence.get("review")
     if isinstance(review, dict):
         fields = ("queued", "skipped", "previously_deferred", "reviewed", "deferred", "untouched")

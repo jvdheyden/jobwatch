@@ -25,13 +25,16 @@ def store(tmp_job_agent_root):
     return root
 
 
-def snapshot(root, day, status, *, live=False, retry=0, **fields):
+def snapshot(root, day, status, *, live=False, retry=0, track="one", source_index=0, **fields):
+    config = json.loads((root / "tracks" / track / "sources.json").read_text())
+    source = config["sources"][source_index]
     when = f"2026-02-{day:02d}"
     payload = {
-        "schema_version": 1, "track": "one", "today": when, "mode": "discover",
+        "schema_version": 1, "track": track, "today": when, "mode": "discover",
         "generated_at": f"{when}T{12 + retry}:00:00Z", "sources": [{
-            "source": "Board", "source_id": "board", "source_url": "https://example.org/careers?token=private",
-            "discovery_mode": "generic_html", "status": status, "due_today": True, "cadence_group": "every_run",
+            "source": source["name"], "source_id": source["id"], "source_url": source["url"],
+            "discovery_mode": source["discovery_mode"], "status": status, "due_today": True,
+            "cadence_group": source["cadence_group"],
             "enumerated_jobs": 0, "matched_jobs": 0, "candidates": [], **fields,
         }],
     }
@@ -39,17 +42,20 @@ def snapshot(root, day, status, *, live=False, retry=0, **fields):
         payload["sources"] = []
     run = f"{day + 100 * retry:032x}"
     if live:
-        identity, = observations.configured_sources(root, "one")
+        identity = observations.configured_sources(root, track)[source_index]
         payload["source_health"] = {
-            "run_id": run, "sources": {"board": {"duration_ms": 8, "config_fingerprint": identity["config_fingerprint"]}},
+            "run_id": run, "sources": {
+                source["id"]: {"duration_ms": 8, "config_fingerprint": identity["config_fingerprint"]},
+            },
         }
-    path = root / "artifacts/discovery/one" / f"{when}.json"
+    path = root / "artifacts/discovery" / track / f"{when}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload))
     if live:
         marker = root / "before"
         marker.touch()
         os.utime(marker, (1, 1))
-        observations.record(root, "one", when, run, marker)
+        observations.record(root, track, when, run, marker)
 
 
 def test_refresh_is_repeatable_and_late_finalization_does_not_replace_newer_publication(store):
@@ -119,6 +125,14 @@ def invoke(store, repo_root, run_cmd, monkeypatch):
 def test_health_commands_validate_scope_and_only_rebuild_publishes_current(store, invoke):
     assert invoke("rebuild", "--track", "../one").returncode != 0
     assert invoke("replay", "--since", "2026-02-03").returncode != 0
+    assert invoke("report", "--json").returncode != 0
+    blank = invoke("report", "--track", "one", "--json")
+    assert blank.returncode == 0, blank.stderr
+    index = json.loads(blank.stdout)
+    assert index["assessment_date"] is None
+    assert index["sources"] == [{
+        "source": "Board", "source_id": "board", "evidence_status": "missing", "last_checked": None, "incident": None,
+    }]
     for day in (1, 2):
         snapshot(store, day, "failed")
     result = invoke("backfill", "--track", "one")
@@ -148,6 +162,161 @@ def test_health_commands_validate_scope_and_only_rebuild_publishes_current(store
     assert invoke("report", "--unhealthy").returncode == 0
     assert invoke("inspect", "--track", "one", "--source", "missing").returncode != 0
     assert invoke("report", "--track", "../one").returncode != 0
+
+
+def test_maintenance_reads_resolve_same_employer_and_explain_mixed_evidence(
+    store, invoke, repo_root, run_cmd, monkeypatch,
+):
+    path = store / "tracks/one/sources.json"
+    config = json.loads(path.read_text())
+    main, = config["sources"]
+    main.update(id="enterprise careers", name="IBM")
+    advisory = {**main, "id": "research", "name": "IBM Research", "url": "https://research.example.org/jobs"}
+    unchecked = {**main, "id": "internships", "name": "IBM Internships", "url": "https://intern.example.org/jobs"}
+    path.write_text(json.dumps({**config, "sources": [main, advisory, unchecked]}))
+    other = store / "tracks/two/sources.json"
+    other.parent.mkdir()
+    other.write_text(json.dumps({**config, "track": "two", "sources": [main]}))
+
+    def sample(usable, ambiguous, missing, failures):
+        return {
+            "enumerated_jobs": 15, "matched_jobs": 10, "candidates": [{}] * 10,
+            "description_coverage": {
+                "total": 10, "usable": usable, "ambiguous": ambiguous, "missing": missing,
+                "truncated": 0, "failure_reasons": failures,
+            },
+        }
+
+    for day in (1, 2, 3):
+        snapshot(store, day, "partial", live=True, limitations=["Pagination stopped at page cap PRIVATE_TRACE"],
+                 **sample(1, 0, 9, {"timeout": 9}))
+        snapshot(store, day, "complete", live=True, source_index=1, retry=1, **sample(6, 4, 0, {}))
+        snapshot(store, day, "failed", live=True, track="two")
+    monkeypatch.setenv("JOB_AGENT_TODAY", "2026-02-03")
+    assert invoke("rebuild", "--track", "one").returncode == 0
+    assert invoke("rebuild", "--track", "two").returncode == 0
+
+    # Exercise the actual CLI with a tripwire for out-of-scope access, even if a
+    # read happens to leave the filesystem unchanged or its error is caught.
+    audited_cli = """
+import os
+from pathlib import Path
+import runpy
+import sys
+
+root = Path(os.environ["JOB_AGENT_ROOT"])
+sys.argv = sys.argv[1:]
+script = sys.argv[0]
+sys.path.insert(0, str(Path(script).parent))
+allowed = {"tracks/one/sources.json", "tracks/one/match_rules.json",
+           "artifacts/source-health/current/one.json", "artifacts/source-health/incidents/one.json"}
+
+def audit(event, args):
+    if event not in {"open", "os.scandir", "os.listdir"} or not isinstance(args[0], (bytes, str)):
+        return
+    path = Path(os.fsdecode(args[0])).absolute()
+    if not path.is_relative_to(root):
+        return
+    relative = str(path.relative_to(root))
+    selected_history = path.relative_to(root).parts[:4] in {
+        ("artifacts", "source-health", "observations", "one"),
+        ("artifacts", "source-health", "reviews", "one"),
+    }
+    writes = event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT)
+    if writes or (relative not in allowed and not selected_history):
+        print(f"Unexpected health view access: {relative}", file=sys.stderr)
+        raise AssertionError(relative)
+
+sys.dont_write_bytecode = True
+sys.addaudithook(audit)
+runpy.run_path(script, run_name="__main__")
+"""
+
+    def read(*args):
+        result = run_cmd(sys.executable, "-c", audited_cli, str(repo_root / "scripts/source_health.py"),
+                         *args, "--track", "one")
+        assert result.returncode == 0, result.stderr
+        assert not result.stderr and "private" not in result.stdout.lower()
+        return result.stdout
+
+    before = {p: p.stat().st_mtime_ns for p in store.rglob("*")}
+    index = json.loads(read("report", "--json"))
+    assert index["track"] == "one" and index["today"] == index["assessment_date"] == "2026-02-03"
+    rows = {row["source"]: row for row in index["sources"]}
+    assert set(rows) == {"IBM", "IBM Research", "IBM Internships"}
+    ibm = rows["IBM"]
+    source_id = ibm["source_id"]
+    assert source_id.startswith("opaque_") and ibm["evidence_status"] == "saved"
+    episode = ibm["incident"]
+    assert episode["id"] != source_id and episode["status"] == "attention_required"
+    assert rows["IBM Research"]["incident"]["status"] == "monitoring"
+    assert rows["IBM Internships"]["evidence_status"] == "missing" and not rows["IBM Internships"]["incident"]
+    other_index = json.loads(invoke("report", "--json", "--track", "two").stdout)
+    other_ibm, = other_index["sources"]
+    assert other_ibm["source_id"] == source_id and other_ibm["incident"]["id"] != episode["id"]
+    assert episode["id"] in read("report")
+    assert episode["id"] in read("incidents")
+    detail = read("inspect", "--source", source_id)
+    assert "Enumeration **degraded**" in detail and "Descriptions **failing**" in detail
+    assert "1/10 usable (0 ambiguous, 9 missing)" in detail
+    assert "Observed reasons from description checks: timeout" in detail and "Inferred reasons for the incomplete search: pagination" in detail
+    assert {p: p.stat().st_mtime_ns for p in store.rglob("*")} == before
+    assert invoke("acknowledge", "--track", "two", "--incident", episode["id"]).returncode != 0
+    assert json.loads(invoke("report", "--json", "--track", "two").stdout) == other_index
+
+    monkeypatch.setenv("JOB_AGENT_TODAY", "2026-04-07")
+    expired = json.loads(read("report", "--json"))["sources"][0]
+    assert expired["evidence_status"] == "stale" and expired["last_checked"] == "2026-02-03"
+    assert expired["incident"] is None
+
+    path.write_text(path.read_text().replace("private term", "changed terms"))
+    edited = json.loads(read("report", "--json"))["sources"][0]
+    assert edited["evidence_status"] == "configuration_changed" and edited["incident"] is None
+
+
+def test_reminder_saved_even_when_local_report_publication_fails(store, invoke):
+    for day in (1, 2):
+        snapshot(store, day, "failed", live=True)
+    assert invoke("rebuild", "--track", "one").returncode == 0
+    (row,) = json.loads(invoke("report", "--track", "one", "--json").stdout)["sources"]
+    episode = row["incident"]["id"]
+    page = store / "tracks/one/source_health.md"
+    page.unlink()
+    page.mkdir()
+
+    action = invoke("snooze", "--track", "one", "--incident", episode, "--until", "2026-02-16")
+    assert action.returncode != 0 and "preference saved" in action.stderr
+    history = invoke("incidents", "--track", "one", "--all")
+    assert history.returncode == 0 and f"Snoozed until 2026-02-16** · incident `{episode}`" in history.stdout
+
+
+def test_controls_reject_episode_resolved_after_selection_and_leave_recurrence_alone(store, invoke, monkeypatch):
+    for day in (1, 2):
+        snapshot(store, day, "failed", live=True)
+    assert invoke("rebuild", "--track", "one").returncode == 0
+    (row,) = json.loads(invoke("report", "--track", "one", "--json").stdout)["sources"]
+    episode = row["incident"]["id"]
+    snapshot(store, 3, "complete", live=True)
+    monkeypatch.setenv("JOB_AGENT_TODAY", "2026-02-03")
+    assert invoke("rebuild", "--track", "one").returncode == 0
+    assert "recovering" in invoke("incidents", "--track", "one").stdout.lower()
+
+    # Publish recovery evidence before the command can acquire the track lock.
+    # The saved report still shows the old episode as recovering.
+    snapshot(store, 4, "complete", live=True)
+    monkeypatch.setenv("JOB_AGENT_TODAY", "2026-02-04")
+    target = ("--track", "one", "--incident", episode)
+    assert invoke("acknowledge", *target).returncode != 0
+    assert invoke("rebuild", "--track", "one").returncode == 0
+    for day in (5, 6):
+        snapshot(store, day, "failed", live=True)
+    monkeypatch.setenv("JOB_AGENT_TODAY", "2026-02-06")
+    assert invoke("rebuild", "--track", "one").returncode == 0
+    assert invoke("snooze", *target, "--until", "2026-02-20").returncode != 0
+    records = {record["id"]: record for record in incidents.read(store, "one")}
+    assert records.pop(episode)["status"] == "resolved"
+    (successor,) = records.values()
+    assert successor["status"] == "attention_required" and successor["control"] is None
 
 
 def test_incident_controls_affect_reminders_without_changing_the_search(store, invoke, monkeypatch):
@@ -209,12 +378,13 @@ def live(store, day, status="failed", **fields):
     return evaluation.refresh(store, "one", f"2026-02-{day:02d}")
 
 
-def test_same_day_correction_replaces_a_muted_trigger_without_muting_the_new_dimension(store):
+def test_same_day_correction_replaces_a_muted_trigger_without_muting_the_new_dimension(store, invoke):
     # The first day contributes to both streaks. The next day's retry replaces
     # a discovery failure with a completed scan lacking descriptions.
     live(store, 1, **MISSING)
     initial = live(store, 2)["sources"][0]["incident"]
-    incidents.act(store, "one", initial["id"], "snooze", "2026-02-02", until="2026-02-10")
+    target = ("--track", "one", "--incident", initial["id"])
+    assert invoke("snooze", *target, "--until", "2026-02-10").returncode == 0
     assert not live(store, 2, retry=1)["changes"]
     saved, = incidents.read(store, "one")
     assert saved["checks"] == 1 and saved["id"] == initial["id"] and saved["status"] == "snoozed"
@@ -227,8 +397,7 @@ def test_same_day_correction_replaces_a_muted_trigger_without_muting_the_new_dim
     assert records[initial["id"]]["status"] == "superseded"
     assert records[other["id"]]["last_run_id"] == corrected["run_id"]
     assert "private" not in (store / "artifacts/source-health/incidents/one.json").read_text()
-    with pytest.raises(ValueError):
-        incidents.act(store, "one", initial["id"], "resume", "2026-02-02")
+    assert invoke("resume", *target).returncode != 0
 
 
 def test_additional_issue_rearms_acknowledgment_and_recovery_closes_even_while_muted(store):

@@ -2,15 +2,15 @@
 
 UPDATES_TITLE = "Job site updates"
 ATTENTION = "⚠️"
+FOLLOW_UP_TIP = (
+    "Ask Jobwatch about a site or tell it to snooze reminders, mark an issue as seen, or resume notifications."
+)
 
 
 def guidance(notices: tuple[str, ...]) -> str:
     """Offer next steps once, only for warnings visible in this digest."""
     if any(line.startswith(ATTENTION) for line in notices):
-        return (
-            "Ask Jobwatch to investigate a site. You can also snooze reminders or mark an issue as seen "
-            "using the issue ID in your job site status report."
-        )
+        return FOLLOW_UP_TIP
     return ""
 
 
