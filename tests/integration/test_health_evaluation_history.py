@@ -423,17 +423,20 @@ def test_correcting_an_eligible_attempt_does_not_restore_an_expired_snooze(store
     assert corrected["sources"][0]["incident"]["status"] == "recovering"
 
 
-def test_same_day_worsening_after_acknowledgment_names_the_added_problem_once(store):
+@pytest.mark.parametrize("intervening", [False, True])
+def test_same_day_worsening_after_acknowledgment_names_the_added_problem_once(store, intervening):
     live(store, 1, "partial", **MISSING)
     live(store, 2, "partial", enumerated_jobs=6)
     detail = live(store, 3, "complete", **MISSING)
     incident_id = detail["sources"][0]["incident"]["id"]
     incidents.act(store, "one", incident_id, "acknowledge", "2026-02-03")
-    combined = live(store, 3, "partial", retry=1, **MISSING)
+    if intervening:
+        live(store, 3, "complete", retry=1)
+    combined = live(store, 3, "partial", retry=2, **MISSING)
     assert combined["sources"][0]["incident"]["id"] == incident_id
     change, = combined["changes"]
     assert (change["kind"], change["action_code"]) == ("worsened", "partial")
-    assert not live(store, 3, "partial", retry=2, **MISSING)["changes"]
+    assert not live(store, 3, "partial", retry=3, **MISSING)["changes"]
 
 
 def test_equivalent_retry_stays_quiet_even_if_an_intervening_attempt_was_healthy(store):
@@ -444,3 +447,41 @@ def test_equivalent_retry_stays_quiet_even_if_an_intervening_attempt_was_healthy
     repeated = live(store, 2, retry=2)
     assert not repeated["changes"]
     assert repeated["sources"][0]["incident"] == original["sources"][0]["incident"]
+
+
+@pytest.mark.parametrize("first,remaining", [("listing", "detail"), ("detail", "listing")])
+@pytest.mark.parametrize("snooze_combined", [True, False])
+def test_snooze_follows_the_issues_seen_at_the_time_of_the_action(store, first, remaining, snooze_combined):
+    live(store, 1, "partial", **MISSING)
+    live(store, 2, "partial", enumerated_jobs=6)
+
+    def retry(number, problem):
+        if problem == "listing":
+            return live(store, 3, "partial", enumerated_jobs=6, retry=number)
+        return live(store, 3, "complete", retry=number, **MISSING)
+
+    initial = retry(0, first)
+    incident_id = initial["sources"][0]["incident"]["id"]
+
+    def snooze():
+        incidents.act(store, "one", incident_id, "snooze", "2026-02-03", until="2026-02-10")
+
+    if not snooze_combined:
+        snooze()
+    live(store, 3, "partial", retry=1, **MISSING)
+    if snooze_combined:
+        snooze()
+    corrected = retry(2, remaining)
+    assert evaluation.refresh(store, "one", "2026-02-03") == corrected
+    incident = corrected["sources"][0]["incident"]
+    if snooze_combined:
+        assert incident["id"] == incident_id
+        assert incident["status"] == "snoozed" and not corrected["changes"]
+    else:
+        assert incident["status"] == "attention_required"
+        change, = corrected["changes"]
+        assert change["action_code"] == ("partial" if remaining == "listing" else "missing_descriptions")
+        assert not retry(3, remaining)["changes"]
+        # The old choice cannot revive when the first issue returns.
+        both = live(store, 3, "partial", retry=4, **MISSING)
+        assert both["sources"][0]["incident"]["status"] == "attention_required"

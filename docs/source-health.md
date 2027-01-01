@@ -77,8 +77,9 @@ When a problem persists across comparable live checks, Jobwatch opens one
 incident for the affected source in that track. A single incident can cover
 both failed discovery and missing descriptions. Its ID stays the same as the
 problem worsens or begins to recover. A recurrence after confirmed recovery
-gets a new ID. A same-day correction that replaces the original problem with
-an unrelated one also gets a new ID.
+gets a new ID. On the first day, consecutive adverse checks belong together
+if they share an issue. A correction that replaces the problem with an
+unrelated one gets a new ID.
 
 **Attention required** means a repeated failure, missing descriptions at the
 failure threshold, or persistent partial discovery warrants investigation.
@@ -100,6 +101,10 @@ and choose one of the following commands. For a snooze, supply a future date.
 
 These commands affect the selected incident only. They update local reports,
 keep checks running and never send a digest. A snooze also covers worsening.
+On the day an incident opens, the choice is tied to the issues visible when
+you made it. If you snooze both discovery and description problems and a
+retry clears just one, the other stays snoozed. If a correction replaces
+every issue you snoozed, Jobwatch can tell you about the new problem.
 On or after the selected date, the first fresh check that still shows a
 problem can trigger one reminder. An empty board provides no new evidence
 about missing descriptions. A skipped source or a report rebuild alone cannot

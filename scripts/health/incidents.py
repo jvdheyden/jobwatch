@@ -62,7 +62,8 @@ def _validate(record, track, stamp):
     _issues(record["issues"])
     control = record["control"]
     if control is not None:
-        _check(control.keys() == {"action", "after", "date", "until", "issues"})
+        _check(control.keys() == {"action", "after", "after_run_id", "date", "until", "issues"})
+        _check(re.fullmatch(r"[0-9a-f]{32}", control["after_run_id"]))
         _check(record["detected"] <= observations.validate_date(control["after"])
                <= observations.validate_date(control["date"]) <= stamp)
         _validate_action(control["action"], control["date"], control["until"])
@@ -120,10 +121,50 @@ def _apply(record, state, action, today, until):
         _check(record["status"] in _MUTED)
     record["control"] = {
         "action": action, "date": today, "after": record["last_checked"],
-        "issues": record["issues"], "until": until,
+        "after_run_id": record["last_run_id"], "issues": record["issues"], "until": until,
     }
     record["status"] = {"acknowledge": "acknowledged", "snooze": "snoozed", "resume": _status(state)}[action]
     record["snoozed_until"] = until
+
+
+def _opening_attempts(attempts):
+    """Keep the last chain of overlapping adverse checks on the detection date."""
+    chain = []
+    for state in attempts:
+        if not state.issues:
+            continue
+        if chain and chain[-1].issues.keys().isdisjoint(state.issues):
+            chain.clear()
+        chain.append(state)
+    return chain
+
+
+def _opening_notice(previous, attempts, control):
+    """Reconstruct which changes the user could see before and after a choice."""
+    seen = set()
+    before = previous
+    muted = None
+    for state in attempts:
+        change = None
+        if control and state.evidence["run_id"] == control["after_run_id"]:
+            # A choice applies to the actual set of issues visible on that attempt.
+            muted = {"acknowledge": "acknowledged", "snooze": "snoozed"}.get(control["action"])
+            seen = set(state.issues.values())
+            before = state
+            continue
+        if muted == "snoozed" and not control["issues"].keys().isdisjoint(state.issues):
+            continue
+        if muted == "acknowledged" and not evaluation.escalations(control["issues"], state.issues):
+            continue
+        # A retry may add a new issue, change the failure reason, or merely
+        # correct an earlier result. Muted changes never consume a notice.
+        muted = None
+        change = evaluation._change(before, state) or evaluation._change(previous, state)
+        if change and change["action_code"] in seen:
+            change = None
+        seen.update(state.issues.values())
+        before = state
+    return muted or _status(attempts[-1]), change
 
 
 class Ledger:
@@ -147,6 +188,7 @@ class Ledger:
         if not evidence["config_fingerprint"] or not (previous.detected or state.detected):
             return None
         if not previous.detected:
+            attempts = _opening_attempts(attempts)
             record = {key: evidence[key] for key in _IDENTITY}
             record.update(detected=day, detected_run_id=attempts[0].evidence["run_id"], checks=0)
             key = record["id"] = _id(record)
@@ -163,7 +205,9 @@ class Ledger:
         old_status = record.get("status")
         control = record["control"]
         status = _status(state)
-        if control and status != "resolved":
+        if not previous.detected:
+            status, change = _opening_notice(previous, attempts, control)
+        elif control and status != "resolved":
             if day == control["after"]:
                 if control["action"] == "snooze":
                     status = "snoozed"

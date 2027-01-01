@@ -215,7 +215,6 @@ def _history(
             last = previous.evidence
             first_trigger = {}
             comparable = []
-            common_issues = set()
             for check in checks:
                 if last and (
                     _scope(last) != _scope(check) or _days(last["date"], day) > STALE_DAYS
@@ -224,27 +223,13 @@ def _history(
                     previous = _State()
                     first_trigger.clear()
                     comparable.clear()
-                    common_issues.clear()
                 last = check
                 state = _advance(previous, check, extra)
                 change = _change(previous, state)
-                if ledger is not None and not previous.detected and state.detected:
-                    # A new episode must retain at least one issue throughout
-                    # the day's adverse checks. A mixed result cannot bridge
-                    # two disjoint episodes and an intervening good check
-                    # cannot rearm a notice for an identical failure.
-                    common_issues.intersection_update(state.issues)
-                    if not common_issues:
-                        common_issues.update(state.issues)
-                        comparable.clear()
-                        first_trigger.clear()
-                    elif change:
-                        # A retry can add a second issue under the same severity.
-                        change = _change(comparable[-1], state) or change
                 comparable.append(state)
                 if change:
                     # Only the first equivalent attempt owns a material transition.
-                    key = (change["overall"], change["action_code"])
+                    key = (change["kind"], change["overall"], change["action_code"])
                     change = first_trigger.setdefault(key, change)
             if ledger is not None:
                 change = ledger.observe(previous, comparable, change)
