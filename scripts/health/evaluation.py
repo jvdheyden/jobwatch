@@ -277,11 +277,11 @@ def _summary(config: dict, state: _State, as_of: str) -> dict:
     }
 
 
-def assess(track: str, configured: list[dict], runs: list[dict], as_of: str) -> dict:
+def assess(track: str, configured: list[dict], runs: list[dict], as_of: str, *, saved_incidents=()) -> dict:
     """Build the current read model from validated configuration and observations."""
     from health import incidents
 
-    return _assess(track, configured, runs, as_of, incidents.Ledger())
+    return _assess(track, configured, runs, as_of, incidents.Ledger(saved_incidents))
 
 
 def _assess(track, configured, runs, as_of, ledger, control=None):

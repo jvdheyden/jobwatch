@@ -85,6 +85,58 @@ for IBM”. Jobwatch applies the choice to the current issue in the selected tra
 and confirms the exact date for a snooze. A request about an older issue stays
 with that episode, even if a new problem has since appeared.
 
+## Recheck one site
+
+“Check IBM again now” starts a fresh search of that site, even when it was
+already integrated or is not due. “Can you find out whether this is a
+configuration problem?” also requests a fresh diagnosis. Jobwatch may fetch
+posting details and check whether known jobs are still available. This uses
+the normal request limits. A temporary block can leave the question open.
+
+Ask “What would you change?” to see the proposed change, what it might miss
+or add, and how Jobwatch could test it. This uses saved evidence. After
+reviewing the proposal, say “Apply the proposed configuration fix” to authorize
+one test and a local change if it passes. Confirm the exact official board
+before switching URLs. Search terms can be added when a known job is missing.
+Narrowing the search, changing preferences and fixing provider code require
+separate decisions. A failed or inconclusive test leaves the settings intact.
+
+“What happened when we last tried to fix this?” reads private history. A
+successful edit affects the next discovery. It can replace the old warning
+because the search changed. Only ordinary monitored checks can establish
+recovery. Maintenance never sends a digest or reschedules a site.
+
+For command-line use, take T and S from the selected track's
+`source_health.py report --track T --json` view. For an existing warning,
+append `--incident I` to both commands with the same episode ID. Direct
+checks need no incident. The local day defaults to today.
+
+```bash
+./.venv/bin/python scripts/source_integration.py --maintenance check --track T --source-id S
+./.venv/bin/python scripts/source_integration.py --maintenance history --track T --source-id S
+```
+
+By default evaluation is deterministic. Optional `--reviewer force` on
+`check` requests one additional model review using the configured Codex or
+Claude reviewer. It can send search settings, posting excerpts, URLs and
+known job examples to the model and incur charges. Use it only with informed
+permission. Verification itself always uses deterministic evaluation.
+
+Only the latest check for that source today can be applied. Use its
+`run_id` and `approval` value after approving the displayed diff.
+
+```bash
+./.venv/bin/python scripts/source_integration.py --maintenance apply-config --track T --source-id S --from-check RUN --approve DIGEST
+```
+
+Each attempt has a private `artifacts/maintenance/T/RUN/summary.json`.
+The summary distinguishes an unsuccessful test from an applied edit with
+failed reports. If a process stopped at `committing`, use history to see
+whether current settings match. Do not retry the same approval. After
+checking the settings, refresh failed reports with
+`scripts/render_sources_md.py --track T` or `scripts/source_health.py rebuild --track T`
+using the local Python environment.
+
 ## Managing incidents
 
 When a problem persists across comparable live checks, Jobwatch opens one

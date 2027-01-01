@@ -853,6 +853,8 @@ def review_source_with_llm(
     reviewer_timeout_seconds: int = DEFAULT_REVIEW_TIMEOUT_SECONDS,
     provider: str | None = None,
     ambiguous_description_urls: list[str] | None = None,
+    samples_only: bool = False,
+    raw_text_fetcher: Callable[[str, int], str] = fetch_text,
 ) -> dict[str, Any]:
     if reviewer_bin is None or not reviewer_bin.exists():
         return {
@@ -863,13 +865,14 @@ def review_source_with_llm(
 
     try:
         policy = resolve_model_policy(provider or "codex", "reviewer")
-        command = build_reviewer_command(policy, root, reviewer_bin)
+        command = build_reviewer_command(policy, root, reviewer_bin, samples_only=samples_only)
     except ValueError as exc:
         print(f"source-quality reviewer: {exc}", file=sys.stderr)
         return {"status": "blocked", "defects": [], "error": str(exc)}
 
     context = _build_reviewer_context(
         artifact_path, source, canary_title, canary_url, timeout_seconds,
+        raw_text_fetcher=raw_text_fetcher,
         ambiguous_description_urls=ambiguous_description_urls,
     )
     # Verdict validation uses the original candidate objects in context.
@@ -942,6 +945,9 @@ def review_source_with_llm(
             "raw_output": completed.stdout.strip(),
         }
 
+    if samples_only and (not isinstance(parsed, dict) or not isinstance(parsed.get("defects"), list)
+                         or not isinstance(parsed.get("description_verdicts"), list)):
+        return {"status": "blocked", "defects": [], "error": "Invalid sample review."}
     defects = parsed.get("defects", []) if isinstance(parsed, dict) else []
     if not isinstance(defects, list):
         return {

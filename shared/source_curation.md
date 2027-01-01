@@ -4,7 +4,11 @@ Use this guide when a skill needs to identify the best official source URL for a
 
 For questions about an existing **Job site updates** warning or its reminders,
 use the early job site maintenance branch in [existing-source-curation](../.agents/skills/existing-source-curation/SKILL.md#job-site-updates-and-reminders).
-It works from saved health evidence for the selected track.
+Ordinary explanations use saved health evidence for the selected track.
+For a requested recheck or a specific approved fix on an existing site, follow
+[interactive maintenance](../.agents/skills/existing-source-curation/SKILL.md#interactive-maintenance).
+Use the source ID and preserve the episode being discussed. This path works
+even after successful integration. It never needs a queue entry.
 
 ## Official source priority
 

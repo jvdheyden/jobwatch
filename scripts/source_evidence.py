@@ -267,7 +267,7 @@ def canary_id(url: str) -> str:
     return "posting_" + hashlib.sha256(identity_url(url).encode()).hexdigest()[:16]
 
 
-def check_posting_availability(canary: dict, *, today: str, timeout: int = 15) -> dict:
+def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, fetcher=None) -> dict:
     """Independently inspect a vacancy. Ambiguous/dynamic/error pages stay unknown."""
     from html.parser import HTMLParser
     from probe_career_source import fetch_http
@@ -278,7 +278,7 @@ def check_posting_availability(canary: dict, *, today: str, timeout: int = 15) -
     if not url:
         return result
     try:
-        html, final_url, status, hints = fetch_http(url, timeout)
+        html, final_url, status, hints = (fetcher or fetch_http)(url, timeout)
     except (OSError, ValueError, LookupError) as exc:
         result['evidence_note'] = f'Availability check failed: {exc}'[:1000]
         return result
@@ -367,7 +367,7 @@ def latest_canary_check(record: dict, checks: dict | None) -> dict:
 
 
 def effective_canaries(canaries: list[dict], candidates: list[dict], *, today: str, timeout: int = 15,
-                       checks: dict | None = None) -> list[dict]:
+                       checks: dict | None = None, fetcher=None) -> list[dict]:
     """Resolve uncertain/stale evidence outside scheduled discovery; preserve stored records."""
     resolved = []
     for record in canaries:
@@ -385,7 +385,7 @@ def effective_canaries(canaries: list[dict], candidates: list[dict], *, today: s
         stale = not current.get('expires_on') or current['expires_on'] < today or current.get('checked_on', '') > today
         needs_check = current.get('availability') != 'live' or stale or (not present and current.get('checked_on') != today)
         if needs_check and not reviewed_today:
-            observation = check_posting_availability(current, today=today, timeout=timeout)
+            observation = check_posting_availability(current, today=today, timeout=timeout, fetcher=fetcher)
             current.update(observation)
             current['prior_evidence'] = dict(record)
         resolved.append(current)

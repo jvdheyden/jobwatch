@@ -174,9 +174,23 @@ def urlopen(request, *, timeout, context):
     return build_opener(HTTPSHandler(context=context), _NoRedirect()).open(request, timeout=timeout)
 
 
+def _read_probe(response) -> tuple[str, str, int, list[str]]:
+    """Keep redirects identifiable and bound even compressed vacancy samples."""
+    limit = 2 * 1024 * 1024
+    if "gzip" in (response.headers.get("Content-Encoding") or "").lower():
+        with gzip.GzipFile(fileobj=response) as stream:
+            body = stream.read(limit + 1)
+    else:
+        body = response.read(limit + 1)
+    if len(body) > limit:
+        raise ValueError("HTTP response exceeded the 2 MiB probe limit")
+    charset = response.headers.get_content_charset() or "utf-8"
+    return body.decode(charset, errors="replace"), response.geturl(), response.status, []
+
+
 def _fetch(
     request: Request, timeout_seconds: int, *, attempts: int, ipv4: bool = False, interval: float = 0.1,
-    defer_rate_limit: bool = False, json_response: bool = False,
+    defer_rate_limit: bool = False, json_response: bool = False, probe: bool = False,
 ) -> Any:
     policy = policy_context.get() or RequestPolicy()
     if budget_context.get() is None:
@@ -198,12 +212,15 @@ def _fetch(
             with response:
                 if (response.headers.get("Cf-Mitigated") or "").lower() == "challenge":
                     raise HTTPError(url, 403, "Access challenge", response.headers, None)
-                content_type = response.headers.get_content_charset() or "utf-8"
-                body = response.read()
-                if "gzip" in (response.headers.get("Content-Encoding") or "").lower():
-                    body = gzip.decompress(body)
-                text = body.decode(content_type, errors="replace")
-                result = json.loads(text) if json_response else text
+                if probe:
+                    result = _read_probe(response)
+                else:
+                    content_type = response.headers.get_content_charset() or "utf-8"
+                    body = response.read()
+                    if "gzip" in (response.headers.get("Content-Encoding") or "").lower():
+                        body = gzip.decompress(body)
+                    text = body.decode(content_type, errors="replace")
+                    result = json.loads(text) if json_response else text
         except Exception as exc:
             if isinstance(exc, HTTPError):
                 exc.close()
@@ -246,6 +263,16 @@ def _fetch(
         else:
             policy.success(url, generation)
             return result
+
+
+def probe_page(url: str, timeout_seconds: int) -> tuple[str, str, int, list[str]]:
+    """Fetch a bounded vacancy sample with pacing and redirect identity."""
+    try:
+        return _fetch(Request(url, headers={"User-Agent": USER_AGENT}), timeout_seconds, attempts=1, probe=True)
+    except HTTPError as exc:
+        return "", exc.geturl(), exc.code, []
+    except (RequestDeferred, RouteDenied) as exc:
+        return "", url, 0, [str(exc)]
 
 
 def fetch_text(

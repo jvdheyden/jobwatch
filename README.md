@@ -160,6 +160,14 @@ explains what it found in saved checks. You can also say “Snooze IBM for two
 weeks”, “I've seen this issue”, or “Resume notifications for IBM”. Site checks
 continue while reminders are paused.
 
+For a fresh investigation, say “Check IBM again now” or “Can you find out
+whether this is a configuration problem?” Jobwatch rechecks just that site.
+Ask “What would you change?” to see the proposed settings and how they could
+affect which jobs you find. “Apply the proposed configuration fix” lets
+Jobwatch test the agreed change privately and save it only if verification
+succeeds. Ask “What happened when we last tried to fix this?” to review
+[previous attempts](docs/source-health.md#recheck-one-site) without another search.
+
 For command-line use, see the [reminder commands](docs/source-health.md#managing-incidents).
 Use the issue ID from the report to manage its reminders.
 

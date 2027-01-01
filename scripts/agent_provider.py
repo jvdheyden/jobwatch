@@ -319,7 +319,20 @@ def build_gemini_command(
     return command
 
 
-def build_reviewer_command(policy: AgentModelPolicy, root: Path, agent_bin: Path) -> list[str]:
+def build_reviewer_command(
+    policy: AgentModelPolicy, root: Path, agent_bin: Path, *, samples_only: bool = False,
+) -> list[str]:
+    if samples_only:
+        if policy.provider == "codex":
+            return [
+                str(agent_bin), "-a", "never", "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+                "--skip-git-repo-check", "--disable", "shell_tool", "-c", 'web_search="disabled"',
+                *model_args(policy), "-C", str(root), "-s", "read-only", "-",
+            ]
+        if policy.provider == "claude":
+            return [str(agent_bin), "-p", "--no-session-persistence", *model_args(policy),
+                    "--output-format", "text", "--tools", "", "--strict-mcp-config"]
+        raise ValueError("Sample-only review is unavailable for this provider.")
     if policy.provider == "codex":
         return build_codex_reviewer_command(policy, root, agent_bin)
     if policy.provider == "claude":

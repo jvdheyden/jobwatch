@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
 import json
 import os
 import re
@@ -12,13 +14,22 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
+import maintenance_evidence as evidence
 from agent_provider import build_coder_command, resolve_agent_bin, resolve_agent_provider, resolve_model_policy
+from candidate_reviews import file_fingerprint, fingerprint
 from discover.constants import DEFAULT_TIMEOUT_SECONDS
+from discover.core import SourceConfig
 from discover.registry import load_registry
+from discover.track_filters import applicable_rules
+from health import evaluation, incidents, observations, reports
 from runtime_env import RuntimeEnvError, apply_runtime_env
-from source_config import SourceConfigError, load_sources_config
-from source_evidence import matches_posting
+from source_config import (
+    SourceConfigError, file_lock, load_source_state, load_sources_config, normalize_sources_payload,
+    read_json_payload, render_sources_markdown, write_json_atomic,
+)
+from source_evidence import identity_url, matches_posting, posting_url, stored_canaries
 from source_quality import (
     DEFAULT_REVIEW_TIMEOUT_SECONDS,
     description_status,
@@ -970,7 +981,352 @@ def reviewer_description_targets(
     return targets
 
 
+# Interactive maintenance never enters the manual coding loop or the onboarding queue.
+_MAINTENANCE_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError,
+                       OverflowError, subprocess.SubprocessError, RuntimeEnvError, argparse.ArgumentTypeError)
+
+
+def _local_day() -> str:
+    return os.environ.get("JOB_AGENT_TODAY") or date.today().isoformat()
+
+
+def _configured_target(root: Path, args: argparse.Namespace) -> tuple[dict, dict, dict, list[str]]:
+    directory = root / "tracks" / args.track
+    raw = read_json_payload(directory / "sources.json")
+    config = normalize_sources_payload(raw, args.track)
+    sources = config["sources"]
+    identities = observations.configured_sources(root, args.track)
+    matches = [(s, i) for s, i in zip(sources, identities, strict=True)
+               if args.source_id in (s["id"], i["source_id"])]
+    evidence.require(len(matches) == 1, "Unknown or ambiguous configured source ID.")
+    source, identity = matches[0]
+    evidence.require(sum(s["name"].casefold() == source["name"].casefold() for s in sources) == 1
+                     and sum(i["source_id"] == identity["source_id"] for i in identities) == 1,
+                     "Ambiguous source name or health identity.")
+    # Discovery's legacy name fallback can pick up another source's override.
+    evidence.require("search_terms" in source or not any(
+        s["id"] == source["name"] and "search_terms" in s for s in sources
+    ), "Ambiguous source term rule.")
+    return raw, source, identity, config["track_terms"]
+
+
+def _snapshot(root: Path, args: argparse.Namespace) -> tuple[dict, dict]:
+    """Bind the check to the current subscription, including unpublished observations."""
+    directory = root / "tracks" / args.track
+    raw, source, identity, track_terms = _configured_target(root, args)
+    sid = source["id"]
+    configured = SourceConfig(source["name"], source["url"], source["discovery_mode"], None,
+                              source["cadence_group"], source["filters"], sid)
+    rules = applicable_rules(args.track, configured, root / "tracks")
+    inputs = {
+        "track": args.track, "date": args.today, "source": source, "incident": args.incident,
+        "track_terms": track_terms, "terms": evidence.terms(source, track_terms), "rules": rules,
+    }
+    if args.maintenance == "history":
+        return raw, inputs
+    posting_url(source["url"], "source URL")
+    state = load_source_state(directory / "source_state.json", args.track)
+    integration = state.get(sid, {}).get("integration", {})
+    evidence.require(isinstance(integration, dict), "Invalid integration evidence.")
+    keys = ("canaries", "canary", "canary_title", "canary_url", "canary_checks")
+    canaries = {key: integration[key] for key in keys if key in integration}
+    for canary in stored_canaries(canaries, sid):
+        evidence.require(canary["source_id"] == sid, "Canary belongs to another subscription.")
+        if canary["url"]:
+            posting_url(canary["url"], "canary URL")
+
+    runs = observations.read_observations(root, args.track)
+    evidence.require(not runs or runs[-1]["date"] <= args.today, "Newer health evidence exists.")
+    saved = incidents.read(root, args.track, as_of=args.today)
+    current = evaluation.assess(args.track, [identity], runs, args.today, saved_incidents=saved)["sources"][0]
+    episode = (current.get("incident") or {}).get("id")
+    if args.incident is not None:
+        evidence.require(args.incident == episode and any(
+            row["id"] == episode and row["status"] not in {"resolved", "superseded"} for row in saved
+        ), "Incident is stale, closed or no longer matches this subscription.")
+    latest = next((run["run_id"] for run in reversed(runs)
+                   if any(r["subscription_id"] == identity["subscription_id"] for r in run["sources"])), None)
+    return raw, {
+        **inputs,
+        "integration": canaries, "health": {"identity": identity, "episode": episode, "last_run": latest},
+        "preferences": fingerprint([file_fingerprint(path) for path in (
+            directory / "prefs.md", directory / "AGENTS.md", root / "profile/prefs_global.md",
+        )]),
+    }
+
+
+@contextmanager
+def _locked_inputs(root: Path, args: argparse.Namespace):
+    folder = root / "tracks" / args.track
+    with (file_lock(folder / "sources.json"), file_lock(folder / "source_state.json"),
+          file_lock(folder / "match_rules.json"), observations.track_lock(root, args.track)):
+        yield _snapshot(root, args)
+
+
+def _scope(inputs: dict) -> str:
+    return fingerprint([inputs[key] for key in ("source", "track_terms", "rules")])
+
+
+def _runs(parent: Path, source_id: str) -> list[dict]:
+    summaries = []
+    for path in parent.glob("*/summary.json"):
+        if not re.fullmatch("[0-9a-f]{32}", path.parent.name) or path.resolve() != path:
+            continue
+        summary = read_json_payload(path)
+        if (summary["schema_version"] == 1 and summary["track"] == parent.name
+                and summary["source_id"] == source_id and summary["run_id"] == path.parent.name):
+            summaries.append(summary)
+    return sorted(summaries, key=lambda s: s["started"], reverse=True)
+
+
+def _history(parent: Path, inputs: dict) -> list[dict]:
+    scope = _scope(inputs)
+    history = []
+    for run in _runs(parent, inputs["source"]["id"]):
+        if inputs["incident"] is not None and run["incident"] != inputs["incident"]:
+            continue
+        active = run.get("proposed_scope") == scope
+        if run["scope"] != scope and not (active and run["status"] in {"committing", "applied"}):
+            continue
+        history.append(dict(run, proposed_settings_active=active,
+                            attempted=(parent / run["run_id"] / "attempt").exists()))
+    return history
+
+
+def _new_run(parent: Path, inputs: dict, args: argparse.Namespace) -> tuple[Path, dict]:
+    directory = parent / uuid4().hex
+    directory.mkdir(mode=0o700, parents=True)
+    summary = {
+        "schema_version": 1, "run_id": directory.name, "action": args.maintenance,
+        "track": args.track, "source_id": inputs["source"]["id"], "source": inputs["source"]["name"],
+        "incident": args.incident, "date": args.today, "started": datetime.now(timezone.utc).isoformat(),
+        "scope": _scope(inputs), "terms": inputs["terms"], "status": "running", "reviewer": args.reviewer,
+        "from_check": args.from_check,
+    }
+    write_json_atomic(directory / "summary.json", summary)
+    return directory, summary
+
+
+def _investigate(directory: Path, inputs: dict, summary: dict, root: Path) -> tuple[dict, dict]:
+    for path, payload in evidence.staged_files(directory, inputs).items():
+        write_json_atomic(path, payload)
+    runtime = root / "artifacts/discovery-state"
+    budget = min(1800, positive_timeout_seconds(os.environ.get("DISCOVERY_TIMEOUT_SECS", "1800")))
+    command = [resolve_repo_python(), str(REPO_ROOT / "scripts/maintenance_evidence.py"),
+               str(runtime), summary["reviewer"], str(budget)]
+    env = {**os.environ, "JOB_AGENT_ROOT": str(directory)}
+    with (directory / "worker.log").open("w") as log:
+        process = subprocess.run(command, cwd=directory, env=env, stdout=subprocess.PIPE,
+                                 stderr=log, timeout=budget, check=False)
+    summary["exit_code"] = process.returncode
+    evidence.require(process.returncode in (0, 1), f"Worker stopped with exit code {process.returncode}.")
+    row, result = evidence.read_result(directory, inputs, summary)
+    evidence.require(json.loads(process.stdout) == result, "Evaluation output changed during the check.")
+    summary.update(
+        discovery="discovery.json", evaluation="evaluation.json", execution=row["status"],
+        enumerated=row["enumerated_jobs"], matched=row["matched_jobs"], descriptions=row["description_coverage"],
+        attempted_terms=row["search_terms_tried"], evaluation_status=result["final_status"],
+        verification=result["verification"], reviewer_status=result["reviewer"]["status"],
+    )
+    return row, result
+
+
+def _diagnose(inputs: dict, row: dict, result: dict) -> dict:
+    source = inputs["source"]
+    decision = decide_repair(source, result, track_terms=inputs["track_terms"], supported_modes=load_registry())
+    diagnosis = {"decision": decision.kind, "note": decision.note}
+    ticket = result.get("integration_ticket")
+    if ticket:
+        diagnosis.update(strategy=ticket["suggested_strategy"], failures=ticket["failing_checks"])
+    proposed = decision.proposed_source
+    if not proposed:
+        return diagnosis
+    strategy = ticket["suggested_strategy"]
+    diagnosis["diff"] = {key: {"before": source.get(key), "after": value}
+                         for key, value in proposed.items() if source.get(key) != value}
+    diagnosis["proposed_terms"] = evidence.terms(proposed, inputs["track_terms"])
+    diagnosis["impact"] = {
+        "config_terms_append": "Adds queries for this site. It may recover missed jobs and increase noise and requests.",
+        "config_url_correction": "Changes the board searched. Confirm the exact official tenant and mode. Other jobs may be lost.",
+    }.get(strategy, "Replacing terms or applying filters can exclude relevant jobs. Review preferences first.")
+    try:
+        evidence.check_strategy(inputs, row, result, proposed)
+    except ValueError as exc:
+        diagnosis["note"] = str(exc)
+    else:
+        diagnosis["eligible"] = True
+    return diagnosis
+
+
+def _approval(directory: Path, summary: dict, inputs: dict, row: dict, result: dict) -> str:
+    # Bind approval to the actual observations and displayed changes, never to a user-supplied path.
+    return fingerprint([directory.name, inputs, row, result, {k: v for k, v in summary.items() if k != "approval"}])
+
+
+def _approved(parent: Path, inputs: dict, raw: dict, args: argparse.Namespace) -> tuple[dict, tuple, dict]:
+    source = inputs["source"]
+    checks = (s for s in _runs(parent, source["id"]) if s["action"] == "check")
+    check = next(checks, None)
+    evidence.require(check and check["run_id"] == args.from_check and check["status"] == "checked"
+                     and check.get("approval") == args.approve and _local_day() == args.today == check["date"]
+                     and check["incident"] == args.incident, "Expected the latest approved check for this target today.")
+    path = parent / check["run_id"]
+    evidence.require(read_json_payload(path / "inputs.json") == inputs, "Source settings or evidence changed.")
+    row, result = evidence.read_result(path, inputs, check)
+    diagnosis = _diagnose(inputs, row, result)
+    evidence.require(diagnosis.get("eligible") and diagnosis == check["diagnosis"]
+                     and _approval(path, check, inputs, row, result) == args.approve, "Stale or changed proposal.")
+    decision = decide_repair(source, result, track_terms=inputs["track_terms"], supported_modes=load_registry(),
+                             reviewed_values=result["integration_ticket"]["config_suggestion"])
+    proposed = decision.proposed_source
+    changes = {key: pair["after"] for key, pair in diagnosis["diff"].items()}
+    evidence.require(decision.kind == "config" and proposed == {**source, **changes}, "Proposal no longer matches.")
+    for other in normalize_sources_payload(raw, args.track)["sources"]:
+        if other["id"] == source["id"]:
+            continue
+        if "url" in changes:
+            evidence.require(identity_url(other["url"]) != identity_url(changes["url"]), "Board already configured.")
+        if "search_terms" in changes and "search_terms" not in other:
+            evidence.require(other["name"] != source["id"], "Another source inherits this term rule by name.")
+    staged = dict(inputs, source=proposed, terms=diagnosis["proposed_terms"])
+    return staged, (row, result), diagnosis
+
+
+def _publish_settings(root: Path, args: argparse.Namespace, raw: dict, summary: dict) -> None:
+    """The config replacement is durable independently of either derived report."""
+    folder = root / "tracks" / args.track
+    failures = []
+    try:
+        text = render_sources_markdown(normalize_sources_payload(raw, args.track))
+        temp = folder / ".sources.md.tmp"
+        temp.write_text(text)
+        temp.replace(folder / "sources.md")
+    except _MAINTENANCE_ERRORS:
+        failures.append("sources.md")
+    try:
+        current = evaluation.refresh(root, args.track, args.today)
+        reports.render(root, current)
+    except _MAINTENANCE_ERRORS:
+        failures.append("source health")
+    summary["report_failures"] = failures
+
+
+def _commit_config(root, args, parent, directory, summary, staged, before, after):
+    folder = root / "tracks" / args.track
+    with _locked_inputs(root, args) as (raw, current):
+        proposal, baseline, diagnosis = _approved(parent, current, raw, args)
+        evidence.require(staged == proposal and before == baseline and evidence.read_result(directory, staged, summary) == after,
+                         "Verification evidence changed before commit.")
+        source = current["source"]
+        record = next(item for item in raw["sources"] if item["id"].strip() == source["id"])
+        for field, change in diagnosis["diff"].items():
+            record[field] = change["after"]
+        normalize_sources_payload(raw, args.track)
+        summary.update(status="committing", reports_pending=True)
+        write_json_atomic(directory / "summary.json", summary)
+        try:
+            write_json_atomic(folder / "sources.json", raw)
+        except (OSError, KeyboardInterrupt):
+            # A signal may arrive just after rename. Never report a rollback
+            # merely because updating the attempt record was interrupted.
+            live = read_json_payload(folder / "sources.json")
+            summary["status"] = "applied" if live == raw else "failed"
+            summary["reports_pending"] = live == raw
+            raise
+        summary["status"] = "applied"
+        write_json_atomic(directory / "summary.json", summary)
+    # Health refresh owns its own track lock. Render the latest configuration
+    # if another writer committed after our replacement.
+    with file_lock(folder / "sources.json"):
+        _publish_settings(root, args, read_json_payload(folder / "sources.json"), summary)
+        summary["reports_pending"] = False
+
+
+def _maintenance(root: Path, args: argparse.Namespace) -> int:
+    parent = root / "artifacts/maintenance" / args.track
+    folder = root / "tracks" / args.track
+    evidence.require(folder.is_dir() and folder.resolve() == folder and parent.resolve() == parent,
+                     "Expected a configured local track and private artifact directory.")
+    for name in ("sources.json", "source_state.json", "match_rules.json"):
+        evidence.require(not (folder / name).is_symlink(), "Unexpected linked track input.")
+    if args.maintenance == "history":
+        _, inputs = _snapshot(root, args)
+        print(json.dumps({"attempts": _history(parent, inputs)}, indent=2))
+        return 0
+    with _locked_inputs(root, args) as (raw, inputs):
+        if args.maintenance == "apply-config":
+            staged, before, diagnosis = _approved(parent, inputs, raw, args)
+            claim = parent / args.from_check / "attempt"
+            evidence.require(not claim.exists(), "This check already has an attempt. Inspect history.")
+        directory, summary = _new_run(parent, inputs, args)
+        if args.maintenance == "apply-config":
+            with claim.open("x") as handle:
+                handle.write(directory.name)
+            summary.update(diagnosis=diagnosis, proposed_scope=_scope(staged), approval=args.approve)
+            write_json_atomic(directory / "summary.json", summary)
+
+    try:
+        if args.maintenance == "check":
+            row, result = _investigate(directory, inputs, summary, root)
+            summary.update(status="checked", diagnosis=_diagnose(inputs, row, result))
+            with _locked_inputs(root, args) as (_, current):
+                evidence.require(current == inputs, "Source settings or evidence changed during diagnosis.")
+                latest = next((s for s in _runs(parent, inputs["source"]["id"]) if s["action"] == "check"), None)
+                evidence.require(latest and latest["run_id"] == directory.name, "A newer check has started.")
+            if summary["diagnosis"].get("eligible"):
+                summary["approval"] = _approval(directory, summary, inputs, row, result)
+        else:
+            after = _investigate(directory, staged, summary, root)
+            summary["verification_result"] = evidence.verify(before, after, staged)
+            _commit_config(root, args, parent, directory, summary, staged, before, after)
+    except (*_MAINTENANCE_ERRORS, KeyboardInterrupt) as exc:
+        if summary["status"] not in {"committing", "applied"}:
+            summary["status"] = "failed"
+        summary["error"] = str(exc) or type(exc).__name__
+    try:
+        write_json_atomic(directory / "summary.json", summary)
+    except OSError:
+        summary["error"] = "Could not save final summary. Compare settings with the attempt in history."
+    print(json.dumps(summary, indent=2))
+    return int("error" in summary or bool(summary.get("report_failures")))
+
+
+def maintenance_main() -> int:
+    parser = argparse.ArgumentParser(description="Investigate a configured site or verify one approved change.",
+                                     allow_abbrev=False)
+    parser.add_argument("--maintenance", required=True, choices=("check", "apply-config", "history"))
+    parser.add_argument("--track", required=True)
+    parser.add_argument("--source-id", required=True)
+    parser.add_argument("--today", default=_local_day())
+    parser.add_argument("--incident")
+    parser.add_argument("--from-check")
+    parser.add_argument("--approve", help="Digest of the exact proposal authorized by the user")
+    parser.add_argument("--reviewer", choices=("off", "force"), default="off",
+                        help="force sends samples to the configured model and can incur charges")
+    args = parser.parse_args()
+    if args.maintenance == "apply-config":
+        if not re.fullmatch("[0-9a-f]{32}", args.from_check or "") or not re.fullmatch("[0-9a-f]{64}", args.approve or ""):
+            parser.error("apply-config requires --from-check RUN --approve DIGEST")
+    elif args.from_check is not None or args.approve is not None:
+        parser.error("Only apply-config accepts --from-check and --approve")
+    if args.maintenance != "check" and args.reviewer != "off":
+        parser.error("Model review is only available for an explicitly authorized check")
+    try:
+        observations.validate_track(args.track)
+        observations.validate_date(args.today)
+        evidence.require(args.today == _local_day(), "Use Jobwatch's current local day.")
+        root = Path(os.environ.get("JOB_AGENT_ROOT", REPO_ROOT)).resolve()
+        if args.reviewer == "force":
+            apply_runtime_env(load_secrets=False)
+        return _maintenance(root, args)
+    except _MAINTENANCE_ERRORS as exc:
+        print(f"Maintenance stopped: {exc}", file=sys.stderr)
+        return 1
+
+
 def main() -> int:
+    if any(arg.split("=", 1)[0] == "--maintenance" for arg in sys.argv[1:]):
+        return maintenance_main()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--track", required=True, help="Track slug, e.g. core_crypto")
     parser.add_argument("--source", required=True, help="Source name exactly as it appears in the discovery artifact")

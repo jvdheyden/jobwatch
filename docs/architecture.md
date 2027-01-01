@@ -774,9 +774,62 @@ sequenceDiagram
   end
 ```
 
+### Interactive maintenance
+
+The [curation skill](../.agents/skills/existing-source-curation/SKILL.md#interactive-maintenance)
+interprets scope and consent. The [maintenance commands](source-health.md#recheck-one-site)
+in `source_integration.py` run before manual integration or coder selection.
+They select an exact configured ID, accepting the health view's opaque ID
+when unambiguous. The site name must resolve uniquely for discovery and
+evaluation. No queue entry is required. A supplied episode must still be
+open in the ledger and in an in-memory assessment of current observations
+against the configured subscription, provider, board and retrieval scope.
+
+Each check and each approved attempt has its own private directory under
+`artifacts/maintenance/<track>/<run-id>/`. The version 1 `summary.json`
+records the action, target, time, scope, attempted terms, counts, evidence
+references, decision, proposed changes and outcome as available.
+`inputs.json` holds the selected settings, relevant canary records and
+checks, applicable rules, preference fingerprints and health context.
+The isolated track files contain only retrieval inputs and canary evidence.
+`history` reads summaries for the current scope or a matching applied scope,
+optionally restricted to one episode. Interrupted runs stay visible.
+
+`maintenance_evidence.py` runs the existing discovery runner and quality
+evaluator in one bounded subprocess. Explicit configuration and rule loaders
+read the staged track. Both steps share a request policy, a deadline, and
+the usual durable HTTP origin timings. The evaluator's bounded vacancy
+probes preserve final URL and HTTP status. Only an explicitly requested
+check can use a model reviewer. The worker produces `discovery.json`,
+`evaluation.json` and `worker.log`. The coordinator validates identities,
+inputs, freshness, counts, canaries, ticket and exit status, including
+nonzero evaluator exits with useful evidence.
+
+Checks call `decide_repair` without reviewed values. An approval digest
+identifies the exact check, inputs, evidence and proposed diff. The user
+authorizes it in conversation. Application rederives that proposal with
+the reviewed values, claims the check once and stages one new attempt.
+The latest check by start time supersedes older proposals. Verification
+requires a complete nonempty independently verified sample, all effective
+terms, continued evidence for live canaries and retention of previous jobs
+and their usable descriptions. A term addition must recover an independent
+missing posting matched by a new term. A board correction needs independent
+evidence under the reviewed listing root and must remove the domain mismatch
+while retaining affected postings. Lower volume and uncertain scope changes
+go to preference review.
+
+The coordinator takes the source, state, rule and health locks for input
+validation and again for commit. Network work runs between these sections.
+After rechecking both evidence sets and current scope it overlays only the
+approved fields on the latest raw source record. The atomic replacement of
+`sources.json` is the commit point. Rendering `sources.md` and rebuilding
+health views can fail separately. A scope change can supersede an episode.
+Maintenance never records an observation, updates cadence or seen jobs,
+launches a coder, ranks or delivers.
+
 ### Source integration artifacts
 
-All source-integration-loop output lands under `artifacts/evals/<track>/<source_slug>/`:
+Manual integration loop output lands under `artifacts/evals/<track>/<source_slug>/`:
 
 - `<date>.json` — eval result with embedded `integration_ticket` (the canonical input to the next coder attempt)
 - `<date>.source_integration_loop.json` — summary of the entire loop (phases, attempts, final status)
