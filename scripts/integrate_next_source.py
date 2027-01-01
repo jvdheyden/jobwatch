@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from discover.constants import DEFAULT_TIMEOUT_SECONDS
+from discover.registry import load_registry
 from runtime_env import RuntimeEnvError, apply_runtime_env
 from source_config import (
     SourceConfigError,
@@ -24,15 +25,10 @@ from source_config import (
 )
 from source_quality import DEFAULT_REVIEW_TIMEOUT_SECONDS, positive_timeout_seconds, source_slug
 from source_evidence import stored_canaries
+from source_repair import TERM_STRATEGIES, decide_repair
 
 
 ROOT = Path(os.environ.get("JOB_AGENT_ROOT", Path(__file__).resolve().parents[1]))
-CONFIG_TUNING_STRATEGIES = {
-    "config_url_correction",
-    "config_terms_override",
-    "config_terms_append",
-    "config_native_filters",
-}
 PENDING_STATUSES = {"pending", "integration_needed", "deferred"}
 
 
@@ -272,96 +268,24 @@ def run_source_integration(
         command.extend(["--reviewer-bin", reviewer_bin])
     if coder_bin:
         command.extend(["--coder-bin", coder_bin])
-    return subprocess.run(command, cwd=ROOT, text=True, stdout=subprocess.PIPE, check=False)
+    return subprocess.run(
+        command, cwd=ROOT, text=True, stdout=subprocess.PIPE, check=False,
+        env={**os.environ, "JOBWATCH_QUEUED_SOURCE_INTEGRATION": "1"},
+    )
 
 
-def _normalize_terms_payload(value: Any, strategy: str) -> dict[str, Any] | None:
-    mode = "override" if strategy == "config_terms_override" else "append"
-    terms: list[str] = []
-    if isinstance(value, dict):
-        mode = str(value.get("mode") or mode)
-        raw_terms = value.get("terms")
-    else:
-        raw_terms = value
-    if isinstance(raw_terms, list):
-        for term in raw_terms:
-            if isinstance(term, str) and term.strip() and term.strip() not in terms:
-                terms.append(term.strip())
-    if mode not in {"append", "override"} or not terms:
-        return None
-    return {"mode": mode, "terms": terms}
-
-
-def _normalize_filters(value: Any) -> dict[str, list[str]] | None:
-    if not isinstance(value, dict):
-        return None
-    filters: dict[str, list[str]] = {}
-    for key, raw_values in value.items():
-        if not isinstance(key, str) or not key.strip() or not isinstance(raw_values, list):
-            continue
-        values = [item.strip() for item in raw_values if isinstance(item, str) and item.strip()]
-        if values:
-            filters[key.strip()] = values
-    return filters or None
-
-
-def apply_config_tuning(
-    config: dict[str, Any],
-    *,
-    source_id: str,
-    integration: dict[str, Any],
-    ticket: dict[str, Any],
-) -> tuple[bool, str]:
-    strategy = str(ticket.get("suggested_strategy") or "")
-    sources = source_by_id(config)
-    source = sources.get(source_id)
-    if source is None:
-        return False, f"source id {source_id!r} not found in sources.json"
-
-    if strategy in {"config_terms_override", "config_terms_append"}:
-        terms_payload = (
-            integration.get("search_terms")
-            or integration.get("suggested_search_terms")
-            or (ticket.get("config_suggestion") or {}).get("search_terms")
-        )
-        normalized = _normalize_terms_payload(terms_payload, strategy)
-        if not normalized:
-            return False, "integration ticket asks for search-term tuning but no usable terms were queued"
-        if strategy == "config_terms_append" and source.get("search_terms"):
-            current = source["search_terms"]
-            normalized = {"mode": current["mode"], "terms": list(dict.fromkeys([*current["terms"], *normalized["terms"]]))}
-        source["search_terms"] = normalized
-        return True, f"updated source search_terms using {strategy}"
-
-    if strategy == "config_url_correction":
-        suggestion = ticket.get("config_suggestion") or {}
-        new_url = suggestion.get("source_url")
-        if not new_url:
-            return False, "integration ticket asks for config_url_correction but no URL was suggested"
-        from source_evidence import posting_url
-        posting_url(new_url)  # Validate the suggested URL before persisting it.
-        source["url"] = new_url
-        if "discovery_mode" in suggestion:
-            from discover.registry import load_registry
-            supported_modes = load_registry()
-            if suggestion["discovery_mode"] in supported_modes:
-                source["discovery_mode"] = suggestion["discovery_mode"]
-        return True, f"updated source url to {new_url}"
-
+def queued_config_values(ticket: dict[str, Any], integration: dict[str, Any]) -> dict[str, Any] | None:
+    """Use only the queue's source-specific tuning inputs for this strategy."""
+    strategy = ticket.get("suggested_strategy")
+    if isinstance(strategy, str) and strategy in TERM_STRATEGIES:
+        terms = integration.get("search_terms") or integration.get("suggested_search_terms")
+        if terms:
+            return {"search_terms": terms}
     if strategy == "config_native_filters":
-        filter_payload = integration.get("filters") or integration.get("suggested_filters")
-        normalized_filters = _normalize_filters(filter_payload)
-        if not normalized_filters:
-            return False, "integration ticket asks for native filters but no usable filters were queued"
-        current_filters = source.setdefault("filters", {})
-        for key, values in normalized_filters.items():
-            current_values = current_filters.setdefault(key, [])
-            for value in values:
-                if value not in current_values:
-                    current_values.append(value)
-        return True, "updated source native filters"
-
-    return False, f"strategy {strategy!r} is not config tuning"
+        filters = integration.get("filters") or integration.get("suggested_filters")
+        if filters:
+            return {"filters": filters}
+    return None
 
 
 def update_integration_state(
@@ -533,7 +457,7 @@ def main() -> int:
         print(f"Discovery failed for {source_name}", file=sys.stderr)
         return 1
 
-    eval_result = run_eval(
+    run_eval(
         track=args.track,
         source_name=source_name,
         today=args.today,
@@ -568,47 +492,15 @@ def main() -> int:
         print(f"{source_name}: pass")
         return 0
 
-    if ticket and ticket.get("suggested_strategy") == "config_match_rules":
-        update_integration_state(state_entry, today=args.today, status="deferred", discovery_path=discovery_path, eval_path=eval_path,
-                                 ticket=ticket, note="Review the identified track match rule against preferences before changing it.")
-        write_state(args.track, config, state, source_id=source["id"])
-        return 1
-
-    is_config_tuning = ticket and str(ticket.get("suggested_strategy")) in CONFIG_TUNING_STRATEGIES
-
-    if status == "blocked" and not is_config_tuning:
-        update_integration_state(state_entry, today=args.today, status="blocked", discovery_path=discovery_path, eval_path=eval_path)
-        write_state(args.track, config, state, source_id=source["id"])
-        print(f"{source_name}: blocked")
-        return 1
-    if status not in {"integration_needed", "blocked"} or not ticket:
-        update_integration_state(
-            state_entry,
-            today=args.today,
-            status="blocked",
-            discovery_path=discovery_path,
-            eval_path=eval_path,
-            note=f"unexpected eval status {status!r}",
-        )
-        write_state(args.track, config, state, source_id=source["id"])
-        return 1
-
-    if is_config_tuning:
-        before_tuning = json.loads(json.dumps(source))
-        applied, note = apply_config_tuning(config, source_id=source["id"], integration=integration, ticket=ticket)
-        if not applied:
-            update_integration_state(
-                state_entry,
-                today=args.today,
-                status="deferred",
-                discovery_path=discovery_path,
-                eval_path=eval_path,
-                ticket=ticket,
-                note=note,
-            )
-            write_state(args.track, config, state, source_id=source["id"])
-            print(f"{source_name}: deferred ({note})")
-            return 1
+    supported_modes = load_registry()
+    decision = decide_repair(
+        source, eval_payload, track_terms=config["track_terms"], supported_modes=supported_modes,
+        reviewed_values=queued_config_values(ticket, integration) if ticket else None,
+    )
+    if decision.kind == "config" and decision.proposed_source is not None:
+        before_tuning = source
+        source = decision.proposed_source
+        note = f"updated source configuration using {ticket['suggested_strategy']}"
 
         # Race-safe write: lock the sources file, reload, overlay only this
         # source's entry, then atomically replace. Without this, two parallel
@@ -626,6 +518,7 @@ def main() -> int:
                 return 1
             disk_config["sources"] = [source if item["id"] == sid else item for item in disk_config["sources"]]
             write_json_atomic(sources_path, disk_config)
+        config["sources"] = [source if item["id"] == sid else item for item in config["sources"]]
         render = subprocess.run(
             [resolve_repo_python(), str(ROOT / "scripts" / "render_sources_md.py"), "--track", args.track],
             cwd=ROOT,
@@ -701,24 +594,25 @@ def main() -> int:
             write_state(args.track, config, state, source_id=source["id"])
             print(f"{source_name}: pass after config tuning")
             return 0
-        if status == "inconclusive" or ticket and str(ticket.get("suggested_strategy", "")).startswith("config_"):
-            update_integration_state(state_entry, today=args.today, status="deferred", discovery_path=discovery_path, eval_path=eval_path,
-                                     ticket=ticket, note="Further configuration or evidence review is needed before provider implementation.")
-            write_state(args.track, config, state, source_id=source["id"])
-            return 1
-        if status == "blocked":
-            update_integration_state(
-                state_entry,
-                today=args.today,
-                status="blocked",
-                discovery_path=discovery_path,
-                eval_path=eval_path,
-                ticket=ticket,
-                note=note,
-            )
-            write_state(args.track, config, state, source_id=source["id"])
-            print(f"{source_name}: blocked after config tuning")
-            return 1
+        decision = decide_repair(
+            source, eval_payload, track_terms=config["track_terms"], supported_modes=supported_modes,
+        )
+
+    if decision.kind != "provider":
+        # A queue attempt may tune configuration once before reevaluation.
+        # Further configuration suggestions belong to review.
+        deferred = (
+            decision.kind == "review" or status == "inconclusive"
+            or (status == "integration_needed" and ticket is not None)
+        )
+        state_status = "deferred" if deferred else "blocked"
+        update_integration_state(
+            state_entry, today=args.today, status=state_status, discovery_path=discovery_path,
+            eval_path=eval_path, ticket=ticket, note=decision.note,
+        )
+        write_state(args.track, config, state, source_id=source["id"])
+        print(f"{source_name}: {state_status} ({decision.note})")
+        return 1
 
     integration_result = run_source_integration(
         track=args.track,
