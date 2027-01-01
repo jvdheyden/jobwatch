@@ -217,6 +217,7 @@ def main(
     | None = None,
     discover_source_func: Callable[[SourceConfig, list[str], int], Coverage] | None = None,
     filter_coverage_func: Callable[[str, Coverage], Coverage] | None = None,
+    request_policy: RequestPolicy | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
 ) -> int:
@@ -270,7 +271,7 @@ def main(
         run_id = os.environ.get("JOBWATCH_HEALTH_RUN_ID") if scheduled else None
         measurements = {}
         total_sources = len(sources)
-        policy = RequestPolicy(args.runtime_dir / "origins" if args.runtime_dir else None)
+        policy = request_policy or RequestPolicy(args.runtime_dir / "origins" if args.runtime_dir else None)
         deadline = float("inf")
         if args.discovery_budget_seconds is not None:
             seconds = max(0, args.discovery_budget_seconds)

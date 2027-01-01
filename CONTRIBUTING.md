@@ -56,6 +56,11 @@ source associations and provenance through scaffolding and evaluation. See the
 Test independent expected postings, inconclusive availability and concurrent
 state updates; keep live/model checks separate from offline verification.
 
+For interactive site maintenance, exercise the [maintenance CLI](docs/source-health.md#recheck-one-site)
+against a temporary track and local server. Demonstrate both recovery of the
+specific missing posting and refusal of a misleading pass. Preserve the
+boundary between maintenance, onboarding and scheduled health observations.
+
 ## Docs placement
 
 - Keep human-facing documentation in `docs/`.

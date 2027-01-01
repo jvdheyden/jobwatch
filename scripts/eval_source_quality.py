@@ -13,6 +13,7 @@ from typing import Any
 
 from agent_provider import resolve_agent_bin, resolve_agent_provider
 from discover.constants import DEFAULT_TIMEOUT_SECONDS
+from discover import http
 from runtime_env import RuntimeEnvError, apply_runtime_env
 from source_quality import (
     DEFAULT_REVIEW_TIMEOUT_SECONDS,
@@ -46,7 +47,7 @@ def resolve_reviewer_bin(explicit: str | None) -> Path | None:
     return resolve_agent_bin(explicit, role="reviewer")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None, *, maintenance: bool = False, verify_present: bool = False) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--track", required=True, help="Track slug, e.g. core_crypto")
     parser.add_argument("--source", required=True, help="Source name exactly as it appears in the discovery artifact")
@@ -83,10 +84,14 @@ def main() -> int:
     parser.add_argument("--min-candidates", type=int, help="Independently reviewed candidate floor for this configured search")
     parser.add_argument("--min-enumerated", type=int, help="Independently reviewed board enumeration floor")
     parser.add_argument("--min-detail-fraction", type=float, help="Reviewed minimum fraction of candidates with usable descriptions (0 to 1)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     canary_review = None
     try:
-        normalize_track_slug(args.track)
+        if maintenance:
+            from health.observations import validate_track
+            validate_track(args.track)
+        else:
+            normalize_track_slug(args.track)
         date.fromisoformat(args.today)
         if args.canary_expires_on and date.fromisoformat(args.canary_expires_on) < date.fromisoformat(args.today):
             canary_review = {"status": "review_due", "expires_on": args.canary_expires_on,
@@ -100,7 +105,8 @@ def main() -> int:
         parser.error(str(exc))
 
     try:
-        apply_runtime_env(load_secrets=False)
+        if not maintenance:
+            apply_runtime_env(load_secrets=False)
     except RuntimeEnvError as exc:
         print(f"eval_source_quality.py: {exc}", file=sys.stderr)
         return 1
@@ -112,13 +118,15 @@ def main() -> int:
     output_path = Path(args.output) if args.output else default_output_path(args.track, args.source, args.today)
 
     try:
-        reviewer_provider = resolve_agent_provider()
-        reviewer_bin = resolve_reviewer_bin(args.reviewer_bin)
+        reviewer_provider = reviewer_bin = None
+        if not maintenance or args.reviewer != "off":
+            reviewer_provider = resolve_agent_provider()
+            reviewer_bin = resolve_reviewer_bin(args.reviewer_bin)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
     try:
-        _, source = load_source_coverage(artifact_path, args.source)
+        artifact, source = load_source_coverage(artifact_path, args.source)
         state = load_source_state(ROOT / "tracks" / args.track / "source_state.json", args.track)
         source_id = source.get("source_id")
         config_path = ROOT / "tracks" / args.track / "sources.json"
@@ -138,7 +146,8 @@ def main() -> int:
             if not any(matches_posting(explicit, c) for c in canaries):
                 canaries.append(explicit)
         resolved = effective_canaries(canaries, source.get("candidates", []), today=args.today, timeout=args.timeout_seconds,
-                                      checks=integration.get("canary_checks", {}))
+                                      checks=integration.get("canary_checks", {}),
+                                      maintenance=maintenance, verify_present=verify_present)
         active = [c for c in resolved if c.get("availability") == "live" and c.get("scope") == "in_scope"]
         active.sort(key=lambda c: any(matches_posting(candidate, c) for candidate in source.get("candidates", [])))
         args.canary_title = active[0].get("title", "") if active else ""
@@ -152,6 +161,7 @@ def main() -> int:
             minimum_candidates=args.min_candidates,
             minimum_enumerated=args.min_enumerated,
             minimum_detail_fraction=args.min_detail_fraction,
+            **({"raw_text_fetcher": http.fetch_text} if maintenance else {}),
         )
         reviewer_needed = args.reviewer == "force" or (
             args.reviewer == "auto" and deterministic["confidence"] != "high"
@@ -174,6 +184,7 @@ def main() -> int:
                 reviewer_timeout_seconds=args.reviewer_timeout_seconds,
                 provider=reviewer_provider,
                 ambiguous_description_urls=deterministic["description_coverage"]["ambiguous_urls"],
+                **({"samples_only": True, "raw_text_fetcher": http.fetch_text} if maintenance else {}),
             )
         else:
             reviewer = {
@@ -282,6 +293,9 @@ def main() -> int:
         "final_status": final_status,
         "integration_ticket": integration_ticket,
     }
+    if maintenance:
+        from candidate_reviews import fingerprint
+        payload["artifact_fingerprint"] = fingerprint(artifact)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(output_path, payload, max_bytes=1024 * 1024)
