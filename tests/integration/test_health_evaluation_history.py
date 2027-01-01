@@ -485,3 +485,45 @@ def test_snooze_follows_the_issues_seen_at_the_time_of_the_action(store, first, 
         # The old choice cannot revive when the first issue returns.
         both = live(store, 3, "partial", retry=4, **MISSING)
         assert both["sources"][0]["incident"]["status"] == "attention_required"
+
+
+@pytest.mark.parametrize("action", [None, "acknowledge", "snooze"])
+def test_new_issue_during_a_later_day_surfaces_even_if_a_stronger_one_was_reported(store, action):
+    weak = {**MISSING, "description_coverage": {
+        "total": 5, "usable": 2, "ambiguous": 3, "missing": 0, "truncated": 0, "failure_reasons": {},
+    }}
+    live(store, 1, "complete", **weak)
+    live(store, 2, "partial", **weak)
+    initial = live(store, 3, "partial", **MISSING)
+    incident_id = initial["sources"][0]["incident"]["id"]
+    if action == "snooze":
+        incidents.act(store, "one", incident_id, action, "2026-02-03", until="2026-02-04")
+
+    first = live(store, 4, "complete", **MISSING)
+    change, = first["changes"]
+    assert change["kind"] == ("reminder" if action == "snooze" else "worsened")
+    assert change["action_code"] == "missing_descriptions"
+    if action == "acknowledge":
+        incidents.act(store, "one", incident_id, action, "2026-02-04")
+    combined = live(store, 4, "partial", retry=1, **MISSING)
+    assert combined["sources"][0]["incident"]["id"] == incident_id
+    change, = combined["changes"]
+    assert change["kind"] == "worsened" and change["action_code"] == "partial"
+    assert change["started"] == "2026-02-02"
+    assert change["run_id"] == combined["run_id"]
+    assert evaluation.refresh(store, "one", "2026-02-04") == combined
+    assert not live(store, 4, "partial", retry=2, **MISSING)["changes"]
+    assert not live(store, 5, "partial", **MISSING)["changes"]
+
+
+def test_recovery_retry_does_not_invent_new_escalations_for_carried_issues(store):
+    live(store, 1)
+    live(store, 2)
+    live(store, 3, "complete")
+    first = live(store, 4, "complete")
+    assert first["changes"][0]["kind"] == "recovered"
+    # The correction replaces today's success. Yesterday's issue still exists
+    # but a fresh streak of failures has not reached the detection threshold.
+    retry = live(store, 4, "partial", retry=1, enumerated_jobs=6)
+    assert retry["sources"][0]["overall"] == "failing" and not retry["changes"]
+    assert not live(store, 4, "complete", retry=2)["changes"]

@@ -158,9 +158,11 @@ def escalations(before: dict, after: dict) -> list[str]:
     ]
 
 
-def _change(old: _State, state: _State) -> dict | None:
-    if worse := escalations(old.issues, state.issues):
-        kind = "worsened" if old.detected else "new"
+def _change(old: _State, state: _State, *, covered=()) -> dict | None:
+    # Filter earlier notices before selecting the most severe new problem.
+    worse = [code for code in escalations(old.issues, state.issues) if code not in covered]
+    if worse:
+        kind = "worsened" if old.detected or covered else "new"
         # A long-standing failure can still dominate the overall severity.
         # Name the dimension that actually changed in this attempt.
         code = max(worse, key=lambda value: value in _FAILING)
@@ -225,14 +227,16 @@ def _history(
                     comparable.clear()
                 last = check
                 state = _advance(previous, check, extra)
+                if ledger is not None:
+                    comparable.append(state)
+                    continue
                 change = _change(previous, state)
-                comparable.append(state)
                 if change:
                     # Only the first equivalent attempt owns a material transition.
                     key = (change["kind"], change["overall"], change["action_code"])
                     change = first_trigger.setdefault(key, change)
             if ledger is not None:
-                change = ledger.observe(previous, comparable, change)
+                change = ledger.observe(previous, comparable)
             states[subscription] = state
             if day >= since:
                 counts["checks"] += 1

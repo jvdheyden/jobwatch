@@ -139,32 +139,56 @@ def _opening_attempts(attempts):
     return chain
 
 
-def _opening_notice(previous, attempts, control):
-    """Reconstruct which changes the user could see before and after a choice."""
+def _day_notice(previous, attempts, record):
+    """Select at most one notice per attempt, always against the previous date.
+
+    Reconstruct eligibility in attempt order. Only the last check determines
+    today's health, but earlier attempts still own their notices.
+    """
+    control = record["control"]
+    muted = record.get("status") if record.get("status") in _MUTED else None
     seen = set()
-    before = previous
-    muted = None
     for state in attempts:
         change = None
-        if control and state.evidence["run_id"] == control["after_run_id"]:
-            # A choice applies to the actual set of issues visible on that attempt.
+        day = state.evidence["date"]
+        if control and (day, state.evidence["run_id"]) == (control["after"], control["after_run_id"]):
+            # A choice applies to exactly the issues visible when it was made.
             muted = {"acknowledge": "acknowledged", "snooze": "snoozed"}.get(control["action"])
             seen = set(state.issues.values())
-            before = state
             continue
-        if muted == "snoozed" and not control["issues"].keys().isdisjoint(state.issues):
+
+        if not state.detected:
+            # Even a muted incident can resolve. A correction can still undo
+            # this check, so retain the user's choice until the end of the day.
+            if "recovered" not in seen:
+                change = evaluation._change(previous, state)
+                seen.add("recovered")
             continue
-        if muted == "acknowledged" and not evaluation.escalations(control["issues"], state.issues):
-            continue
-        # A retry may add a new issue, change the failure reason, or merely
-        # correct an earlier result. Muted changes never consume a notice.
-        muted = None
-        change = evaluation._change(before, state) or evaluation._change(previous, state)
-        if change and change["action_code"] in seen:
-            change = None
+
+        if muted == "snoozed":
+            # On the opening date a correction may replace all snoozed issues.
+            if not previous.detected and control["issues"].keys().isdisjoint(state.issues):
+                muted = None
+            elif day >= control["until"] and (code := _adverse_code(state)):
+                muted = None
+                change = evaluation._event(state, "reminder", code, state.started, state.detected)
+                seen.update(state.issues.values())
+                continue
+            else:
+                continue
+
+        if muted == "acknowledged" and day == control["after"]:
+            # A changed symptom of the same severity cannot rearm an acknowledgment.
+            worse = evaluation.escalations(control["issues"], state.issues)
+            seen.update(code for code in state.issues.values() if code not in worse)
+
+        change = evaluation._change(previous, state, covered=seen)
+        if change:
+            muted = None
         seen.update(state.issues.values())
-        before = state
-    return muted or _status(attempts[-1]), change
+
+    status = _status(state)
+    return (muted if muted and state.detected else status), change
 
 
 class Ledger:
@@ -180,7 +204,7 @@ class Ledger:
     def ended(self, evidence):
         return (evidence["subscription_id"], evidence["date"], evidence["run_id"]) in self.boundaries
 
-    def observe(self, previous, attempts, change):
+    def observe(self, previous, attempts):
         """Apply controls after retries have been reconciled, before exact-run filtering."""
         state = attempts[-1]
         evidence = state.evidence
@@ -202,30 +226,8 @@ class Ledger:
         else:
             record = self.latest[sid]
 
-        old_status = record.get("status")
+        status, change = _day_notice(previous, attempts, record)
         control = record["control"]
-        status = _status(state)
-        if not previous.detected:
-            status, change = _opening_notice(previous, attempts, control)
-        elif control and status != "resolved":
-            if day == control["after"]:
-                if control["action"] == "snooze":
-                    status = "snoozed"
-                elif not evaluation.escalations(control["issues"], state.issues):
-                    change = None
-                    if control["action"] == "acknowledge":
-                        status = "acknowledged"
-            elif old_status == "acknowledged" and not change:
-                status = "acknowledged"
-            elif old_status == "snoozed":
-                # The first eligible attempt consumes the reminder. A later
-                # same-day correction can change health without rearming it.
-                first = next((s for s in attempts if _adverse_code(s)), None)
-                if day < control["until"] or first is None:
-                    status = "snoozed"
-                elif not change or not evaluation.escalations(first.issues, state.issues):
-                    change = evaluation._event(first, "reminder", _adverse_code(first), state.started, state.detected)
-
         record.update(
             status=status, snoozed_until=control["until"] if status == "snoozed" else None,
             last_checked=day, last_run_id=evidence["run_id"], checks=record["checks"] + 1,
