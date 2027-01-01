@@ -98,7 +98,8 @@ or add, and how Jobwatch could test it. This uses saved evidence. After
 reviewing the proposal, say “Apply the proposed configuration fix” to authorize
 one test and a local change if it passes. Jobwatch rechecks known postings
 even if they were confirmed earlier today. A closed vacancy or a redirect
-to a different listing cannot verify a repair. Confirm the exact official board
+to a different listing cannot verify a repair. Sites without a matching
+structured vacancy record may need manual review. Confirm the exact official board
 before switching URLs. Search terms can be added when a known job is missing.
 Narrowing the search, changing preferences and fixing provider code require
 separate decisions. A failed or inconclusive test leaves the settings intact.

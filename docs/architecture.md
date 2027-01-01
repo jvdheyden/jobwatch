@@ -804,8 +804,9 @@ the usual durable HTTP origin timings. The evaluator's bounded vacancy
 probes preserve final URL and HTTP status. Staged verification rechecks live
 canaries even when confirmed earlier that day. Both the final vacancy URL
 and structured posting URL must match the original normalized identity.
-Fresh role text at the same URL can corroborate an already current posting
-without structured data. It cannot renew stale evidence. Only an explicitly requested
+Verification needs a single matching JobPosting with role detail. A closure
+notice can contradict retained structured data. Role text alone leaves
+availability unconfirmed. Only an explicitly requested
 check can use a model reviewer. The coordinator stops the worker process group
 on timeout or cancellation. The worker produces `discovery.json`,
 `evaluation.json` and `worker.log`. The coordinator validates identities,

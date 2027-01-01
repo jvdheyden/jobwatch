@@ -267,8 +267,23 @@ def canary_id(url: str) -> str:
     return "posting_" + hashlib.sha256(identity_url(url).encode()).hexdigest()[:16]
 
 
-def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, maintenance: bool = False,
-                               confirm_present: bool = False) -> dict:
+def _closure_notice(html: str) -> bool:
+    """Some boards retain the complete JobPosting after closing applications."""
+    from discover.descriptions import description_text, normalize_for_matching, normalize_whitespace
+
+    text = normalize_whitespace(normalize_for_matching(description_text(html)))
+    return bool(re.search(
+        r"\b(?:no longer (?:available|open|accepting|taking|receiving|active|posted|being accepted)|"
+        r"(?:job|posting|position|vacancy|role|opening|applications?|application (?:window|period|deadline)) "
+        r"(?:(?:is|are|has|have|was|were|now|already|been) )*(?:closed|filled|expired|removed|unavailable|passed)|"
+        r"not accepting (?:new )?applications|applications? (?:are )?not being accepted|"
+        r"nicht mehr (?:verfugbar|aktuell|offen|ausgeschrieben)|keine bewerbungen mehr|"
+        r"(?:stelle|ausschreibung|bewerbungsfrist) (?:ist |wurde )?(?:bereits )?(?:besetzt|abgelaufen|geschlossen))\b",
+        text,
+    ))
+
+
+def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, maintenance: bool = False) -> dict:
     """Independently inspect a vacancy. Ambiguous/dynamic/error pages stay unknown."""
     from html.parser import HTMLParser
     if maintenance:
@@ -295,6 +310,9 @@ def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, m
         return result
     if status != 200:
         result['evidence_note'] = '; '.join(hints) or f'HTTP {status}; availability could not be established.'
+        return result
+    if maintenance and _closure_notice(html):
+        result['evidence_note'] = 'The vacancy page contains a possible closure notice.'
         return result
 
     class JsonLD(HTMLParser):
@@ -333,12 +351,8 @@ def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, m
             visit(json.loads(block))
         except (ValueError, RecursionError):
             continue
-    if confirm_present and not postings:
-        # A current, independently observed posting can be corroborated by
-        # fresh role text at its exact URL. Never renew stale evidence this way.
-        from discover.descriptions import description_status
-        if description_status(html) == "usable":
-            result.update(availability='live', evidence_note='Current vacancy still serves role text at its URL.')
+    if maintenance and len(postings) != 1:
+        result['evidence_note'] = 'Expected one unambiguous structured vacancy at this URL.'
         return result
     for posting in postings:
         raw_id = posting.get('identifier', '')
@@ -361,6 +375,15 @@ def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, m
                 return result
         if not posting.get('title') or not posting.get('description'):
             continue
+        if maintenance:
+            if not isinstance(posting["title"], str) or not isinstance(posting["description"], str):
+                result['evidence_note'] = 'Malformed vacancy details.'
+                return result
+            title = " ".join(posting['title'].casefold().split())
+            expected = " ".join(canary.get('title', '').casefold().split())
+            if not title or not posting["description"].strip() or (expected and title != expected) or _closure_notice(posting['description']):
+                result['evidence_note'] = 'The structured vacancy conflicts with the expected open posting.'
+                return result
         result.update(availability='live', evidence_note='Matching official JobPosting has title and role detail; no expired validity date.',
                       expires_on=(date.fromisoformat(today) + timedelta(days=14)).isoformat())
         return result
@@ -402,8 +425,7 @@ def effective_canaries(canaries: list[dict], candidates: list[dict], *, today: s
         needs_check = current.get('availability') != 'live' or stale or (not present and current.get('checked_on') != today)
         confirm = verify_present and present and current.get("availability") == "live" and current.get("scope") == "in_scope"
         if confirm or (needs_check and not reviewed_today):
-            observation = check_posting_availability(current, today=today, timeout=timeout, maintenance=maintenance,
-                                                     confirm_present=confirm and not stale)
+            observation = check_posting_availability(current, today=today, timeout=timeout, maintenance=maintenance)
             current.update(observation)
             current['prior_evidence'] = dict(record)
         resolved.append(current)

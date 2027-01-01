@@ -1109,7 +1109,8 @@ def _history(parent: Path, inputs: dict) -> list[dict]:
 
 def _new_run(parent: Path, inputs: dict, args: argparse.Namespace) -> tuple[Path, dict]:
     directory = parent / uuid4().hex
-    directory.mkdir(mode=0o700, parents=True)
+    pending = parent / f".{directory.name}.pending"
+    pending.mkdir(mode=0o700, parents=True)
     summary = {
         "schema_version": 1, "run_id": directory.name, "action": args.maintenance,
         "track": args.track, "source_id": inputs["source"]["id"], "source": inputs["source"]["name"],
@@ -1117,9 +1118,10 @@ def _new_run(parent: Path, inputs: dict, args: argparse.Namespace) -> tuple[Path
         "scope": _scope(inputs), "terms": inputs["terms"], "reviewer": args.reviewer,
         "from_check": args.from_check,
     }
-    write_json_atomic(directory / "request.json", summary)
+    write_json_atomic(pending / "request.json", summary)
     summary["status"] = "running"
-    write_json_atomic(directory / "summary.json", summary)
+    write_json_atomic(pending / "summary.json", summary)
+    pending.rename(directory)
     return directory, summary
 
 

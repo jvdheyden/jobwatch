@@ -36,7 +36,11 @@ class Site:
         self.requests = []
         self.listing = LISTING + NOISE
         self.on_request = lambda path: None
-        self.responses = {}
+        vacancy = json.dumps({"@type": "JobPosting", "title": "Privacy Engineer", "description": DETAIL,
+                              "url": url + "/jobs/2", "validThrough": "2026-03-01"})
+        self.responses = {
+            "/jobs/2": (200, DETAIL + f'<script type="application/ld+json">{vacancy}</script>', {}),
+        }
         self.config = self.folder / "sources.json"
         self.state = self.folder / "source_state.json"
         self.rules = self.folder / "match_rules.json"
@@ -609,3 +613,58 @@ def test_damaged_summary_is_scoped_and_never_restores_previous_approval(site):
     site.run("apply-config", check=first, code=1)
     assert site.run("history")["attempts"][0]["status"] == "unavailable"
     assert read(site.config)["sources"][0] == site.source
+
+
+@pytest.mark.parametrize("message, structured", [
+    ("This job is no longer available.", False),
+    ("Applications are closed.", False),
+    ("", False),
+    ("This position has been filled.", True),
+    ("We are no longer accepting applications for this position.", True),
+    ("Wir nehmen keine Bewerbungen mehr an.", True),
+])
+def test_role_text_cannot_establish_an_open_vacancy(site, message, structured):
+    check = site.run("check")
+    page = f"<h1>Privacy Engineer</h1><p>{message}</p><section>{DETAIL}</section>"
+    if structured:
+        page += '<script type="application/ld+json">' + json.dumps({
+            "@type": "JobPosting", "title": "Privacy Engineer", "description": DETAIL,
+            "url": site.url + "/jobs/2", "validThrough": "2026-03-01",
+        }) + "</script>"
+    site.responses["/jobs/2"] = (200, page, {})
+    attempt = site.run("apply-config", check=check, code=1)
+    assert attempt["status"] == "failed"
+    assert read(site.config)["sources"][0] == site.source
+
+
+@pytest.mark.parametrize("title, deadline", [
+    ("Privacy Engineer", "2026-02-01"),
+    ("Other Engineer", "2026-04-01"),
+])
+def test_staged_vacancy_must_be_current_and_match_the_known_job(site, title, deadline):
+    check = site.run("check")
+    markup = json.dumps({"@type": "JobPosting", "title": title, "description": DETAIL,
+                         "validThrough": deadline, "url": site.url + "/jobs/2"})
+    site.responses["/jobs/2"] = (200, DETAIL + f'<script type="application/ld+json">{markup}</script>', {})
+    assert site.run("apply-config", check=check, code=1)["status"] == "failed"
+    assert read(site.config)["sources"][0] == site.source
+
+
+def test_incomplete_run_initialization_never_masks_future_checks(site, monkeypatch):
+    import source_integration
+
+    replace = Path.replace
+
+    def fail_before_request(self, path):
+        if path.name == "request.json":
+            raise OSError("disk full")
+        return replace(self, path)
+
+    with monkeypatch.context() as context:
+        context.setattr(Path, "replace", fail_before_request)
+        context.setattr(sys, "argv", site.command("check")[1:])
+        assert source_integration.main() == 1
+        assert not site.requests
+    assert site.run("history")["attempts"] == []
+    check = site.run("check")
+    assert site.run("history")["attempts"][0]["run_id"] == check["run_id"]
