@@ -932,30 +932,179 @@ def run_coder(
         env["GEMINI_SANDBOX"] = env.get("JOB_AGENT_GEMINI_SANDBOX") or env.get("GEMINI_SANDBOX") or "false"
     policy = resolve_model_policy(provider, "coder", env=env)
     command = build_coder_command(policy, WORK_ROOT, coder_bin, last_message_path)
-    stdout_log_path.parent.mkdir(parents=True, exist_ok=True)
-    stderr_log_path.parent.mkdir(parents=True, exist_ok=True)
-    stdout_handle = stdout_log_path.open("w", encoding="utf-8")
-    stderr_handle = stderr_log_path.open("w", encoding="utf-8")
-    try:
-        print(policy.describe(), file=sys.stderr)
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=stdout_handle,
-            stderr=stderr_handle,
-            text=True,
-            cwd=WORK_ROOT,
-            env=env,
-        )
-    except Exception:
-        stdout_handle.close()
-        stderr_handle.close()
-        raise
+    print(policy.describe(), file=sys.stderr)
+    return _launch_coder(command, prompt, WORK_ROOT, env, stdout_log_path, stderr_log_path)
 
-    assert process.stdin is not None
-    process.stdin.write(prompt)
-    process.stdin.close()
+
+def _launch_coder(command, prompt, cwd, env, stdout, stderr, *, isolated=False):
+    stdout.parent.mkdir(parents=True, exist_ok=True)
+    with stdout.open("w") as out, stderr.open("w") as err:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=err,
+                                   text=True, cwd=cwd, env=env, start_new_session=isolated)
+    try:
+        with process.stdin:
+            process.stdin.write(prompt)
+    except BaseException:
+        process.kill()
+        process.wait()
+        raise
     return process
+
+
+class CodingLoop:
+    """Shared bounded launch, watchdog, handoff and failure lifecycle.
+
+    Callers own ticket authorization and rediscovery. Only legacy workspace
+    integrations can continue on evidence of progress after a timeout.
+    """
+
+    def __init__(self, limit=2, timeout=600, idle=90, *, isolated=False):
+        self.limit, self.timeout, self.idle = limit, timeout, idle
+        self.isolated = isolated
+        self.used = 0
+        self.postmortem = None
+
+    @property
+    def exhausted(self):
+        return self.used >= self.limit
+
+    def run(self, launch, record, logs, progress):
+        if self.exhausted:
+            raise ValueError("Coding attempt limit reached.")
+        record.update(coding_invoked=True, coding_started_at=generated_at(),
+                      coding_idle_timeout_seconds=self.idle)
+        process = launch()
+        self.used += 1
+        try:
+            self._monitor(process, record, *logs, progress)
+        except BaseException:
+            if not self.isolated:
+                process.kill()
+                process.wait()
+            raise
+        finally:
+            if self.isolated:
+                _stop_group(process)
+
+    def _monitor(self, process, attempt_record, stdout_log_path, stderr_log_path, last_message_path, progress):
+        attempt_record["coding_pid"] = process.pid
+        start_time = time.monotonic()
+        last_activity_time = start_time
+        stdout_offset = 0
+        stderr_offset = 0
+        last_message_mtime: float | None = None
+        completed_returncode: int | None = None
+        while True:
+            stdout_offset, stderr_offset, last_message_mtime, activity = update_attempt_from_logs(
+                attempt_record,
+                stdout_log_path,
+                stderr_log_path,
+                last_message_path,
+                stdout_offset,
+                stderr_offset,
+                last_message_mtime,
+            )
+            if activity:
+                last_activity_time = time.monotonic()
+
+            returncode = process.poll()
+            idle_seconds = int(time.monotonic() - last_activity_time)
+            attempt_record["coding_idle_seconds"] = idle_seconds
+            elapsed_seconds = int(time.monotonic() - start_time)
+            attempt_record["coding_elapsed_seconds"] = elapsed_seconds
+            progress()
+
+            if returncode is not None:
+                completed_returncode = returncode
+                break
+            if elapsed_seconds >= self.timeout or idle_seconds >= self.idle:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+                if elapsed_seconds >= self.timeout:
+                    attempt_record["coding_error"] = f"integration run timed out after {self.timeout}s"
+                else:
+                    attempt_record["coding_error"] = f"integration run went idle after {self.idle}s without new output"
+                    attempt_record["coding_last_event_type"] = "idle_timeout"
+                completed_returncode = process.returncode
+                break
+            time.sleep(0.1 if self.isolated else POLL_INTERVAL_SECONDS)
+
+        stdout_offset, stderr_offset, last_message_mtime, _ = update_attempt_from_logs(
+            attempt_record,
+            stdout_log_path,
+            stderr_log_path,
+            last_message_path,
+            stdout_offset,
+            stderr_offset,
+            last_message_mtime,
+        )
+        capture_last_message_from_stdout(stdout_log_path, last_message_path)
+        if last_message_path.exists():
+            attempt_record["coding_last_message_excerpt"] = truncate_text(last_message_path.read_text(errors="replace"), 400)
+        attempt_record["coding_exit_code"] = completed_returncode
+
+        structured_handoff = extract_structured_handoff(stdout_log_path, last_message_path)
+        runtime_error_signatures = extract_runtime_error_signatures(attempt_record)
+        if structured_handoff is not None:
+            attempt_record["coding_handoff"] = structured_handoff
+        attempt_record["runtime_error_signatures"] = runtime_error_signatures
+
+        if completed_returncode not in (None, 0) and "coding_error" not in attempt_record:
+            attempt_record["coding_error"] = f"integration run exited with code {completed_returncode}"
+        if structured_handoff is not None:
+            attempt_record["coding_error"] = structured_handoff.get("reason") or "integration child exited with structured handoff for the next attempt"
+
+    @staticmethod
+    def complete(attempt_record, ready_signals=None):
+        completed_returncode = attempt_record["coding_exit_code"]
+        structured_handoff = attempt_record.get("coding_handoff")
+        attempt_blocked = "coding_error" in attempt_record
+        ready_for_rediscovery = attempt_blocked and ready_signals and ready_signals["ready_for_rediscovery"] and structured_handoff is None
+
+        if ready_for_rediscovery:
+            attempt_record["coding_completion_state"] = (
+                "ready_for_rediscovery_idle" if "idle" in str(attempt_record.get("coding_error", "")) else "ready_for_rediscovery_timeout"
+            )
+            attempt_record["coding_completion_reason"] = attempt_record.get("coding_error", "")
+            attempt_record["coding_success_signals"] = ready_signals
+            attempt_record.pop("coding_error", None)
+            attempt_blocked = False
+        elif structured_handoff is not None:
+            attempt_record["coding_completion_state"] = "blocked_handoff"
+        elif attempt_blocked and ("idle" in attempt_record["coding_error"] or "timed out" in attempt_record["coding_error"]):
+            attempt_record["coding_completion_state"] = (
+                "blocked_idle_no_progress" if "idle" in str(attempt_record.get("coding_error", "")) else "blocked_timeout_no_progress"
+            )
+        elif completed_returncode not in (None, 0):
+            attempt_record["coding_completion_state"] = "blocked_nonzero_exit"
+        else:
+            attempt_record["coding_completion_state"] = "completed"
+
+        return not attempt_blocked
+
+    def failure(self, track, source, today, ticket, record, path):
+        self.postmortem = build_coding_postmortem(
+            track=track, source=source, today=today, attempt_number=self.used,
+            integration_ticket=ticket, attempt_record=record,
+            files_touched=record.get("files_touched", []),
+            tests_touched_or_run=record.get("tests_touched_or_run", []),
+            runtime_error_signatures=record.get("runtime_error_signatures", []),
+        )
+        write_postmortem(path, self.postmortem)
+        record["coding_postmortem_path"] = str(path)
+        record["coding_postmortem_summary"] = self.postmortem["blocked_reason"]
+
+
+def _stop_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
 
 
 def reviewer_description_targets(
@@ -1141,10 +1290,7 @@ def _run_worker(command, directory, budget):
             stdout, _ = worker.communicate(timeout=budget)
             return worker.returncode, stdout
         finally:
-            try:
-                os.killpg(worker.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            _stop_group(worker)
             signal.signal(signal.SIGTERM, previous)
 
 
@@ -1429,14 +1575,13 @@ def main() -> int:
         return 2
 
     attempts: list[dict[str, Any]] = []
-    integration_attempts = 0
+    loop = CodingLoop(args.max_attempts, args.integration_timeout_seconds, args.idle_timeout_seconds)
     final_status = "running"
     final_eval: dict[str, Any] | None = None
     phase = "starting"
     active_artifact_path = artifact_path
     checking_detail_repair = False
     description_targets: dict[tuple[str, str], dict[str, str]] = {}
-    prior_postmortem: dict[str, Any] | None = None
 
     write_summary(
         summary_output,
@@ -1449,7 +1594,7 @@ def main() -> int:
         canary_title=args.canary_title,
         canary_url=args.canary_url,
         max_attempts=args.max_attempts,
-        integration_attempts=integration_attempts,
+        integration_attempts=loop.used,
         attempts=attempts,
         final_status="running",
         final_eval=final_eval,
@@ -1521,7 +1666,7 @@ def main() -> int:
             attempt_record["error"] = f"unexpected eval final_status: {status}"
             attempts.append(attempt_record)
             break
-        if integration_attempts >= args.max_attempts:
+        if loop.exhausted:
             final_status = "retry_limit"
             attempts.append(attempt_record)
             break
@@ -1592,7 +1737,7 @@ def main() -> int:
             attempts.append(attempt_record)
             break
 
-        attempt_number = integration_attempts + 1
+        attempt_number = loop.used + 1
         stdout_log_path = default_coder_stdout_log_path(args.track, args.source, args.today, attempt_number)
         stderr_log_path = default_coder_stderr_log_path(args.track, args.source, args.today, attempt_number)
         last_message_path = default_coder_last_message_path(args.track, args.source, args.today, attempt_number)
@@ -1601,14 +1746,12 @@ def main() -> int:
         attempt_record["coding_stdout_log"] = str(stdout_log_path)
         attempt_record["coding_stderr_log"] = str(stderr_log_path)
         attempt_record["coding_last_message_path"] = str(last_message_path)
-        attempt_record["coding_started_at"] = generated_at()
         attempt_record["coding_last_event_type"] = "launched"
         attempt_record["coding_last_event_excerpt"] = "integration child launched"
-        attempt_record["coding_idle_timeout_seconds"] = args.idle_timeout_seconds
         pre_coder_snapshot = snapshot_workspace_files(WORK_ROOT)
+        phase = "integrating"
 
-        try:
-            phase = "integrating"
+        def progress():
             write_summary(
                 summary_output,
                 track=args.track,
@@ -1620,13 +1763,16 @@ def main() -> int:
                 canary_title=args.canary_title,
                 canary_url=args.canary_url,
                 max_attempts=args.max_attempts,
-                integration_attempts=integration_attempts,
+                integration_attempts=loop.used,
                 attempts=attempts + [attempt_record],
                 final_status="running",
                 final_eval=final_eval,
                 phase=phase,
             )
-            process = run_coder(
+
+        try:
+            progress()
+            loop.run(lambda: run_coder(
                 provider=coder_provider,
                 coder_bin=coder_bin,
                 track=args.track,
@@ -1638,111 +1784,22 @@ def main() -> int:
                 integration_ticket=integration_ticket,
                 canary_title=args.canary_title,
                 canary_url=args.canary_url,
-                prior_postmortem=prior_postmortem,
+                prior_postmortem=loop.postmortem,
                 timeout_seconds=args.integration_timeout_seconds,
                 stdout_log_path=stdout_log_path,
                 stderr_log_path=stderr_log_path,
                 last_message_path=last_message_path,
                 queued_provider=queued_provider,
-            )
+            ), attempt_record, (stdout_log_path, stderr_log_path, last_message_path), progress)
         except Exception as exc:
             final_status = "blocked"
             attempt_record["coding_error"] = f"failed to launch coding integration run: {exc}"
             attempts.append(attempt_record)
             break
 
-        attempt_record["coding_pid"] = process.pid
-        start_time = time.monotonic()
-        last_activity_time = start_time
-        stdout_offset = 0
-        stderr_offset = 0
-        last_message_mtime: float | None = None
-        completed_returncode: int | None = None
-        attempt_blocked = False
-        while True:
-            stdout_offset, stderr_offset, last_message_mtime, activity = update_attempt_from_logs(
-                attempt_record,
-                stdout_log_path,
-                stderr_log_path,
-                last_message_path,
-                stdout_offset,
-                stderr_offset,
-                last_message_mtime,
-            )
-            if activity:
-                last_activity_time = time.monotonic()
-
-            returncode = process.poll()
-            idle_seconds = int(time.monotonic() - last_activity_time)
-            attempt_record["coding_idle_seconds"] = idle_seconds
-            elapsed_seconds = int(time.monotonic() - start_time)
-            attempt_record["coding_elapsed_seconds"] = elapsed_seconds
-            write_summary(
-                summary_output,
-                track=args.track,
-                source=args.source,
-                today=args.today,
-                artifact_path=artifact_path,
-                active_artifact_path=active_artifact_path,
-                eval_output=eval_output,
-                canary_title=args.canary_title,
-                canary_url=args.canary_url,
-                max_attempts=args.max_attempts,
-                integration_attempts=integration_attempts,
-                attempts=attempts + [attempt_record],
-                final_status="running",
-                final_eval=final_eval,
-                phase=phase,
-            )
-
-            if returncode is not None:
-                completed_returncode = returncode
-                break
-            if elapsed_seconds >= args.integration_timeout_seconds:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
-                attempt_blocked = True
-                attempt_record["coding_error"] = f"integration run timed out after {args.integration_timeout_seconds}s"
-                completed_returncode = process.returncode
-                break
-            if idle_seconds >= args.idle_timeout_seconds:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
-                attempt_blocked = True
-                attempt_record["coding_error"] = f"integration run went idle after {args.idle_timeout_seconds}s without new output"
-                completed_returncode = process.returncode
-                attempt_record["coding_last_event_type"] = "idle_timeout"
-                break
-            time.sleep(POLL_INTERVAL_SECONDS)
-
-        integration_attempts += 1
-        stdout_offset, stderr_offset, last_message_mtime, _ = update_attempt_from_logs(
-            attempt_record,
-            stdout_log_path,
-            stderr_log_path,
-            last_message_path,
-            stdout_offset,
-            stderr_offset,
-            last_message_mtime,
-        )
-        capture_last_message_from_stdout(stdout_log_path, last_message_path)
-        if last_message_path.exists():
-            attempt_record["coding_last_message_excerpt"] = truncate_text(last_message_path.read_text(errors="replace"), 400)
-        attempt_record["coding_exit_code"] = completed_returncode
         attempts.append(attempt_record)
-
         files_touched = detect_files_touched(pre_coder_snapshot, snapshot_workspace_files(WORK_ROOT))
         tests_touched_or_run = extract_tests_touched_or_run(stdout_log_path, files_touched)
-        structured_handoff = extract_structured_handoff(stdout_log_path, last_message_path)
-        runtime_error_signatures = extract_runtime_error_signatures(attempt_record)
         ready_signals = detect_ready_for_rediscovery_signals(
             stdout_log_path=stdout_log_path,
             files_touched=files_touched,
@@ -1753,56 +1810,10 @@ def main() -> int:
         )
         attempt_record["files_touched"] = files_touched
         attempt_record["tests_touched_or_run"] = tests_touched_or_run
-        if structured_handoff is not None:
-            attempt_record["coding_handoff"] = structured_handoff
-        attempt_record["runtime_error_signatures"] = runtime_error_signatures
-
-        if completed_returncode not in (None, 0) and "coding_error" not in attempt_record:
-            attempt_record["coding_error"] = f"integration run exited with code {completed_returncode}"
-            attempt_blocked = True
-        if structured_handoff is not None:
-            attempt_record["coding_error"] = structured_handoff.get("reason") or "integration child exited with structured handoff for the next attempt"
-            attempt_blocked = True
-
-        ready_for_rediscovery = attempt_blocked and ready_signals["ready_for_rediscovery"] and structured_handoff is None
-
-        if ready_for_rediscovery:
-            attempt_record["coding_completion_state"] = (
-                "ready_for_rediscovery_idle" if "idle" in str(attempt_record.get("coding_error", "")) else "ready_for_rediscovery_timeout"
-            )
-            attempt_record["coding_completion_reason"] = attempt_record.get("coding_error", "")
-            attempt_record["coding_success_signals"] = ready_signals
-            attempt_record.pop("coding_error", None)
-            attempt_blocked = False
-        elif structured_handoff is not None:
-            attempt_record["coding_completion_state"] = "blocked_handoff"
-        elif attempt_blocked:
-            attempt_record["coding_completion_state"] = (
-                "blocked_idle_no_progress" if "idle" in str(attempt_record.get("coding_error", "")) else "blocked_timeout_no_progress"
-            )
-        elif completed_returncode not in (None, 0):
-            attempt_record["coding_completion_state"] = "blocked_nonzero_exit"
-        else:
-            attempt_record["coding_completion_state"] = "completed"
-
-        if not ready_for_rediscovery and (attempt_blocked or completed_returncode not in (None, 0)):
+        if not loop.complete(attempt_record, ready_signals):
             postmortem_path = default_postmortem_path(args.track, args.source, args.today, attempt_number)
-            postmortem = build_coding_postmortem(
-                track=args.track,
-                source=args.source,
-                today=args.today,
-                attempt_number=attempt_number,
-                integration_ticket=integration_ticket,
-                attempt_record=attempt_record,
-                files_touched=files_touched,
-                tests_touched_or_run=tests_touched_or_run,
-                runtime_error_signatures=runtime_error_signatures,
-            )
-            write_postmortem(postmortem_path, postmortem)
-            attempt_record["coding_postmortem_path"] = str(postmortem_path)
-            attempt_record["coding_postmortem_summary"] = postmortem["blocked_reason"]
-            prior_postmortem = postmortem
-            if integration_attempts >= args.max_attempts:
+            loop.failure(args.track, args.source, args.today, integration_ticket, attempt_record, postmortem_path)
+            if loop.exhausted:
                 final_status = "blocked"
                 break
             continue
@@ -1824,25 +1835,11 @@ def main() -> int:
         if rediscovery.returncode != 0:
             attempt_record["error"] = "rediscovery failed after coding source integration"
             files_touched = detect_files_touched(pre_coder_snapshot, snapshot_workspace_files(WORK_ROOT))
-            tests_touched_or_run = extract_tests_touched_or_run(stdout_log_path, files_touched)
-            runtime_error_signatures = extract_runtime_error_signatures(attempt_record)
+            attempt_record["files_touched"] = files_touched
+            attempt_record["tests_touched_or_run"] = extract_tests_touched_or_run(stdout_log_path, files_touched)
             postmortem_path = default_postmortem_path(args.track, args.source, args.today, attempt_number)
-            postmortem = build_coding_postmortem(
-                track=args.track,
-                source=args.source,
-                today=args.today,
-                attempt_number=attempt_number,
-                integration_ticket=integration_ticket,
-                attempt_record=attempt_record,
-                files_touched=files_touched,
-                tests_touched_or_run=tests_touched_or_run,
-                runtime_error_signatures=runtime_error_signatures,
-            )
-            write_postmortem(postmortem_path, postmortem)
-            attempt_record["coding_postmortem_path"] = str(postmortem_path)
-            attempt_record["coding_postmortem_summary"] = postmortem["blocked_reason"]
-            prior_postmortem = postmortem
-            if integration_attempts >= args.max_attempts:
+            loop.failure(args.track, args.source, args.today, integration_ticket, attempt_record, postmortem_path)
+            if loop.exhausted:
                 final_status = "blocked"
                 break
             continue
@@ -1860,7 +1857,7 @@ def main() -> int:
         canary_title=args.canary_title,
         canary_url=args.canary_url,
         max_attempts=args.max_attempts,
-        integration_attempts=integration_attempts,
+        integration_attempts=loop.used,
         attempts=attempts,
         final_status=final_status,
         final_eval=final_eval,
