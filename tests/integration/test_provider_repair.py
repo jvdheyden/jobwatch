@@ -436,3 +436,48 @@ def test_verified_role_preserves_original_characters(board, case):
     assert city.casefold() in target["expected"]
     result = board.run("repair-provider", *authorize(check, "activate"), code=int(case == "changed"))
     assert (result["patch_state"] == "active") == (case != "changed")
+
+
+@pytest.mark.parametrize("with_feed_id", [False, True])
+def test_refresh_during_initial_check_keeps_independent_id(board, with_feed_id):
+    board.jobs[0]["description"] = DETAIL
+    state = read(board.state)
+    state["sources"]["board"]["integration"]["canaries"][0]["checked_on"] = "2026-02-03"
+    write_json_atomic(board.state, state)
+    board.responses["/jobs/2"] = vacancy(board, 2, "Privacy Engineer", "100")
+    check = board.run("check")
+    assert check["diagnosis"]["provider_plan"]["posting_ids"][board.url + "/jobs/2"] == "100"
+    if with_feed_id:
+        board.jobs[1]["id"] = "200"
+    board.responses["/jobs/2"] = vacancy(board, 2, "Privacy Engineer", "200")
+    result = board.run("repair-provider", *authorize(check, "activate"), code=1)
+    assert result["attempts"] == [] and not board.calls.exists()
+    assert board.provider.read_bytes() == board.original
+
+
+@pytest.mark.parametrize("case", ["only_requirements", "changed_page", "full"])
+def test_verify_the_same_duty_the_evaluator_identified(board, case):
+    duty = "What you’ll do: Build software for 東京."
+    qualifications = "Requirements: Experience in Python."
+    text = duty + " " + qualifications
+    board.jobs[1]["title"] = "Privacy Engineer"
+    board.jobs[0]["jobDescription"] = qualifications if case == "only_requirements" else text
+
+    def serve(body):
+        data = {"@type": "JobPosting", "title": "Systems Engineer", "description": body,
+                "url": board.url + "/jobs/1"}
+        board.responses["/jobs/1"] = (200, body + f'<script type="application/ld+json">{json.dumps(data)}</script>', {})
+
+    serve(text)
+    check = board.run("check")
+    assert board.requests.count("/jobs/1") == 1
+    if case == "only_requirements":
+        assert "provider_approvals" not in check and not board.calls.exists()
+        return
+    target, = check["diagnosis"]["provider_plan"]["targets"]
+    assert "build software for 東京" in target["expected"]
+    if case == "changed_page":
+        serve(qualifications)
+    result = board.run("repair-provider", *authorize(check, "activate"), code=int(case != "full"))
+    assert board.calls.exists() == (case == "full")
+    assert (result["patch_state"] == "active") == (case == "full")

@@ -894,11 +894,14 @@ independent canaries. The vacancy probe requires one current structured
 JobPosting with matching URL, title and omitted role text. The check, fresh
 reproduction and patched verification all use the same paced probe.
 Each attempt inherits the posting IDs learned for each vacancy URL in the
-original check and all later samples. A missing ID cannot erase a known ID.
+original check (including a refresh of an older canary) and all later
+samples. A missing ID cannot erase a known ID.
 The feed, registered provider, canaries and structured vacancy must agree
-where IDs are available. The omission classifier can use folded text, but
-verification compares the original visible Unicode role excerpt against the
-structured posting, feed and recovered body.
+where IDs are available. For a missing description, the evaluator and
+structured vacancy check inspect the same paced response. Verification
+maps the exact section selected by the classifier back to the original
+Unicode text and compares it with the structured posting, feed and
+recovered body. An ambiguous section stops the repair.
 Both frozen and fresh samples must retain the previous usable role text.
 Each attempt records outstanding targets separately, including when its
 overall sample is inconclusive. An unresolved list of `null` means a new

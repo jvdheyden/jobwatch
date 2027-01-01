@@ -7,6 +7,7 @@ import pytest
 
 import provider_repair
 import repair_model
+from discover.descriptions import original_role_excerpt
 
 
 class Connection:
@@ -68,3 +69,11 @@ def test_interrupted_activation_never_leaves_partial_source(tmp_path, monkeypatc
     assert path.read_bytes() == (b"old" if interrupt == "before" else b"new")
     assert path.stat().st_mode & 0o777 == 0o640
     assert [p for p in tmp_path.iterdir() if p.is_file()] == [path]
+
+
+@pytest.mark.parametrize("heading", ["What you’ll do", "Responsibilities", "Ihre Aufgaben"])
+def test_official_excerpt_includes_characters_lost_by_classifier_folding(heading):
+    duty = f"{heading}: Build software for München and 東京"
+    page = f"Über uns. {duty}. Requirements: Experience in Python."
+    assert original_role_excerpt(page) == duty
+    assert not original_role_excerpt(page + " " + page)

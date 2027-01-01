@@ -126,6 +126,39 @@ def role_excerpt(text: str) -> str:
     return ""
 
 
+def original_role_excerpt(text: str) -> str:
+    """Recover the classifier's exact section before folding it for matching.
+
+    A second heading search on the original text may select a different
+    section. Map the boundaries of the unique folded match back instead.
+    Include characters omitted by folding just before the next heading.
+    """
+    folded = normalize_for_matching(text)
+    excerpt = role_excerpt(folded)
+    if not excerpt or folded.count(excerpt) != 1:
+        return ""
+    start = folded.index(excerpt)
+    end = start + len(excerpt)
+    if text.isascii():
+        return text[start:end]
+    offset = 0
+    left, right = None, len(text)
+    for index, character in enumerate(text):
+        width = len(normalize_for_matching(character))
+        if not width:
+            continue
+        if offset == start:
+            left = index
+        if offset >= end:
+            right = index
+            break
+        offset += width
+    if left is None:
+        return ""
+    original = text[left:right]
+    return original if normalize_for_matching(original) == excerpt else ""
+
+
 def description_status(value: Any) -> str:
     text = normalize_for_matching(description_text(value))
     if text in {"", "unknown", "n/a", "none"} or NO_BODY_RE.match(text) or is_bundeswehr_loading_shell(text):

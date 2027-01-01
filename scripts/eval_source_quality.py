@@ -48,7 +48,7 @@ def resolve_reviewer_bin(explicit: str | None) -> Path | None:
 
 
 def main(argv: list[str] | None = None, *, maintenance: bool = False,
-         verify_present: bool = False, verify_missing: bool = False) -> int:
+         verify_present: bool = False, verify_missing: bool = False, detail_fetcher=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--track", required=True, help="Track slug, e.g. core_crypto")
     parser.add_argument("--source", required=True, help="Source name exactly as it appears in the discovery artifact")
@@ -162,7 +162,7 @@ def main(argv: list[str] | None = None, *, maintenance: bool = False,
             minimum_candidates=args.min_candidates,
             minimum_enumerated=args.min_enumerated,
             minimum_detail_fraction=args.min_detail_fraction,
-            **({"raw_text_fetcher": http.fetch_text} if maintenance else {}),
+            **({"raw_text_fetcher": detail_fetcher or http.fetch_text} if maintenance else {}),
         )
         reviewer_needed = args.reviewer == "force" or (
             args.reviewer == "auto" and deterministic["confidence"] != "high"

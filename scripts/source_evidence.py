@@ -284,7 +284,7 @@ def _closure_notice(html: str) -> bool:
 
 
 def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, maintenance: bool = False,
-                               include_posting: bool = False) -> dict:
+                               include_posting: bool = False, page: tuple | None = None) -> dict:
     """Independently inspect a vacancy. Ambiguous/dynamic/error pages stay unknown."""
     from html.parser import HTMLParser
     if maintenance:
@@ -298,7 +298,7 @@ def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, m
     if not url:
         return result
     try:
-        html, final_url, status, hints = fetch_http(url, timeout)
+        html, final_url, status, hints = page if maintenance and page is not None else fetch_http(url, timeout)
     except (OSError, ValueError, LookupError) as exc:
         result['evidence_note'] = f'Availability check failed: {exc}'[:1000]
         return result
@@ -385,12 +385,13 @@ def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, m
             if not title or not posting["description"].strip() or (expected and title != expected) or _closure_notice(posting['description']):
                 result['evidence_note'] = 'The structured vacancy conflicts with the expected open posting.'
                 return result
-        if maintenance and include_posting:
-            from discover.descriptions import description_text, role_excerpt
-            # Keep Unicode from the actual vacancy. The evaluator's classifier
-            # folds characters to detect headings, which loses identity evidence.
-            result["posting"] = dict(candidate, description=posting["description"],
-                                     visible_role=role_excerpt(description_text(html).casefold()))
+            # A refresh during the original check can be the only observation
+            # of the vacancy ID. Keep it even for a URL-only canary.
+            result["confirmed_posting_id"] = posting_id
+            if include_posting:
+                from discover.descriptions import description_text, original_role_excerpt
+                result["posting"] = dict(candidate, description=posting["description"],
+                                         visible_role=original_role_excerpt(description_text(html)))
         result.update(availability='live', evidence_note='Matching official JobPosting has title and role detail; no expired validity date.',
                       expires_on=(date.fromisoformat(today) + timedelta(days=14)).isoformat())
         return result
@@ -434,10 +435,7 @@ def effective_canaries(canaries: list[dict], candidates: list[dict], *, today: s
         confirm = ((verify_present and present or verify_missing and not present)
                    and current.get("availability") == "live" and current.get("scope") == "in_scope")
         if confirm or (needs_check and not reviewed_today):
-            observation = check_posting_availability(current, today=today, timeout=timeout, maintenance=maintenance,
-                                                     **({"include_posting": True} if verify_missing else {}))
-            if posting := observation.pop("posting", None):
-                current["confirmed_posting_id"] = posting["posting_id"]
+            observation = check_posting_availability(current, today=today, timeout=timeout, maintenance=maintenance)
             current.update(observation)
             current['prior_evidence'] = dict(record)
         resolved.append(current)

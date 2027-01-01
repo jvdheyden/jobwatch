@@ -10,7 +10,7 @@ import time
 from urllib.parse import urlsplit
 
 from candidate_reviews import fingerprint
-from discover import runner
+from discover import http, runner
 from discover.core import SourceTermRule
 from discover.descriptions import description_status
 from discover.pacing import RequestPolicy, policy_context, request_budget
@@ -242,6 +242,17 @@ def _worker(directory: Path, runtime: Path, reviewer: str, budget: int, action: 
     if code:
         return code
     validate_discovery(directory, inputs, started)
+    # Corroborate an omission against the same response the evaluator saw.
+    # A second request can return another vacancy or a different section.
+    pages = {}
+
+    def fetch_detail(url, timeout):
+        page = http.probe_page(url, timeout)
+        body, final_url, status, _ = page
+        require(status == 200 and identity_url(final_url) == identity_url(url), "Unconfirmed vacancy page.")
+        pages[identity_url(url)] = page
+        return body
+
     token = policy_context.set(policy)
     try:
         with request_budget(10, deadline=deadline, requests=40):
@@ -249,9 +260,10 @@ def _worker(directory: Path, runtime: Path, reviewer: str, budget: int, action: 
                 [*common, "--artifact-path", artifact, "--output", str(directory / "evaluation.json"),
                  "--reviewer", reviewer], maintenance=True, verify_present=action != "check",
                  verify_missing=action == "repair-provider",
+                 detail_fetcher=fetch_detail if (directory / "feed.json").exists() else None,
             )
             if action != "apply-config":
-                provider_repair.confirm_roles(directory, inputs, action)
+                provider_repair.confirm_roles(directory, inputs, action, pages)
             return code
     finally:
         policy_context.reset(token)

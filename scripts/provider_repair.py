@@ -19,12 +19,12 @@ from unittest.mock import patch
 from candidate_reviews import file_fingerprint, fingerprint
 from discover import core, http, runner
 from discover.constants import JD_DESCRIPTION_CHAR_BUDGET
-from discover.descriptions import description_status, description_text
+from discover.descriptions import description_status, description_text, normalize_for_matching
 from discover.helpers import match_terms
 from discover.registry import load_registry
 from source_config import read_json_payload, write_json_atomic
 from source_evidence import INDEPENDENT_PROVENANCES, check_posting_availability, identity_url, matches_posting
-from source_quality import is_allowed_candidate_domain
+from source_quality import is_allowed_candidate_domain, truncate_text
 from source_repair import decide_repair
 
 
@@ -100,7 +100,7 @@ def _includes_role(value, expected):
     return bool(re.search(rf"(?<!\w){re.escape(expected)}(?!\w)", _normalize(value)))
 
 
-def confirm_roles(directory, inputs, action):
+def confirm_roles(directory, inputs, action, pages):
     """Corroborate the exact vacancy, including after the omission goes away."""
     if action == "check":
         if not (directory / "feed.json").exists():
@@ -116,8 +116,15 @@ def confirm_roles(directory, inputs, action):
     if targets:
         postings = {}
         for target in targets:
-            result = check_posting_availability(target, today=inputs["date"], maintenance=True, include_posting=True)
-            postings[identity_url(target["url"])] = result.get("posting")
+            url = identity_url(target["url"])
+            # Once the adapter recovers the field the evaluator stops fetching
+            # its page. Only then do we need a separate confirmation probe.
+            page = pages.get(url)
+            if action == "check":
+                require(page is not None, "Missing original detail response.")
+            result = check_posting_availability(target, today=inputs["date"], maintenance=True,
+                                                include_posting=True, page=page)
+            postings[url] = result.get("posting")
         write_json_atomic(directory / "roles.json", postings)
 
 
@@ -253,7 +260,10 @@ def proposal(directory, inputs, row, result, *, known_ids=None):
     for posting, sample in zip(detail["affected_postings"], detail["evidence"], strict=True):
         vacancy = official.get(identity_url(posting["url"]))
         require(vacancy, "No current structured vacancy confirms the affected role.")
-        expected = _normalize(vacancy["visible_role"])
+        observed = vacancy["visible_role"]
+        require(observed and truncate_text(normalize_for_matching(observed), 200) == sample["role_text_excerpt"],
+                "Cannot reconcile the official role with the evaluator's omitted section.")
+        expected = _normalize(observed)
         require(sample["url"] == posting["url"] and sample["role_text_source"] == "official posting"
                 and len(expected) <= JD_DESCRIPTION_CHAR_BUDGET and description_status(expected) == "usable",
                 "Need independently observed role text within the description budget for every target.")
