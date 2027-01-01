@@ -19,6 +19,7 @@ _RUN_ID = re.compile(r"[a-f0-9]{32}")
 _MARKDOWN = re.compile(r'([\\`*_{}\[\]()#!|~@])')
 _URL = re.compile(r"[a-z][a-z0-9+.-]*://|\bwww\.", re.IGNORECASE)
 _STATES = ("failing", "degraded", "recovering", "unknown", "healthy")
+_OPEN_STATUSES = ("attention_required", "monitoring", "recovering", "acknowledged", "snoozed")
 _DIMENSIONS = ("availability", "enumeration", "descriptions")
 _BOARD_SIGNALS = {"access_denied", "rate_limited"}
 _COVERAGE_COUNTS = ("total", "usable", "ambiguous", "missing")
@@ -128,6 +129,36 @@ def _advice(source: dict) -> tuple[str, str] | None:
     return ADVICE.get(code)
 
 
+def _incident(value: object, source: dict) -> dict:
+    """Keep only validated public fields from the optional open incident."""
+    if (
+        not isinstance(value, dict)
+        or not (incident_id := _match(_RUN_ID, value.get("id")))
+        or (status := value.get("status")) not in _OPEN_STATUSES
+        or not (detected := _date(value.get("detected")))
+        or not source["last_checked"] or detected > source["last_checked"]
+        or not source["persistent"] or source["stale"]
+        or source["overall"] not in ("failing", "degraded", "recovering")
+    ):
+        raise ValueError("Invalid source health incident.")
+    until = value.get("snoozed_until")
+    if status == "snoozed":
+        if not _date(until) or until <= detected:
+            raise ValueError("Invalid incident snooze date.")
+    elif until is not None:
+        raise ValueError("Unexpected incident snooze date.")
+    return {"id": incident_id, "status": status, "detected": detected, "snoozed_until": until}
+
+
+def _incident_text(incident: dict) -> str:
+    status = incident["status"].replace("_", " ").capitalize()
+    if incident["status"] == "snoozed":
+        status += f" until {incident['snoozed_until']}"
+    if incident["status"] == "resolved":
+        status += f" on {incident['resolved']}"
+    return f"**{status}** · incident `{incident['id']}` detected {incident['detected']}."
+
+
 def _source(record: object, stamp: str) -> dict:
     if not isinstance(record, dict) or not (source_id := _id(record.get("source_id"))):
         raise ValueError("Invalid source in source health assessment.")
@@ -153,6 +184,8 @@ def _source(record: object, stamp: str) -> dict:
     for field in ("last_checked", "last_complete", "since", "last_recovered"):
         value = _date(record.get(field))
         source[field] = value if value and value <= stamp else None
+    if "incident" in record:
+        source["incident"] = _incident(record["incident"], source)
     evidence = record.get("evidence")
     source["evidence"] = evidence if (
         isinstance(evidence, dict)
@@ -204,6 +237,8 @@ def _by_name(source: dict) -> tuple:
 
 
 def _priority(source: dict) -> str:
+    if "incident" in source and source["incident"]["status"] != "attention_required":
+        return "Monitor"
     if source["overall"] == "failing":
         return "High"
     if source["persistent"] and source["overall"] == "degraded":
@@ -258,7 +293,8 @@ def _subscriber(current: dict, unhealthy: bool = False) -> str:
         persistence = " Persistent across comparable checks." if source["persistent"] else ""
         action = _advice(source)
         next_step = f" {action[1]}" if action and _priority(source) == "Monitor" else ""
-        lines.append(f"- **{name}** ({state}).{persistence}{next_step}")
+        incident = f" {_incident_text(source['incident'])}" if "incident" in source else ""
+        lines.append(f"- **{name}** ({state}).{incident}{persistence}{next_step}")
     if not lines[-1]:
         lines.append("No sources currently need follow-up.")
 
@@ -322,6 +358,7 @@ def _issues(current: dict) -> list[dict]:
             "overall": source["overall"],
             "categories": categories,
             "priority": _priority(source),
+            **({"incident": source["incident"]} if "incident" in source else {}),
             "persistent": source["persistent"],
             "last_checked": source["last_checked"],
             "since": source["since"],
@@ -378,7 +415,8 @@ def _overview(root: Path, selected: dict | None = None, *, unhealthy: bool = Fal
             warnings.append({"track": track, "message": str(exc)})
     issues = [issue for current in currents.values() for issue in _issues(current)]
     issues.sort(key=lambda issue: (
-        _STATES.index(issue["overall"]), not issue["persistent"], issue["track"], _by_name(issue),
+        issue["priority"] == "Monitor", _STATES.index(issue["overall"]), not issue["persistent"],
+        issue["track"], _by_name(issue),
     ))
     tracks = []
     for track, current in sorted(currents.items()):
@@ -424,6 +462,8 @@ def _operator(overview: dict) -> str:
             f"(`{issue['source_id']}`) · {issue['overall']} ({categories}). "
             f"Last checked {issue['last_checked'] or 'unknown'}."
         )
+        if "incident" in issue:
+            lines.append(f"  {_incident_text(issue['incident'])}")
         if issue["action"]:
             lines.append(f"  {issue['impact']} {issue['action']}")
     lines += ["", "## Shared board evidence", ""]
@@ -489,6 +529,29 @@ def report(root: Path, track: str | None = None, unhealthy: bool = False) -> str
     if track is not None:
         return _subscriber(_current(root, _track(track)), unhealthy)
     return _operator(_overview(root, unhealthy=unhealthy))
+
+
+def incident_list(root: Path, track: str, include_closed: bool = False) -> str:
+    """List validated incidents from one track without refreshing any views."""
+    from health import incidents
+
+    track = _track(track)
+    records = incidents.read(root.resolve(), track)
+    lines = [f"# Source incidents — {_md(track)}", ""]
+    records.sort(key=lambda row: (
+        row["status"] == "attention_required", row["status"] in _OPEN_STATUSES, row["detected"],
+    ), reverse=True)
+    for record in records:
+        if record["status"] not in _OPEN_STATUSES and not include_closed:
+            continue
+        lines.append(
+            f"- Source `{record['source_id']}` · {_incident_text(record)} Last checked {record['last_checked']}."
+        )
+        if record["status"] in _OPEN_STATUSES and (advice := _advice(record)):
+            lines.append(f"  {advice[0]} {advice[1]}")
+    if not lines[-1]:
+        lines.append("No incidents." if include_closed else "No open incidents.")
+    return "\n".join(lines) + "\n"
 
 
 def _attempts(root: Path, track: str, as_of: str, source: dict) -> list[tuple[dict, dict]]:
@@ -566,7 +629,9 @@ def inspect_source(root: Path, track: str, source_id: str) -> str:
         lines.append("- Evidence is stale for this source's cadence.")
     if source["cadence_group"]:
         lines.append(f"- Configured cadence `{source['cadence_group']}`.")
-    if source["since"]:
+    if "incident" in source:
+        lines.append(f"- {_incident_text(source['incident'])}")
+    if source["since"] and source["overall"] in ("failing", "degraded", "recovering"):
         lines.append(f"- Current issue since **{source['since']}**.")
     if source["last_recovered"]:
         lines.append(f"- Last confirmed recovery **{source['last_recovered']}**.")

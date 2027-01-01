@@ -124,6 +124,45 @@ def test_empty_and_healthy_assessments_are_distinct_from_missing_assessment(tmp_
     assert "No active issues in the available assessments." in overview
 
 
+def test_incident_dispositions_survive_reports_without_promoting_muted_sources(tmp_path):
+    def affected(name, key, status, until=None):
+        return _source(
+            name, overall="failing", availability="failing", persistent=True, action_code="execution_failed",
+            incident={"id": key * 32, "status": status, "detected": "2026-12-29", "snoozed_until": until,
+                      "comment": "PRIVATE_NOTE"},
+        )
+
+    current = _assessment(
+        "one", affected("open", "1", "attention_required"), affected("muted", "2", "acknowledged"),
+        affected("later", "3", "snoozed", "2027-01-03"), _source("back", since="2026-12-30"),
+    )
+    _write(tmp_path, current)
+    _write(tmp_path, _assessment("two", affected("other", "4", "attention_required")))
+    render(tmp_path, current)
+    subscriber = (tmp_path / "tracks/one/source_health.md").read_text()
+    priority = subscriber.split("## Priority items")[1].split("##")[0]
+    assert "Open" in priority and "Muted" not in priority and "Later" not in priority
+    assert "4" * 32 not in subscriber and "4" * 32 not in report(tmp_path, "one", unhealthy=True)
+    assert "Current issue" not in inspect_source(tmp_path, "one", "back")
+
+    overview = (tmp_path / "artifacts/source-health/overview.md").read_text()
+    machine = (tmp_path / "artifacts/source-health/overview.json").read_text()
+    assert "PRIVATE" not in machine
+    issues = {entry["source_id"]: entry for entry in json.loads(machine)["issues"]}
+    assert set(list(issues)[:2]) == {"open", "other"}
+    assert issues["open"]["priority"] == "High"
+    assert issues["muted"]["priority"] == issues["later"]["priority"] == "Monitor"
+    assert issues["later"]["incident"] == {
+        "id": "3" * 32, "status": "snoozed", "detected": "2026-12-29", "snoozed_until": "2027-01-03",
+    }
+    for source, key, status in (
+        ("open", "1", "Attention required"), ("muted", "2", "Acknowledged"), ("later", "3", "Snoozed until 2027-01-03"),
+    ):
+        for text in (subscriber, overview, inspect_source(tmp_path, "one", source)):
+            assert status in text and key * 32 in text and "2026-12-29" in text
+            assert "PRIVATE" not in text
+
+
 def test_operator_correlates_same_board_signal_without_merging_subscriptions(tmp_path):
     board_a = _source("a", source="Board", overall="failing", availability="failing", persistent=True)
     board_b = _source("b", source="Same board renamed", overall="degraded", availability="degraded",

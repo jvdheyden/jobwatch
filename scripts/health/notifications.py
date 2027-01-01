@@ -44,7 +44,7 @@ def _current(root: Path, track: str, stamp: str, run_id: str) -> tuple[dict, lis
     ):
         raise ValueError("Source health configuration changed.")
     for source in current["sources"]:
-        source["reasons"] = sources[source["source_id"]]["reasons"]
+        source["reasons"] = reports._codes(sources[source["source_id"]]["reasons"], _CONCERNS)
     return current, payload["changes"]
 
 
@@ -64,12 +64,15 @@ def _notice(source: dict, change: dict, stamp: str, run_id: str) -> str | None:
         return None
 
     kind, code, state = change.get("kind"), change.get("action_code"), source["overall"]
+    status = source.get("incident", {}).get("status")
     if kind == "recovered":
         if code != "recovered" or state != "healthy" or source["last_recovered"] != stamp:
             return None
         label = kind
-    elif kind in ("new", "worsened") and code in _CONCERNS and code in source["reasons"]:
+    elif kind in ("new", "worsened", "reminder") and code in source["reasons"]:
         if not source["persistent"] or state not in ("degraded", "failing"):
+            return None
+        if status in ("acknowledged", "snoozed", "recovering") or (kind == "reminder" and not status):
             return None
         label = f"{kind}, {state}"
     else:
@@ -77,6 +80,11 @@ def _notice(source: dict, change: dict, stamp: str, run_id: str) -> str | None:
     # The change can concern a different dimension from the dominant issue.
     # Only use controlled advice, never saved explanations or diagnostic text.
     impact, action = ADVICE[code]
+    if status == "attention_required":
+        return (
+            f"{source['source']} ({label}). Attention required. {impact} {action} "
+            "Ask Jobwatch to investigate this source."
+        )
     return f"{source['source']} ({label}). {impact} {action}"
 
 
@@ -91,8 +99,9 @@ def digest_notices(root: Path, track: str, stamp: str, run_id: str, digest: dict
         for change in changes:
             source = sources[change["source_id"]]
             if line := _notice(source, change, stamp, run_id):
-                notices[source["source_id"]] = (_PRIORITY.index(source["overall"]), line)
-        lines = [line for _, line in sorted(notices.values())[:_LIMIT]]
+                advisory = source.get("incident", {}).get("status") == "monitoring"
+                notices[source["source_id"]] = (_PRIORITY.index(source["overall"]), advisory, line)
+        lines = [line for _, _, line in sorted(notices.values())[:_LIMIT]]
         if len(notices) > _LIMIT:
             lines.append(f"{len(notices) - _LIMIT} more in the track's source health report.")
         return tuple(lines)
