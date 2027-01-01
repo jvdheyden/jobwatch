@@ -429,6 +429,14 @@ assessment at `current/<track>.json` from that history. It measures execution,
 enumeration and description quality independently. These assessments have no
 effect on the source integration queue.
 
+The same per-track refresh reconciles [incidents](source-health.md#managing-incidents)
+under the track lock. `incidents/<track>.json` holds incident history and user
+choices across refreshes. The replaceable assessment supplies the current
+incident status to reports and digest rendering. The operator overview can
+group evidence across subscriptions. Each subscription keeps its own incident
+and reminder preferences. A user action updates local health data and reports
+without running discovery, delivery, or the integration loop.
+
 - `observations/<track>/<date>/<run_id>.json` records the UTC observation
   time, origin, snapshot fingerprint and one row per attempted source.
   `source_key` identifies the normalized board URL, `provider_id` identifies

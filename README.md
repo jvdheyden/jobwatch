@@ -159,6 +159,7 @@ refer to emitted candidates. Unknown or stale evidence can require another check
 ```bash
 ./.venv/bin/python scripts/source_health.py report --track <track-slug>
 ./.venv/bin/python scripts/source_health.py report --unhealthy
+./.venv/bin/python scripts/source_health.py incidents --track <track-slug>
 ./.venv/bin/python scripts/source_health.py inspect --track <track-slug> --source <source-id>
 ```
 
@@ -239,7 +240,11 @@ bash scripts/install_scheduler.sh
 Markdown, email and Telegram digests flag persistent source problems when they
 first appear or worsen, and report confirmed recoveries. Each digest shows up to
 three changes for its own track, with a suggested next step and a count of any
-others. Unchanged issues stay in `tracks/<track-slug>/source_health.md`.
+others. **Attention required** flags a persistent failure or incomplete search.
+You can ask Jobwatch to investigate the source, or [acknowledge or snooze an
+incident](docs/source-health.md#managing-incidents). Muted sources keep their
+normal check schedule and remain in `tracks/<track-slug>/source_health.md`.
+After a snooze, a fresh check can trigger one reminder if the problem persists.
 
 These notices require a fresh monitored run. Historical exports and custom inputs
 omit them. The operator overview across tracks stays local. Health checks never

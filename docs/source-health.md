@@ -71,6 +71,47 @@ Reports are replaceable views. Rebuild the affected track after an interrupted
 publication. The overview lock coordinates writers and each file is replaced
 atomically. The set of files can briefly reflect different generations.
 
+## Managing incidents
+
+When a problem persists across comparable live checks, Jobwatch opens one
+incident for the affected source in that track. A single incident can cover
+both failed discovery and missing descriptions. Its ID stays the same as the
+problem worsens or begins to recover. A recurrence after confirmed recovery
+gets a new ID. A same-day correction that replaces the original problem with
+an unrelated one also gets a new ID.
+
+**Attention required** means a repeated failure, missing descriptions at the
+failure threshold, or persistent partial discovery warrants investigation.
+A low fraction of usable descriptions alone stays advisory because the
+classifier can be uncertain. The digest offers a next step when the problem
+first appears or worsens. Use the source ID for `inspect` and the incident ID
+for reminder preferences.
+
+List open incidents for the `example` track with
+`./.venv/bin/python scripts/source_health.py incidents --track example`.
+Add `--all` to include past incidents. Copy the incident ID from that list
+and choose one of the following commands. For a snooze, supply a future date.
+
+| Action | Command |
+| --- | --- |
+| Mark the issue seen until it worsens or resolves | `./.venv/bin/python scripts/source_health.py acknowledge --track example --incident <id>` |
+| Pause adverse notices until a particular date | `./.venv/bin/python scripts/source_health.py snooze --track example --incident <id> --until YYYY-MM-DD` |
+| Clear an acknowledgment or snooze | `./.venv/bin/python scripts/source_health.py resume --track example --incident <id>` |
+
+These commands affect the selected incident only. They update local reports,
+keep checks running and never send a digest. A snooze also covers worsening.
+On or after the selected date, the first fresh check that still shows a
+problem can trigger one reminder. An empty board provides no new evidence
+about missing descriptions. A skipped source or a report rebuild alone cannot
+trigger delivery. Confirmed recovery remains visible even when reminders are
+muted. As with other health notices, a missed delivery has no separate retry queue.
+
+The local file `artifacts/source-health/incidents/<track>.json` contains
+history and reminder choices. Keep it when rebuilding reports. A source
+removal or change to the retrieval scope can supersede an incident without
+establishing recovery. Historical imports and replay cannot open live
+incidents. Replay compares the health policy independently of reminder choices.
+
 ## Which checks count
 
 * Each track subscription has its own history. The latest valid attempt for
@@ -119,8 +160,8 @@ recovery. Availability needs complete checks. Descriptions need qualifying
 samples with at least 70% usable text. A recovery is reported only after
 all persistent problems clear and overall health is healthy.
 
-The current assessment exposes only new persistent issues, additional or
-worsening issues and confirmed recoveries for its exact date and latest
-discovery attempt. Equivalent same-day transitions belong to the first
+The current assessment exposes new persistent issues, additional or worsening
+issues, eligible reminders and confirmed recoveries for its exact date and
+latest discovery attempt. Equivalent same-day transitions belong to the first
 triggering attempt. A later correction replaces that day's evidence for
 replay and future streaks. An empty rerun cannot repeat an earlier warning.

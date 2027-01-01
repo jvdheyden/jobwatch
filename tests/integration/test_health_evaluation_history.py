@@ -105,13 +105,18 @@ def test_replay_preserves_context_compares_thresholds_and_never_writes_to_the_st
     assert files() == before
 
 
-def test_health_commands_validate_scope_and_only_rebuild_publishes_current(store, repo_root, run_cmd, monkeypatch):
+@pytest.fixture
+def invoke(store, repo_root, run_cmd, monkeypatch):
     monkeypatch.setenv("JOB_AGENT_ROOT", str(store))
     monkeypatch.setenv("JOB_AGENT_TODAY", "2026-02-02")
 
-    def invoke(*args):
+    def command(*args):
         return run_cmd(sys.executable, str(repo_root / "scripts/source_health.py"), *args)
 
+    return command
+
+
+def test_health_commands_validate_scope_and_only_rebuild_publishes_current(store, invoke):
     assert invoke("rebuild", "--track", "../one").returncode != 0
     assert invoke("replay", "--since", "2026-02-03").returncode != 0
     for day in (1, 2):
@@ -143,6 +148,57 @@ def test_health_commands_validate_scope_and_only_rebuild_publishes_current(store
     assert invoke("report", "--unhealthy").returncode == 0
     assert invoke("inspect", "--track", "one", "--source", "missing").returncode != 0
     assert invoke("report", "--track", "../one").returncode != 0
+
+
+def test_incident_controls_affect_reminders_without_changing_the_search(store, invoke, monkeypatch):
+    for day in (1, 2):
+        snapshot(store, day, "failed", live=True)
+    assert invoke("rebuild", "--track", "one").returncode == 0
+    directory = store / "artifacts/source-health"
+    path = directory / "current/one.json"
+    report = store / "tracks/one/source_health.md"
+    source = json.loads(path.read_text())["sources"][0]
+    incident_id = source["incident"]["id"]
+    target = ("--track", "one", "--incident", incident_id)
+
+    def inputs():
+        return {p: p.read_bytes() for p in store.rglob("*.json")
+                if directory not in p.parents or "observations" in p.parts}
+
+    original = inputs()
+    before = {p: p.stat().st_mtime_ns for p in directory.rglob("*")}
+    listing = invoke("incidents", "--track", "one")
+    assert listing.returncode == 0 and incident_id in listing.stdout
+    assert "private" not in listing.stdout and "Attention required" in listing.stdout
+    assert before == {p: p.stat().st_mtime_ns for p in directory.rglob("*")}
+    assert invoke("acknowledge", "--track", "other", "--incident", incident_id).returncode != 0
+    assert invoke("acknowledge", "--track", "one", "--incident", "../wrong").returncode != 0
+    for until in ("2026-02-02", "2026-02-30"):
+        assert invoke("snooze", *target, "--until", until).returncode != 0
+
+    assert invoke("acknowledge", *target).returncode == 0
+    assert "acknowledged" in report.read_text().lower()
+    assert invoke("rebuild", "--track", "one").returncode == 0
+    acknowledged = json.loads(path.read_text())
+    assert acknowledged["changes"] == []
+    assert acknowledged["sources"][0]["incident"]["status"] == "acknowledged"
+    assert acknowledged["sources"][0]["overall"] == "failing"
+    assert invoke("resume", *target).returncode == 0
+    assert json.loads(path.read_text())["sources"][0]["incident"]["status"] == "attention_required"
+    assert invoke("snooze", *target, "--until", "2026-02-10").returncode == 0
+    assert "2026-02-10" in report.read_text()
+    assert inputs() == original
+
+    for day in (3, 4):
+        snapshot(store, day, "complete", live=True)
+    monkeypatch.setenv("JOB_AGENT_TODAY", "2026-02-04")
+    assert invoke("rebuild", "--track", "one").returncode == 0
+    assert [c["kind"] for c in json.loads(path.read_text())["changes"]] == ["recovered"]
+    assert incident_id not in invoke("incidents", "--track", "one").stdout
+    history = invoke("incidents", "--track", "one", "--all")
+    assert history.returncode == 0 and incident_id in history.stdout
+    assert "resolved" in history.stdout.lower()
+    assert invoke("acknowledge", *target).returncode != 0
 
 
 MISSING = {"candidates": [{"description": ""}] * 5, "matched_jobs": 5, "enumerated_jobs": 5}
