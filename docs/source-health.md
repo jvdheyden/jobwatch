@@ -152,6 +152,9 @@ The first supported cases are JSON feeds where a confirmed job's title or
 role text appears in a field that the reader missed. For example, an official
 page might describe the duties while the feed puts them under a new field
 name. Jobwatch checks the actual vacancy and the information in the feed.
+The official page must provide one current structured job record. Conflicting
+titles, posting identifiers, redirects to other jobs and closure notices
+prevent verification. Existing role text must survive the change.
 A low percentage of descriptions, empty search, timeout, temporary block or
 uncertain job availability alone cannot start coding. Other parsing problems,
 pagination and changes to search settings need separate investigation.

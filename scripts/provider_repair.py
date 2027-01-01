@@ -16,11 +16,11 @@ from unittest.mock import patch
 
 from candidate_reviews import file_fingerprint, fingerprint
 from discover import core, http, runner
-from discover.descriptions import description_status, description_text, normalize_for_matching
+from discover.descriptions import description_status, description_text
 from discover.helpers import match_terms
 from discover.registry import load_registry
 from source_config import read_json_payload, write_json_atomic
-from source_evidence import INDEPENDENT_PROVENANCES, identity_url, matches_posting
+from source_evidence import INDEPENDENT_PROVENANCES, check_posting_availability, identity_url, matches_posting
 from source_quality import is_allowed_candidate_domain
 from source_repair import decide_repair
 
@@ -89,7 +89,48 @@ def _records(data):
 
 
 def _normalize(value):
-    return " ".join(normalize_for_matching(description_text(value)).split())
+    # The classifier's ASCII folding is unsuitable for establishing identity.
+    return " ".join(description_text(value).casefold().split())
+
+
+def confirm_roles(directory, inputs, action):
+    """Corroborate the exact vacancy, including after the omission goes away."""
+    if action == "check":
+        if not (directory / "feed.json").exists():
+            return
+        evaluation = read_json_payload(directory / "evaluation.json")
+        ticket = evaluation.get("integration_ticket") or {}
+        if ticket.get("suggested_strategy") != "dedicated_provider_logic":
+            return
+        detail = evaluation["deterministic"].get("description_coverage", {})
+        targets = [item for item in detail.get("evidence", []) if item["role_text_source"] == "official posting"]
+    else:
+        targets = read_json_payload(directory / "role-targets.json")["targets"]
+    if targets:
+        postings = {}
+        for target in targets:
+            result = check_posting_availability(target, today=inputs["date"], maintenance=True, include_posting=True)
+            postings[identity_url(target["url"])] = result.get("posting")
+        write_json_atomic(directory / "roles.json", postings)
+
+
+def _same_ids(*values):
+    return len({str(value) for value in values if value not in (None, "")}) <= 1
+
+
+def validate_roles(directory, targets):
+    roles = [target for target in targets if target["dimension"] == "descriptions"]
+    if roles:
+        postings = read_json_payload(directory / "roles.json")
+        for target in roles:
+            posting = postings.get(target["url"])
+            require(posting and identity_url(posting["url"]) == target["url"]
+                    and _normalize(posting["title"]) == _normalize(target["title"])
+                    and _same_ids(target["posting_id"], posting["posting_id"])
+                    and target["expected"] in _normalize(posting["description"]),
+                    "The official vacancy no longer confirms the affected identity and role text.")
+        return fingerprint(postings)
+    return None
 
 
 def _sites(code: str, keys: dict) -> list[dict]:
@@ -154,6 +195,8 @@ def proposal(directory, inputs, row, result):
         require(url and len(matches) == 1 and is_allowed_candidate_domain(source["url"], url),
                 "No unambiguous listing record for the affected vacancy.")
         record = matches[0]
+        require(_same_ids(item.get("posting_id"), record.get("id"), record.get("posting_id"),
+                          item.get("confirmed_posting_id")), "The listing and independent posting IDs conflict.")
         if dimension == "discovery":
             require(not record.get("title") and not any(matches_posting(j, item) for j in row["candidates"]),
                     "Cannot attribute this omission to title extraction.")
@@ -163,21 +206,22 @@ def proposal(directory, inputs, row, result):
         require(expected and fields, "The feed does not corroborate the missing field.")
         keys.setdefault(dimension, set()).update(fields)
         targets.append(dict(dimension=dimension, url=url, posting_id=item.get("posting_id", ""),
-                            expected=expected, fields=sorted(fields)))
+                            title=item["title"], expected=expected, fields=sorted(fields)))
 
     for posting, sample in zip(detail["affected_postings"], detail["evidence"], strict=True):
         expected = _normalize(sample["role_text_excerpt"].removesuffix("..."))
         require(sample["url"] == posting["url"] and sample["role_text_source"] == "official posting"
                 and description_status(expected) == "usable", "Need independently observed role text for every target.")
-        add("descriptions", posting, expected)
-    for positive in ticket["canary_results"]:
+        add("descriptions", dict(posting, title=sample["title"]), expected)
+    roles = validate_roles(directory, targets)
+    for positive, resolved in zip(ticket["canary_results"], result["canaries"], strict=True):
         require(positive["diagnosis"] != "inconclusive", "Uncertain vacancy evidence.")
         if positive["status"] == "fail":
             require(positive["provenance"] in INDEPENDENT_PROVENANCES and positive["title"]
                     and positive["scope"] == "in_scope" and positive["availability"] == "live"
                     and match_terms(positive["title"], inputs["terms"]) and not source["filters"]
                     and not inputs["rules"], "Check retrieval settings or independent evidence first.")
-            add("discovery", positive, _normalize(positive["title"]))
+            add("discovery", resolved, _normalize(positive["title"]))
     require(targets and len({t["url"] for t in targets}) == len(targets), "Missing or ambiguous repair targets.")
     decision = decide_repair(source, result, track_terms=inputs["track_terms"],
                              corroborated_title_omission="discovery" in keys)
@@ -190,7 +234,7 @@ def proposal(directory, inputs, row, result):
     modes = sorted(mode for mode, adapter in load_registry().items()
                    if adapter.discover.__code__.co_filename == str(path))
     return {"file": str(path.relative_to(path.parents[3])), "base": sha256(original).hexdigest(),
-            "modes": modes, "feed": fingerprint(feed), "targets": targets, "sites": sites}
+            "modes": modes, "feed": fingerprint(feed), "roles": roles, "targets": targets, "sites": sites}
 
 
 def model_input(plan, retry):
@@ -229,7 +273,11 @@ def candidate(original: bytes, plan: dict, response: dict) -> bytes:
             default = f" or {call.args[1].value!r}" if len(call.args) > 1 else ""
             new = f'({primary} or {fallback}{default})'
         else:
-            new = f'("{key}", ' + old[1:]
+            # Keep original role fields ahead of additions under the character
+            # budget. Only trailing benefits are lower priority than role text.
+            fields = list(ast.literal_eval(old))
+            fields.insert(len(fields) - 1 if fields[-1:] == ["benefits"] else len(fields), key)
+            new = "(" + ", ".join(json.dumps(field) for field in fields) + ")"
         changes[edit["site"]] = new.encode()
     for index in sorted(changes, reverse=True):
         site = plan["sites"][index]
@@ -258,14 +306,7 @@ def target_results(jobs, targets):
     return results
 
 
-def validate_sample(before, after, inputs):
-    """Require the same retrieval scope and all previously known positives."""
-    original, old = before
-    row, result = after
-    require(row["status"] == "complete" and row["candidates"] and row["search_terms_tried"] == inputs["terms"]
-            and not row["limitations"] and not row["description_coverage"]["failure_reasons"]
-            and row["enumerated_jobs"] >= original["enumerated_jobs"]
-            and len(row["candidates"]) >= len(original["candidates"]), "Incomplete, blocked or smaller sample.")
+def retain_jobs(original, row):
     for sample in (original, row):
         urls = {identity_url(job["url"]) for job in sample["candidates"]}
         require("" not in urls and len(urls) == len(sample["candidates"]), "Ambiguous sample identities.")
@@ -277,15 +318,30 @@ def validate_sample(before, after, inputs):
                 and (not previous.get("posting_id") or job.get("posting_id") == previous["posting_id"]),
                 "A previous vacancy was lost or changed.")
         if description_status(previous.get("description")) == "usable":
-            require(description_status(job.get("description")) == "usable", "A usable description was lost.")
-    for prior, current in zip(old["deterministic"]["canary_results"],
-                              result["deterministic"]["canary_results"], strict=True):
+            require(description_status(job.get("description")) == "usable"
+                    and _normalize(previous["description"]) in _normalize(job["description"]),
+                    "Previously usable role text was lost.")
+
+
+def validate_sample(before, after, inputs):
+    """Require the same retrieval scope and all previously known positives."""
+    original, old = before
+    row, result = after
+    require(row["status"] == "complete" and row["candidates"] and row["search_terms_tried"] == inputs["terms"]
+            and not row["limitations"] and not row["description_coverage"]["failure_reasons"]
+            and row["enumerated_jobs"] >= original["enumerated_jobs"]
+            and len(row["candidates"]) >= len(original["candidates"]), "Incomplete, blocked or smaller sample.")
+    retain_jobs(original, row)
+    for prior, current, confirmed in zip(old["deterministic"]["canary_results"],
+                                         result["deterministic"]["canary_results"], result["canaries"], strict=True):
         require(current["diagnosis"] != "inconclusive" and (prior["status"] == "skip"
                 or current["status"] != "skip" and (prior["status"] != "pass" or current["status"] == "pass")),
                 "A previously known posting is no longer confirmed.")
         if current["status"] == "pass":
             require(current["url"] and any(identity_url(j["url"]) == identity_url(current["url"])
-                    and matches_posting(j, current) for j in row["candidates"]), "Canary URL changed.")
+                    and matches_posting(j, current) and _same_ids(j.get("posting_id"), current["posting_id"],
+                                                               confirmed.get("confirmed_posting_id"))
+                    for j in row["candidates"]), "Canary identity changed.")
 
 
 def activate(path, original, proposed):

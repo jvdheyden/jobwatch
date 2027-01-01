@@ -283,7 +283,8 @@ def _closure_notice(html: str) -> bool:
     ))
 
 
-def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, maintenance: bool = False) -> dict:
+def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, maintenance: bool = False,
+                               include_posting: bool = False) -> dict:
     """Independently inspect a vacancy. Ambiguous/dynamic/error pages stay unknown."""
     from html.parser import HTMLParser
     if maintenance:
@@ -384,6 +385,8 @@ def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, m
             if not title or not posting["description"].strip() or (expected and title != expected) or _closure_notice(posting['description']):
                 result['evidence_note'] = 'The structured vacancy conflicts with the expected open posting.'
                 return result
+        if maintenance and include_posting:
+            result["posting"] = dict(candidate, description=posting["description"])
         result.update(availability='live', evidence_note='Matching official JobPosting has title and role detail; no expired validity date.',
                       expires_on=(date.fromisoformat(today) + timedelta(days=14)).isoformat())
         return result
@@ -427,7 +430,10 @@ def effective_canaries(canaries: list[dict], candidates: list[dict], *, today: s
         confirm = ((verify_present and present or verify_missing and not present)
                    and current.get("availability") == "live" and current.get("scope") == "in_scope")
         if confirm or (needs_check and not reviewed_today):
-            observation = check_posting_availability(current, today=today, timeout=timeout, maintenance=maintenance)
+            observation = check_posting_availability(current, today=today, timeout=timeout, maintenance=maintenance,
+                                                     **({"include_posting": True} if verify_missing else {}))
+            if posting := observation.pop("posting", None):
+                current["confirmed_posting_id"] = posting["posting_id"]
             current.update(observation)
             current['prior_evidence'] = dict(record)
         resolved.append(current)

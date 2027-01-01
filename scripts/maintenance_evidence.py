@@ -245,11 +245,14 @@ def _worker(directory: Path, runtime: Path, reviewer: str, budget: int, action: 
     token = policy_context.set(policy)
     try:
         with request_budget(10, deadline=deadline, requests=40):
-            return eval_source_quality.main(
+            code = eval_source_quality.main(
                 [*common, "--artifact-path", artifact, "--output", str(directory / "evaluation.json"),
                  "--reviewer", reviewer], maintenance=True, verify_present=action != "check",
                  verify_missing=action == "repair-provider",
             )
+            if action != "apply-config":
+                provider_repair.confirm_roles(directory, inputs, action)
+            return code
     finally:
         policy_context.reset(token)
 

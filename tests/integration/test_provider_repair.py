@@ -72,8 +72,15 @@ def board(site, monkeypatch):
         {"jobTitle": "Privacy Engineer", "url": site.url + "/jobs/2", "description": DETAIL},
         {"title": "Test Engineer", "url": site.url + "/jobs/3", "description": DETAIL},
     ]
+    site.responses["/jobs/1"] = vacancy(site, 1, "Systems Engineer")
     site.on_request = lambda path: feed(site)
     return site
+
+
+def vacancy(board, number, title, identifier=""):
+    data = {"@type": "JobPosting", "title": title, "description": DETAIL, "identifier": identifier,
+            "url": board.url + f"/jobs/{number}"}
+    return 200, DETAIL + f'<script type="application/ld+json">{json.dumps(data)}</script>', {}
 
 
 def feed(board):
@@ -295,4 +302,79 @@ def test_coding_interruption_spends_claim_and_stops_worker(board, case):
         os.kill(attempt["coding_pid"], 0)
     board.run("repair-provider", *authorize(check), code=1)
     assert len(board.calls.read_text().splitlines()) == 1
+    assert board.provider.read_bytes() == board.original
+
+
+@pytest.mark.parametrize("case", ["redirect", "mismatch", "closed", "changed"])
+def test_unrelated_or_closed_role_cannot_authorize_or_verify_a_patch(board, case):
+    check = board.run("check")
+    if case == "redirect":
+        board.responses["/jobs/1"] = (302, "", {"Location": board.url + "/jobs/3"})
+    if case == "mismatch":
+        board.responses["/jobs/1"] = vacancy(board, 3, "Systems Engineer")
+    if case == "closed":
+        board.responses["/jobs/1"] = (200, "This job is no longer available. " + board.responses["/jobs/1"][1], {})
+    if case == "changed":
+        def after_dispatch(path):
+            if board.calls.exists():
+                board.responses["/jobs/1"] = vacancy(board, 1, "Different Engineer")
+            feed(board)
+        board.on_request = after_dispatch
+    result = board.run("repair-provider", *authorize(check, "activate"), code=1)
+    assert board.calls.exists() == (case == "changed")
+    assert result["patch_state"] != "active"
+    assert board.provider.read_bytes() == board.original
+
+
+def test_new_field_does_not_displace_existing_role_text_under_character_limit(board):
+    board.jobs[2]["jobDescription"] = "Responsibilities: Manage projects. " * 300
+    board.jobs[2]["description"] = "Requirements: Proven experience in multilingual German customer support."
+    result = board.run("repair-provider", *authorize(board.run("check"), "activate"))
+    assert result["attempts"][0]["retention"] == "passed"
+    jobs = read(board.runs / result["run_id"] / "attempt-1/verified/discovery.json")["sources"][0]["candidates"]
+    assert board.jobs[2]["description"] in next(j for j in jobs if j["title"] == "Test Engineer")["description"]
+
+
+@pytest.mark.parametrize("case", ["title", "id", "after_title", "after_id"])
+def test_contradictory_listing_identity_before_and_after_coding(board, case):
+    state = read(board.state)
+    title = "Privacy Engineer 東京"
+    state["sources"]["board"]["integration"]["canaries"][0].update(title=title, posting_id="100")
+    write_json_atomic(board.state, state)
+    board.responses["/jobs/2"] = vacancy(board, 2, title, "100")
+    board.jobs[1].update(jobTitle=title, id="100")
+
+    def change_identity(path):
+        if not case.startswith("after_") or board.calls.exists():
+            if case.endswith("title"):
+                board.jobs[1]["jobTitle"] = "Privacy Engineer 北京"
+            else:
+                board.jobs[1]["id"] = "200"
+        feed(board)
+
+    board.on_request = change_identity
+    check = board.run("check")
+    if case.startswith("after_"):
+        result = board.run("repair-provider", *authorize(check, "activate"), code=1)
+        assert len(result["attempts"]) == 1
+        assert board.provider.read_bytes() == board.original
+    else:
+        assert not check.get("provider_approvals") and not board.calls.exists()
+
+
+def test_second_attempt_history_uses_latest_unresolved_targets_on_sample_failure(board):
+    behavior(board, "improve")
+
+    def drop_after_retry(path):
+        if path == "/postings.json" and board.calls.exists() and len(board.calls.read_text().splitlines()) == 2:
+            board.jobs.pop(0)
+        feed(board)
+
+    board.on_request = drop_after_retry
+    board.run("repair-provider", *authorize(board.run("check"), "activate"), code=1)
+    latest = board.run("history")["attempts"][0]
+    first, second = latest["attempts"]
+    assert first["unresolved"] == [board.url + "/jobs/2"]
+    assert second["sample"] == "inconclusive"
+    assert second["unresolved"] == latest["unresolved"] == [board.url + "/jobs/1"]
     assert board.provider.read_bytes() == board.original

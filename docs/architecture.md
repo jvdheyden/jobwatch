@@ -889,9 +889,15 @@ original and pass on the patch. A fresh copy of the scripts and tests
 without bytecode caches runs registry extraction and pacing contracts for
 the modes sharing the module. Discovery records the registered callable's
 source path and digest. Verification checks raw and enriched results,
-official role excerpts, posting identities, previous usable descriptions,
-full terms, enumeration and independent canaries. Partial improvement
-is recorded separately for listings and descriptions.
+official role excerpts, posting identities, full terms, enumeration and
+independent canaries. The vacancy probe requires one current structured
+JobPosting with matching URL, title and omitted role text. The check, fresh
+reproduction and patched verification all use the same paced probe.
+Comparable posting IDs must agree. Field comparisons preserve Unicode.
+Both frozen and fresh samples must retain the previous usable role text.
+Each attempt records outstanding targets separately, including when its
+overall sample is inconclusive. An unresolved list of `null` means a new
+candidate could not be assessed.
 
 A verified diff stays private for `stage`. For `activate`, under a
 cross-track provider lock and the input locks, the parent rechecks evidence

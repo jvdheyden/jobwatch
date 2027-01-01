@@ -1477,10 +1477,14 @@ def _commit_config(root, args, parent, directory, summary, staged, before, after
 def _reproduce(directory, inputs, root, installation, plan, digest):
     directory.mkdir()
     run = dict(action="repair-provider", reviewer="off", started=datetime.now(timezone.utc).isoformat())
+    write_json_atomic(directory / "role-targets.json", {
+        "targets": [t for t in plan["targets"] if t["dimension"] == "descriptions"],
+    })
     sample = _investigate(directory, inputs, run, root, installation=installation)
     evidence.require(read_json_payload(directory / "provider.json") == {
         "path": str(installation / plan["file"]), "sha256": digest,
     }, "Discovery did not load the expected registered provider.")
+    run["roles"] = repair.validate_roles(directory, plan["targets"])
     run["provider_sha256"] = digest
     write_json_atomic(directory / "result.json", run)
     return run, sample
@@ -1492,7 +1496,7 @@ def _regression(installation, directory, plan, digest):
     evidence.require(code == 0, "Could not replay the isolated provider regression.")
     result = json.loads(stdout)
     evidence.require(result["provider"] == digest, "Regression ran a different provider.")
-    return repair.target_results(result["sample"]["candidates"], plan["targets"])
+    return result["sample"], repair.target_results(result["sample"]["candidates"], plan["targets"])
 
 
 def _contracts(installation, modes):
@@ -1520,7 +1524,7 @@ def _generate_edits(loop, step, policy, plan, retry, record, save):
     return json.loads(logs[2].read_text())
 
 
-def _verify_candidate(step, baseline, inputs, root, plan, proposed, digest, record, save):
+def _verify_candidate(step, baseline, frozen, inputs, root, plan, proposed, digest, record, save):
     # Only trusted implementation and tests enter this fresh interpreter tree.
     with tempfile.TemporaryDirectory(dir=step) as temp:
         stage = Path(temp)
@@ -1529,8 +1533,10 @@ def _verify_candidate(step, baseline, inputs, root, plan, proposed, digest, reco
                             ignore=shutil.ignore_patterns("__pycache__", "local", "tmp", ".pytest_cache"))
         candidate_path = stage / plan["file"]
         candidate_path.write_bytes(proposed)
-        green = _regression(stage, baseline, plan, digest)
-        record.update(regression_after=green, contracts="running")
+        patched, green = _regression(stage, baseline, plan, digest)
+        record.update(regression_after=green)
+        repair.retain_jobs(frozen, patched)
+        record.update(retention="passed", contracts="running")
         _contracts(stage, plan["modes"])
         record.update(contracts="passed", rediscovery_invoked=True)
         save()
@@ -1577,11 +1583,12 @@ def _repair_provider(root, args, directory, summary, inputs, before):
         repair.validate_sample(before, fresh, inputs)
         current = repair.proposal(baseline, inputs, *fresh)
         evidence.require(current == dict(plan, feed=current["feed"]), "Provider defect or repair strategy changed.")
-        red = _regression(REPO_ROOT, baseline, plan, plan["base"])
+        frozen, red = _regression(REPO_ROOT, baseline, plan, plan["base"])
         evidence.require(not any(ok for items in red.values() for ok in items.values()),
                          "The raw adapter regression did not reproduce every omission.")
         with authorized():
             evidence.require(evidence.read_result(baseline, inputs, run) == fresh
+                             and repair.validate_roles(baseline, plan["targets"]) == run["roles"]
                              and fingerprint(read_json_payload(baseline / "feed.json")) == current["feed"],
                              "Reproduction evidence changed.")
         record = {"directory": step.name, "baseline": run, "regression_before": red,
@@ -1600,21 +1607,23 @@ def _repair_provider(root, args, directory, summary, inputs, before):
             if retry and digest == summary.get("candidate_sha256"):
                 summary["status"] = "exhausted"
                 raise ValueError("The agent repeated the same failed edit.")
-            summary.update(phase="verifying", patch_state="candidate", candidate_sha256=digest)
+            summary.update(phase="verifying", patch_state="candidate", candidate_sha256=digest, unresolved=None)
             save()
             verification = step / "verified"
-            green, result, after = _verify_candidate(step, baseline, inputs, root, plan, proposed, digest, record, save)
+            green, result, after = _verify_candidate(step, baseline, frozen, inputs, root, plan, proposed, digest, record, save)
             row, evaluation_result = after
             live = repair.target_results(row["candidates"], plan["targets"])
             raw = read_json_payload(verification / "raw.json")
             raw_live = repair.target_results(raw["candidates"], plan["targets"])
             record.update(verification=result, live=live, raw_live=raw_live)
-            summary["status"] = "inconclusive"
-            repair.validate_sample(fresh, after, inputs)
             remaining = [target for target in plan["targets"] if not (
                 green[target["dimension"]][target["url"]] and live[target["dimension"]][target["url"]]
                 and raw_live[target["dimension"]][target["url"]])]
-            summary["unresolved"] = [t["url"] for t in remaining]
+            record["unresolved"] = [t["url"] for t in remaining]
+            summary.update(status="inconclusive", unresolved=record["unresolved"])
+            record["sample"] = "inconclusive"
+            repair.validate_sample(fresh, after, inputs)
+            record["sample"] = "passed"
             if remaining:
                 summary["status"] = "exhausted" if loop.exhausted else "inconclusive"
                 evidence.require(len(remaining) < len(plan["targets"]) and not loop.exhausted,
@@ -1639,6 +1648,9 @@ def _repair_provider(root, args, directory, summary, inputs, before):
                                  and read_json_payload(verification / "raw.json") == raw
                                  and fingerprint(read_json_payload(baseline / "feed.json")) == current["feed"],
                                  "Repair evidence changed.")
+                for sample, checked in ((baseline, run), (verification, result)):
+                    evidence.require(repair.validate_roles(sample, plan["targets"]) == checked["roles"],
+                                     "Official vacancy evidence changed.")
                 if args.provider_scope == "activate":
                     summary["status"] = "committing"
                     save()
