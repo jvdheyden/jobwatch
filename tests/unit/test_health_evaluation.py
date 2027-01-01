@@ -193,3 +193,28 @@ def test_sparse_monthly_evidence_expires_without_manufacturing_an_incident():
     assert source["stale"] and source["overall"] == "unknown" and not after["changes"]
     assert source["last_checked"] == "2026-02-01" and after["run_id"] is None
     assert current(*runs, check("2026-04-06", "failed"))["sources"][0]["checks"] == 1
+
+
+def test_incident_identity_survives_escalation_partial_recovery_and_an_empty_issue_set():
+    weak = [check(day, descriptions=(5, 3, 0)) for day in (1, 2, 3)]
+    advisory = current(*weak)["sources"][0]["incident"]
+    assert advisory["status"] == "monitoring" and advisory["detected"] == "2026-01-03"
+    missing = [check(day, descriptions=(5, 0, 5)) for day in (4, 5)]
+    active = current(*weak, *missing)["sources"][0]["incident"]
+    assert active == {**advisory, "status": "attention_required"}
+    good = check(6, descriptions=(5, 5, 0))
+    assert current(*weak, *missing, good)["sources"][0]["incident"] == {**active, "status": "recovering"}
+    cleared = check(7, "partial", descriptions=(5, 5, 0))
+    waiting = current(*weak, *missing, good, cleared)
+    assert waiting["sources"][0]["incident"] == advisory and not waiting["changes"]
+    healthy = current(*weak, *missing, good, cleared, check(8))
+    assert "incident" not in healthy["sources"][0] and healthy["changes"][0]["kind"] == "recovered"
+
+
+def test_archived_and_unverified_attempts_cannot_open_an_incident_or_extend_a_live_streak():
+    for fields, origin in [({}, "backfill"), ({"config_fingerprint": None}, "live")]:
+        past = [{**check(day, "failed", **fields), "origin": origin} for day in (1, 2)]
+        for attempts in (past, [*past, check(3, "failed")]):
+            result = current(*attempts)
+            assert "incident" not in result["sources"][0] and not result["changes"]
+        assert current(*past, check(3, "failed"), check(4, "failed"))["sources"][0]["incident"]["detected"] == "2026-01-04"

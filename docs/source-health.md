@@ -51,7 +51,7 @@ overwritten attempts or establish actual delivery.
 
 ## Reports and follow-up
 
-After an assessment, `tracks/<track>/source_health.md` lists that track's
+After an assessment, the **Job site status** report at `tracks/<track>/source_health.md` lists that track's
 sources and next steps. For a persistent issue, inspect the last checks for
 the affected source. For example, to review source ID `careers` on track
 `example`, run
@@ -70,6 +70,52 @@ Check the source and retrieval scope before attributing a problem to a provider.
 Reports are replaceable views. Rebuild the affected track after an interrupted
 publication. The overview lock coordinates writers and each file is replaced
 atomically. The set of files can briefly reflect different generations.
+
+## Managing incidents
+
+When a problem persists across comparable live checks, Jobwatch opens one
+incident for the affected source in that track. A single incident can cover
+both failed discovery and missing descriptions. Its ID stays the same as the
+problem worsens or begins to recover. A recurrence after confirmed recovery
+gets a new ID. On the first day, consecutive adverse checks belong together
+if they share an issue. A correction that replaces the problem with an
+unrelated one gets a new ID.
+
+In **Job site updates**, ⚠️ means a repeated failure, missing descriptions at the
+failure threshold, or persistent partial discovery warrants investigation.
+A low fraction of usable descriptions alone stays advisory because the
+classifier can be uncertain. The digest offers a next step when the problem
+first appears or worsens. Use the source ID for `inspect`. The issue ID in
+the job site status report is the incident ID used by the commands below.
+
+List open incidents for the `example` track with
+`./.venv/bin/python scripts/source_health.py incidents --track example`.
+Add `--all` to include past incidents. Copy the incident ID from that list
+and choose one of the following commands. For a snooze, supply a future date.
+
+| Action | Command |
+| --- | --- |
+| Mark the issue seen until it worsens or resolves | `./.venv/bin/python scripts/source_health.py acknowledge --track example --incident <id>` |
+| Pause adverse notices until a particular date | `./.venv/bin/python scripts/source_health.py snooze --track example --incident <id> --until YYYY-MM-DD` |
+| Clear an acknowledgment or snooze | `./.venv/bin/python scripts/source_health.py resume --track example --incident <id>` |
+
+These commands affect the selected incident only. They update local reports,
+keep checks running and never send a digest. A snooze also covers worsening.
+On the day an incident opens, the choice is tied to the issues visible when
+you made it. If you snooze both discovery and description problems and a
+retry clears just one, the other stays snoozed. If a correction replaces
+every issue you snoozed, Jobwatch can tell you about the new problem.
+On or after the selected date, the first fresh check that still shows a
+problem can trigger one reminder. An empty board provides no new evidence
+about missing descriptions. A skipped source or a report rebuild alone cannot
+trigger delivery. Confirmed recovery remains visible even when reminders are
+muted. As with other health notices, a missed delivery has no separate retry queue.
+
+The local file `artifacts/source-health/incidents/<track>.json` contains
+history and reminder choices. Keep it when rebuilding reports. A source
+removal or change to the retrieval scope can supersede an incident without
+establishing recovery. Historical imports and replay cannot open live
+incidents. Replay compares the health policy independently of reminder choices.
 
 ## Which checks count
 
@@ -119,8 +165,8 @@ recovery. Availability needs complete checks. Descriptions need qualifying
 samples with at least 70% usable text. A recovery is reported only after
 all persistent problems clear and overall health is healthy.
 
-The current assessment exposes only new persistent issues, additional or
-worsening issues and confirmed recoveries for its exact date and latest
-discovery attempt. Equivalent same-day transitions belong to the first
+The current assessment exposes new persistent issues, additional or worsening
+issues, eligible reminders and confirmed recoveries for its exact date and
+latest discovery attempt. Equivalent same-day transitions belong to the first
 triggering attempt. A later correction replaces that day's evidence for
 replay and future streaks. An empty rerun cannot repeat an earlier warning.

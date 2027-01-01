@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record discovery evidence, rebuild current assessments and inspect source health."""
+"""Record discovery evidence, inspect source health and manage incident reminders."""
 
 import argparse
 from datetime import date
@@ -13,16 +13,39 @@ from health import observations
 
 
 ROOT = Path(os.environ.get("JOB_AGENT_ROOT", Path(__file__).resolve().parents[1]))
+INCIDENT_ACTIONS = {
+    "acknowledge": "Mark an incident seen until it worsens or resolves.",
+    "snooze": "Mute adverse notices until a future date.",
+    "resume": "Clear an acknowledgment or snooze without triggering delivery.",
+}
+DATA_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     today = os.environ.get("JOB_AGENT_TODAY") or date.today().isoformat()
-    for name in ("record", "finalize", "backfill", "rebuild", "replay", "report", "inspect"):
-        command = commands.add_parser(name)
+    help_text = {
+        "record": "Record a fresh scheduled discovery attempt.",
+        "finalize": "Attach a committed review to a discovery attempt.",
+        "backfill": "Import saved dated discovery snapshots.",
+        "rebuild": "Recompute assessments and reports from local evidence.",
+        "replay": "Simulate the health policy on saved evidence.",
+        "report": "Show track health or the local operator overview.",
+        "inspect": "Show evidence for one configured source.",
+        "incidents": "List active incidents and their IDs for one track.",
+        **INCIDENT_ACTIONS,
+    }
+    for name, description in help_text.items():
+        command = commands.add_parser(name, help=description, description=description)
         command.add_argument("--root", type=Path, default=ROOT)
         command.add_argument("--track", required=name not in ("replay", "report"))
+        if name == "incidents":
+            command.add_argument("--all", action="store_true", help="Include resolved and superseded incidents.")
+        if name in INCIDENT_ACTIONS:
+            command.add_argument("--incident", required=True, help="ID from the track's incidents list.")
+        if name == "snooze":
+            command.add_argument("--until", required=True, metavar="YYYY-MM-DD")
         if name == "report":
             command.add_argument("--unhealthy", action="store_true")
         if name == "inspect":
@@ -47,13 +70,30 @@ def main() -> int:
     try:
         if args.track is not None:
             observations.validate_track(args.track)
-        if args.command in ("report", "inspect"):
+        if args.command in ("report", "inspect", "incidents"):
             from health import reports
 
             if args.command == "report":
                 print(reports.report(args.root, args.track, args.unhealthy))
+            elif args.command == "incidents":
+                print(reports.incident_list(args.root, args.track, include_closed=args.all))
             else:
                 print(reports.inspect_source(args.root, args.track, args.source))
+            return 0
+        if args.command in INCIDENT_ACTIONS:
+            from health import incidents, reports
+
+            if args.command == "snooze" and observations.validate_date(args.until) <= today:
+                parser.error("--until must be a future date")
+            current = incidents.act(args.root, args.track, args.incident, args.command, today,
+                                    until=getattr(args, "until", None))
+            try:
+                reports.render(args.root, current)
+            except DATA_ERRORS:
+                print("Incident preference saved. Run rebuild for this track to refresh the reports.",
+                      file=sys.stderr)
+                return 1
+            print("Incident preference saved.")
             return 0
         if args.command == "backfill":
             print(json.dumps(observations.backfill(args.root, args.track)))
@@ -81,8 +121,12 @@ def main() -> int:
             from health import reports
 
             reports.render(args.root, current)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
-        print("Source health data unavailable.", file=sys.stderr)
+    except DATA_ERRORS:
+        if args.command in INCIDENT_ACTIONS:
+            print("Could not complete the update. Check the track's incidents list and command arguments.",
+                  file=sys.stderr)
+        else:
+            print("Source health data unavailable.", file=sys.stderr)
         return 1
     return 0
 

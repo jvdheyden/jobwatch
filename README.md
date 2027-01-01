@@ -149,16 +149,17 @@ bash scripts/run_track.sh --track <track-slug> --delivery logseq --delivery emai
 bash scripts/run_track.sh --track <track-slug> --delivery logseq --delivery telegram
 ```
 
-### Source health
+### Job site status
 
-Fresh discovery runs update `tracks/<track-slug>/source_health.md` with source
-status, problems that persist across checks, and confirmed recoveries. Availability,
-enumeration and description coverage are assessed separately. Description counts
-refer to emitted candidates. Unknown or stale evidence can require another check.
+Each fresh search updates the **Job site status** report in
+`tracks/<track-slug>/source_health.md`. It shows whether Jobwatch could check
+each site, finish searching its listings and read the descriptions of matching
+jobs. Use the issue ID in the report to manage reminders.
 
 ```bash
 ./.venv/bin/python scripts/source_health.py report --track <track-slug>
 ./.venv/bin/python scripts/source_health.py report --unhealthy
+./.venv/bin/python scripts/source_health.py incidents --track <track-slug>
 ./.venv/bin/python scripts/source_health.py inspect --track <track-slug> --source <source-id>
 ```
 
@@ -234,12 +235,17 @@ bash scripts/install_scheduler.sh
 
 `configure_schedule.py` keeps one active schedule entry per track, replaces that track's old entry, and preserves other scheduled tracks.
 
-## Source health in digests
+## Job site updates in digests
 
 Markdown, email and Telegram digests flag persistent source problems when they
 first appear or worsen, and report confirmed recoveries. Each digest shows up to
-three changes for its own track, with a suggested next step and a count of any
-others. Unchanged issues stay in `tracks/<track-slug>/source_health.md`.
+three changes for its own track and a count of any others. Under **Job site
+updates**, ⚠️ flags a problem to investigate, ℹ️ indicates an advisory and
+✅ marks a return to normal. You can ask Jobwatch to investigate a site or
+[mark an issue as seen or snooze reminders](docs/source-health.md#managing-incidents).
+Muted sites keep their normal check schedule and remain in
+`tracks/<track-slug>/source_health.md`.
+After a snooze, a fresh check can trigger one reminder if the problem persists.
 
 These notices require a fresh monitored run. Historical exports and custom inputs
 omit them. The operator overview across tracks stays local. Health checks never
@@ -306,7 +312,7 @@ If you prefer a password manager, point `JOB_AGENT_TELEGRAM_BOT_TOKEN_CMD` at it
 
 Logseq delivery copies the rendered daily digest and ranked overview into a Logseq graph.
 When the current track report is available, the same sync updates the stable
-`<Track Name> Source Health` page. Only the digest gets a journal entry.
+`<Track Name> Source Health` page with the job site status report. Only the digest gets a journal entry.
 The health page includes a checksum in an HTML comment. Sync leaves existing
 personal pages and edited reports untouched. To resume updates, move the page
 with your notes to a different name before the next run.

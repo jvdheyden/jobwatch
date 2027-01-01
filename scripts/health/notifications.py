@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 import tempfile
 
-from health import reports
+from health import reports, wording
 
 
 _LIMIT = 3
@@ -44,13 +44,11 @@ def _current(root: Path, track: str, stamp: str, run_id: str) -> tuple[dict, lis
     ):
         raise ValueError("Source health configuration changed.")
     for source in current["sources"]:
-        source["reasons"] = sources[source["source_id"]]["reasons"]
+        source["reasons"] = reports._codes(sources[source["source_id"]]["reasons"], _CONCERNS)
     return current, payload["changes"]
 
 
 def _notice(source: dict, change: dict, stamp: str, run_id: str) -> str | None:
-    from health.evaluation import ADVICE
-
     evidence = source["evidence"]
     if (
         source["stale"] or source["last_checked"] != stamp
@@ -64,20 +62,23 @@ def _notice(source: dict, change: dict, stamp: str, run_id: str) -> str | None:
         return None
 
     kind, code, state = change.get("kind"), change.get("action_code"), source["overall"]
+    status = source.get("incident", {}).get("status")
     if kind == "recovered":
         if code != "recovered" or state != "healthy" or source["last_recovered"] != stamp:
             return None
-        label = kind
-    elif kind in ("new", "worsened") and code in _CONCERNS and code in source["reasons"]:
+        icon = "✅"
+    elif kind in ("new", "worsened", "reminder") and code in source["reasons"]:
         if not source["persistent"] or state not in ("degraded", "failing"):
             return None
-        label = f"{kind}, {state}"
+        if status in ("acknowledged", "snoozed", "recovering") or (kind == "reminder" and not status):
+            return None
+        icon = wording.ATTENTION if status == "attention_required" else "ℹ️"
     else:
         return None
     # The change can concern a different dimension from the dominant issue.
     # Only use controlled advice, never saved explanations or diagnostic text.
-    impact, action = ADVICE[code]
-    return f"{source['source']} ({label}). {impact} {action}"
+    prefix = {"reminder": "Reminder · ", "worsened": "The problem has worsened. "}.get(kind, "")
+    return f"{icon} {source['source']} — {prefix}{wording.explanation(code, source)}"
 
 
 def digest_notices(root: Path, track: str, stamp: str, run_id: str, digest: dict) -> tuple[str, ...]:
@@ -91,10 +92,11 @@ def digest_notices(root: Path, track: str, stamp: str, run_id: str, digest: dict
         for change in changes:
             source = sources[change["source_id"]]
             if line := _notice(source, change, stamp, run_id):
-                notices[source["source_id"]] = (_PRIORITY.index(source["overall"]), line)
-        lines = [line for _, line in sorted(notices.values())[:_LIMIT]]
+                advisory = source.get("incident", {}).get("status") == "monitoring"
+                notices[source["source_id"]] = (_PRIORITY.index(source["overall"]), advisory, source["source"], line)
+        lines = [line for _, _, _, line in sorted(notices.values())[:_LIMIT]]
         if len(notices) > _LIMIT:
-            lines.append(f"{len(notices) - _LIMIT} more in the track's source health report.")
+            lines.append(f"{len(notices) - _LIMIT} more in your job site status report.")
         return tuple(lines)
     except Exception:
         # Keep optional monitoring failures and private diagnostics out of delivery.
@@ -104,7 +106,9 @@ def digest_notices(root: Path, track: str, stamp: str, run_id: str, digest: dict
 def markdown_section(notices: tuple[str, ...]) -> str:
     if not notices:
         return ""
-    return "\n## Source health changes\n\n" + "".join(f"- {reports._md(line)}\n" for line in notices)
+    lines = "".join(f"- {reports._md(line)}\n" for line in notices)
+    tip = wording.guidance(notices)
+    return f"\n## {wording.UPDATES_TITLE}\n\n{lines}" + (f"\n*{tip}*\n" if tip else "")
 
 
 _PAGE_MARKER = b"<!-- jobwatch-source-health "

@@ -540,7 +540,7 @@ def test_standalone_workflow_smoke_uses_same_agent_boundary(repo_root, tmp_path,
     assert read(root, 'tracks/test_workflow/seen_jobs.json')['jobs'][0]['title'] == 'Cryptography Advisor'
 
 
-def test_persistent_source_failure_is_visible_even_without_a_review_queue(workflow):
+def test_persistent_source_failure_is_visible_even_without_a_review_queue(workflow, run_cmd):
     root, board, run = workflow
     board["status"] = 503
     store = "artifacts/source-health"
@@ -556,11 +556,20 @@ def test_persistent_source_failure_is_visible_even_without_a_review_queue(workfl
         page = root / "graph/pages/Demo Source Health.md"
         assert page.read_bytes().startswith((root / "tracks/demo/source_health.md").read_bytes())
         digest = (root / f"tracks/demo/digests/{day}.md").read_text()
-        assert ("Source health changes" in digest) == (expected == "failing")
+        assert ("Job site updates" in digest) == (expected == "failing")
         assert (root / f"graph/pages/Demo Job Digest {day}.md").read_text() == digest
     assert not (root / "agent-invocations.txt").exists()
     assert "Local Careers" in (root / store / "overview.md").read_text()
     assert "source_health" not in read(root, "artifacts/digests/demo/2030-01-16.json")
+    assert "⚠️ Local Careers" in digest and "snooze reminders" in digest
+    incident_id = current["sources"][0]["incident"]["id"]
+    result = run_cmd(
+        str(root / ".venv/bin/python"), str(root / "scripts/source_health.py"), "snooze",
+        "--track", "demo", "--incident", incident_id, "--until", "2030-01-18",
+        env=os.environ | {"JOB_AGENT_ROOT": str(root), "JOB_AGENT_TODAY": "2030-01-16"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert (root / "tracks/demo/digests/2030-01-16.md").read_text() == digest
 
     # A new attempt can reuse the structured digest. It must not repeat the warning.
     structured = root / "artifacts/digests/demo/2030-01-16.json"
@@ -568,5 +577,17 @@ def test_persistent_source_failure_is_visible_even_without_a_review_queue(workfl
     result, log = run("2030-01-16")
     assert result.returncode == 0, log
     assert structured.read_bytes() == previous
-    assert "Source health changes" not in (root / "tracks/demo/digests/2030-01-16.md").read_text()
+    assert "Job site updates" not in (root / "tracks/demo/digests/2030-01-16.md").read_text()
     assert read(root, f"{store}/current/demo.json")["sources"][0]["persistent"]
+
+    # A muted incident still gets fresh checks. Its reminder survives review finalization.
+    for day, expected in (("2030-01-17", []), ("2030-01-18", ["reminder"])):
+        result, log = run(day)
+        assert result.returncode == 0, log
+        current = read(root, f"{store}/current/demo.json")
+        source, = current["sources"]
+        assert source["last_checked"] == day and source["incident"]["id"] == incident_id
+        assert [change["kind"] for change in current["changes"]] == expected
+        digest = (root / f"tracks/demo/digests/{day}.md").read_text()
+        assert ("⚠️ Local Careers" in digest and "Reminder" in digest) == bool(expected)
+        assert (root / f"graph/pages/Demo Job Digest {day}.md").read_text() == digest
