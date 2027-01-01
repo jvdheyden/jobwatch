@@ -217,6 +217,7 @@ def verify(before: tuple[dict, dict], after: tuple[dict, dict], staged: dict) ->
 def _worker(directory: Path, runtime: Path, reviewer: str, budget: int, action: str) -> int:
     """One process shares admission, path denials and a deadline across both steps."""
     import eval_source_quality
+    import provider_repair
 
     inputs = read_json_payload(directory / "inputs.json")
     observations.validate_track(inputs["track"])
@@ -226,11 +227,17 @@ def _worker(directory: Path, runtime: Path, reviewer: str, budget: int, action: 
     policy = RequestPolicy(runtime / "origins")
     common = ["--track", inputs["track"], "--today", inputs["date"], "--source=" + inputs["source"]["name"]]
     artifact = str(directory / "discovery.json")
+
+    def discover(source, terms, timeout):
+        if action == "repair-provider":
+            provider_repair.attest(directory, source.discovery_mode)
+        return provider_repair.record_feed(directory, source, terms, timeout)
+
     code = runner.main(
         [*common, "--output", artifact, "--discovery-budget-seconds", str(budget)],
         load_track_config_func=partial(runner.load_track_config, root=directory),
         filter_coverage_func=partial(filter_coverage_for_track, tracks_root=directory / "tracks"),
-        request_policy=policy,
+        request_policy=policy, discover_source_func=discover if action != "apply-config" else None,
     )
     if code:
         return code
@@ -240,7 +247,8 @@ def _worker(directory: Path, runtime: Path, reviewer: str, budget: int, action: 
         with request_budget(10, deadline=deadline, requests=40):
             return eval_source_quality.main(
                 [*common, "--artifact-path", artifact, "--output", str(directory / "evaluation.json"),
-                 "--reviewer", reviewer], maintenance=True, verify_present=action == "apply-config",
+                 "--reviewer", reviewer], maintenance=True, verify_present=action != "check",
+                 verify_missing=action == "repair-provider",
             )
     finally:
         policy_context.reset(token)

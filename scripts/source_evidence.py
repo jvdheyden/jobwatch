@@ -406,7 +406,8 @@ def latest_canary_check(record: dict, checks: dict | None) -> dict:
 
 
 def effective_canaries(canaries: list[dict], candidates: list[dict], *, today: str, timeout: int = 15,
-                       checks: dict | None = None, maintenance: bool = False, verify_present: bool = False) -> list[dict]:
+                       checks: dict | None = None, maintenance: bool = False, verify_present: bool = False,
+                       verify_missing: bool = False) -> list[dict]:
     """Resolve uncertain/stale evidence outside scheduled discovery; preserve stored records."""
     resolved = []
     for record in canaries:
@@ -423,7 +424,8 @@ def effective_canaries(canaries: list[dict], candidates: list[dict], *, today: s
         present = any(matches_posting(c, current) for c in candidates)
         stale = not current.get('expires_on') or current['expires_on'] < today or current.get('checked_on', '') > today
         needs_check = current.get('availability') != 'live' or stale or (not present and current.get('checked_on') != today)
-        confirm = verify_present and present and current.get("availability") == "live" and current.get("scope") == "in_scope"
+        confirm = ((verify_present and present or verify_missing and not present)
+                   and current.get("availability") == "live" and current.get("scope") == "in_scope")
         if confirm or (needs_check and not reviewed_today):
             observation = check_posting_availability(current, today=today, timeout=timeout, maintenance=maintenance)
             current.update(observation)

@@ -47,7 +47,8 @@ def resolve_reviewer_bin(explicit: str | None) -> Path | None:
     return resolve_agent_bin(explicit, role="reviewer")
 
 
-def main(argv: list[str] | None = None, *, maintenance: bool = False, verify_present: bool = False) -> int:
+def main(argv: list[str] | None = None, *, maintenance: bool = False,
+         verify_present: bool = False, verify_missing: bool = False) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--track", required=True, help="Track slug, e.g. core_crypto")
     parser.add_argument("--source", required=True, help="Source name exactly as it appears in the discovery artifact")
@@ -147,7 +148,7 @@ def main(argv: list[str] | None = None, *, maintenance: bool = False, verify_pre
                 canaries.append(explicit)
         resolved = effective_canaries(canaries, source.get("candidates", []), today=args.today, timeout=args.timeout_seconds,
                                       checks=integration.get("canary_checks", {}),
-                                      maintenance=maintenance, verify_present=verify_present)
+                                      maintenance=maintenance, verify_present=verify_present, verify_missing=verify_missing)
         active = [c for c in resolved if c.get("availability") == "live" and c.get("scope") == "in_scope"]
         active.sort(key=lambda c: any(matches_posting(candidate, c) for candidate in source.get("candidates", [])))
         args.canary_title = active[0].get("title", "") if active else ""

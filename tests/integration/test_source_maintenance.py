@@ -29,6 +29,7 @@ def read(path):
 class Site:
     def __init__(self, root, url):
         self.root = root
+        self.installation = REPO
         self.url = url
         self.folder = root / "tracks/example"
         self.folder.mkdir(parents=True)
@@ -80,7 +81,7 @@ class Site:
                 and not ({"maintenance", "discovery-state"} & set(p.relative_to(self.root).parts))}
 
     def command(self, action, *options, check=None, target="board"):
-        args = [sys.executable, str(REPO / "scripts/source_integration.py"), "--maintenance", action,
+        args = [sys.executable, str(self.installation / "scripts/source_integration.py"), "--maintenance", action,
                 "--track", "example", "--source-id", target, "--today", TODAY, *options]
         if check:
             args.extend(["--from-check", check["run_id"], "--approve", check["approval"]])
@@ -101,7 +102,7 @@ class Site:
             "schema_version": 1, "track": "example", "mode": "discover", "today": stamp,
             "generated_at": f"{stamp}T12:00:00Z", "sources": [{
                 "source": "Sample Jobs", "source_id": "board", "source_url": self.url + "/openings",
-                "discovery_mode": "html", "status": status, "due_today": True, "cadence_group": "every_month",
+                "discovery_mode": self.source["discovery_mode"], "status": status, "due_today": True, "cadence_group": "every_month",
                 "enumerated_jobs": 0, "matched_jobs": 0, "candidates": [],
             }], "source_health": {"run_id": run_id, "sources": {
                 "board": {"duration_ms": 8, "config_fingerprint": identity["config_fingerprint"]},

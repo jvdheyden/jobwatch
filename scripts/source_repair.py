@@ -157,12 +157,15 @@ def decide_repair(
     track_terms: list[str],
     supported_modes: Collection[str] = (),
     reviewed_values: dict[str, Any] | None = None,
+    corroborated_title_omission: bool = False,
 ) -> RepairDecision:
     """Route one evaluator result without changing configuration or evidence.
 
     Pass reviewed_values only from this workflow's concrete, reviewed inputs
     for the ticket's strategy. Evaluator suggestions can yield a proposal for
     review. Only a proposal made with reviewed values yields kind="config".
+    Only maintenance supplies corroborated_title_omission, after matching an
+    independent in-scope title to a raw listing with a missing title field.
     The caller owns authorization, persistence and verification.
     """
     status = evaluation.get("final_status")
@@ -199,6 +202,8 @@ def decide_repair(
         checks = {name for name in failing_checks if isinstance(name, str)} if isinstance(failing_checks, list) else set()
         evidence = ticket.get("primary_evidence")
         if isinstance(evidence, list) and any(isinstance(item, str) and item.strip() for item in evidence):
+            if corroborated_title_omission and "canary_present" in checks:
+                return RepairDecision("provider", "An independent matching title was omitted from the listing response.")
             if checks & _PROVIDER_DEFECT_CHECKS or _reviewer_provider_defect(ticket, checks):
                 return RepairDecision("provider", "The evaluator reports an actionable provider defect.")
     return RepairDecision("insufficient", "The evaluator did not establish an actionable provider defect.")

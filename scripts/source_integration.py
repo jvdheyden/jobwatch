@@ -4,6 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import difflib
+from hashlib import sha256
+import shutil
+import tempfile
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 import json
@@ -18,6 +22,7 @@ from typing import Any
 from uuid import uuid4
 
 import maintenance_evidence as evidence
+import provider_repair as repair
 from agent_provider import build_coder_command, resolve_agent_bin, resolve_agent_provider, resolve_model_policy
 from candidate_reviews import file_fingerprint, fingerprint
 from discover.constants import DEFAULT_TIMEOUT_SECONDS
@@ -25,7 +30,7 @@ from discover.core import SourceConfig
 from discover.registry import load_registry
 from discover.track_filters import applicable_rules
 from health import evaluation, incidents, observations, reports
-from runtime_env import RuntimeEnvError, apply_runtime_env
+from runtime_env import RuntimeEnvError, apply_runtime_env, resolve_runtime_env
 from source_config import (
     SourceConfigError, file_lock, load_source_state, load_sources_config, normalize_sources_payload,
     read_json_payload, render_sources_markdown, write_json_atomic,
@@ -1251,6 +1256,12 @@ def _history(parent: Path, inputs: dict) -> list[dict]:
         active = run.get("proposed_scope") == scope
         if run["scope"] != scope and not (active and run["status"] in {"committing", "applied"}):
             continue
+        if run["action"] == "repair-provider" and run.get("candidate_sha256"):
+            try:
+                current = file_fingerprint(repair.provider_file(inputs["source"]["discovery_mode"]))
+                run["provider_matches_now"] = current == run["candidate_sha256"]
+            except _MAINTENANCE_ERRORS:
+                run["provider_matches_now"] = None
         history.append(dict(run, proposed_settings_active=active,
                             attempted=(parent / run["run_id"] / "attempt").exists()))
     return history
@@ -1267,6 +1278,8 @@ def _new_run(parent: Path, inputs: dict, args: argparse.Namespace) -> tuple[Path
         "scope": _scope(inputs), "terms": inputs["terms"], "reviewer": args.reviewer,
         "from_check": args.from_check,
     }
+    if args.maintenance == "repair-provider":
+        summary.update(scope_authorized=args.provider_scope, approval=args.approve)
     write_json_atomic(pending / "request.json", summary)
     summary["status"] = "running"
     write_json_atomic(pending / "summary.json", summary)
@@ -1278,11 +1291,19 @@ def _cancel_worker(signum, frame):
     raise KeyboardInterrupt("Maintenance cancelled.")
 
 
-def _run_worker(command, directory, budget):
+def _run_worker(command, directory, budget, *, clean=False):
     # The worker may have a browser or paid reviewer below it. A timeout
     # must also stop those descendants when their Python watchdog exits.
     env = {**os.environ, "JOB_AGENT_ROOT": str(directory)}
-    with (directory / "worker.log").open("w") as log, subprocess.Popen(
+    if clean:
+        env = {"HOME": str(directory), "TMPDIR": str(directory),
+               "JOB_AGENT_ROOT": str(directory), "PATH": os.defpath,
+               "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+        # Preserve the offline test guard without inheriting arbitrary import paths.
+        if "-m" in command or any(Path(p).parts[-2:] == ("tests", "offline")
+                                  for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)):
+            env["PYTHONPATH"] = str(REPO_ROOT / "tests/offline")
+    with (directory / "worker.log").open("a") as log, subprocess.Popen(
         command, cwd=directory, env=env, stdout=subprocess.PIPE, stderr=log, start_new_session=True,
     ) as worker:
         previous = signal.signal(signal.SIGTERM, _cancel_worker)
@@ -1294,14 +1315,14 @@ def _run_worker(command, directory, budget):
             signal.signal(signal.SIGTERM, previous)
 
 
-def _investigate(directory: Path, inputs: dict, summary: dict, root: Path) -> tuple[dict, dict]:
+def _investigate(directory: Path, inputs: dict, summary: dict, root: Path, *, installation=None) -> tuple[dict, dict]:
     for path, payload in evidence.staged_files(directory, inputs).items():
         write_json_atomic(path, payload)
     runtime = root / "artifacts/discovery-state"
     budget = min(1800, positive_timeout_seconds(os.environ.get("DISCOVERY_TIMEOUT_SECS", "1800")))
-    command = [resolve_repo_python(), str(REPO_ROOT / "scripts/maintenance_evidence.py"),
+    command = [resolve_repo_python(), str((installation or REPO_ROOT) / "scripts/maintenance_evidence.py"),
                str(runtime), summary["reviewer"], str(budget), summary["action"]]
-    code, stdout = _run_worker(command, directory, budget)
+    code, stdout = _run_worker(command, directory, budget, clean=installation is not None)
     summary["exit_code"] = code
     evidence.require(code in (0, 1), f"Worker stopped with exit code {code}.")
     row, result = evidence.read_result(directory, inputs, summary)
@@ -1315,13 +1336,31 @@ def _investigate(directory: Path, inputs: dict, summary: dict, root: Path) -> tu
     return row, result
 
 
-def _diagnose(inputs: dict, row: dict, result: dict) -> dict:
+def _coder_policy():
+    # .env.local is trusted installation configuration. Never load delivery secrets.
+    policy = resolve_model_policy(None, "coder", env=resolve_runtime_env(load_secrets=False))
+    return dict(provider=policy.provider, model=policy.model, reasoning=policy.reasoning,
+                attempts=2, timeout=600, idle=90)
+
+
+def _diagnose(directory: Path, inputs: dict, row: dict, result: dict) -> dict:
     source = inputs["source"]
     decision = decide_repair(source, result, track_terms=inputs["track_terms"], supported_modes=load_registry())
     diagnosis = {"decision": decision.kind, "note": decision.note}
     ticket = result.get("integration_ticket")
     if ticket:
         diagnosis.update(strategy=ticket["suggested_strategy"], failures=ticket["failing_checks"])
+    if ticket and ticket["suggested_strategy"] == "dedicated_provider_logic" and (directory / "feed.json").is_file():
+        try:
+            plan = repair.proposal(directory, inputs, row, result)
+            policy = _coder_policy()
+        except _MAINTENANCE_ERRORS as exc:
+            diagnosis["provider_limitation"] = str(exc)
+        else:
+            diagnosis.update(decision="provider", provider_plan=plan, coding=policy,
+                             note="The listing feed contains independently confirmed fields missing from the provider output.",
+                             impact="A coding model can incur API charges. Installation affects every site sharing this provider.")
+        return diagnosis
     proposed = decision.proposed_source
     if not proposed:
         return diagnosis
@@ -1342,9 +1381,11 @@ def _diagnose(inputs: dict, row: dict, result: dict) -> dict:
     return diagnosis
 
 
-def _approval(directory: Path, summary: dict, inputs: dict, row: dict, result: dict) -> str:
+def _approval(directory: Path, summary: dict, inputs: dict, row: dict, result: dict, scope=None) -> str:
     # Bind approval to the actual observations and displayed changes, never to a user-supplied path.
-    return fingerprint([directory.name, inputs, row, result, {k: v for k, v in summary.items() if k != "approval"}])
+    fields = {k: v for k, v in summary.items() if k not in {"approval", "provider_approvals"}}
+    payload = [directory.name, inputs, row, result, fields]
+    return fingerprint(["repair-provider", scope, *payload] if scope else payload)
 
 
 def _approved(parent: Path, inputs: dict, raw: dict, args: argparse.Namespace) -> tuple[dict, tuple, dict]:
@@ -1352,13 +1393,20 @@ def _approved(parent: Path, inputs: dict, raw: dict, args: argparse.Namespace) -
     checks = (s for s in _runs(parent, source["id"]) if s["action"] == "check")
     check = next(checks, None)
     evidence.require(check and check["run_id"] == args.from_check and check["status"] == "checked"
-                     and check.get("approval") == args.approve and _local_day() == args.today == check["date"]
+                     and _local_day() == args.today == check["date"]
                      and check["incident"] == args.incident, "Expected the latest approved check for this target today.")
     path = parent / check["run_id"]
     evidence.require(read_json_payload(path / "inputs.json") == inputs, "Source settings or evidence changed.")
     row, result = evidence.read_result(path, inputs, check)
-    diagnosis = _diagnose(inputs, row, result)
-    evidence.require(diagnosis.get("eligible") and diagnosis == check["diagnosis"]
+    diagnosis = _diagnose(path, inputs, row, result)
+    if args.maintenance == "repair-provider":
+        scope = args.provider_scope
+        evidence.require(diagnosis.get("provider_plan") and diagnosis == check["diagnosis"]
+                         and check.get("provider_approvals", {}).get(scope) == args.approve
+                         and _approval(path, check, inputs, row, result, scope) == args.approve,
+                         "Stale or changed provider repair authorization.")
+        return inputs, (row, result), diagnosis
+    evidence.require(check.get("approval") == args.approve and diagnosis.get("eligible") and diagnosis == check["diagnosis"]
                      and _approval(path, check, inputs, row, result) == args.approve, "Stale or changed proposal.")
     decision = decide_repair(source, result, track_terms=inputs["track_terms"], supported_modes=load_registry(),
                              reviewed_values=result["integration_ticket"]["config_suggestion"])
@@ -1426,6 +1474,192 @@ def _commit_config(root, args, parent, directory, summary, staged, before, after
         summary["reports_pending"] = False
 
 
+def _reproduce(directory, inputs, root, installation, plan, digest):
+    directory.mkdir()
+    run = dict(action="repair-provider", reviewer="off", started=datetime.now(timezone.utc).isoformat())
+    sample = _investigate(directory, inputs, run, root, installation=installation)
+    evidence.require(read_json_payload(directory / "provider.json") == {
+        "path": str(installation / plan["file"]), "sha256": digest,
+    }, "Discovery did not load the expected registered provider.")
+    run["provider_sha256"] = digest
+    write_json_atomic(directory / "result.json", run)
+    return run, sample
+
+
+def _regression(installation, directory, plan, digest):
+    script = installation / "scripts/provider_repair.py"
+    code, stdout = _run_worker([resolve_repo_python(), str(script)], directory, 30, clean=True)
+    evidence.require(code == 0, "Could not replay the isolated provider regression.")
+    result = json.loads(stdout)
+    evidence.require(result["provider"] == digest, "Regression ran a different provider.")
+    return repair.target_results(result["sample"]["candidates"], plan["targets"])
+
+
+def _contracts(installation, modes):
+    suites = ["tests/contract/test_source_contract.py", "tests/contract/test_provider_pacing.py"]
+    command = [resolve_repo_python(), "-m", "pytest", "-q", *suites, "-k", " or ".join(modes)]
+    code, output = _run_worker(command, installation, 120, clean=True)
+    (installation.parent / "contracts.log").write_bytes(output)
+    evidence.require(code == 0, "Provider contracts did not pass. See contracts.log.")
+
+
+def _generate_edits(loop, step, policy, plan, retry, record, save):
+    logs = step / "stdout.jsonl", step / "stderr.log", step / "message.txt"
+    command = [resolve_repo_python(), "-I", "-S", str(REPO_ROOT / "scripts/repair_model.py")]
+    request = {"key": os.environ["OPENAI_API_KEY"], "model": policy["model"],
+               "reasoning": {"effort": policy["reasoning"]}, "input": repair.model_input(plan, retry)}
+    workspace = step / "worker"
+    workspace.mkdir(mode=0o700)
+    previous = signal.signal(signal.SIGTERM, _cancel_worker)
+    try:
+        loop.run(lambda: _launch_coder(command, json.dumps(request), workspace, {}, *logs[:2], isolated=True),
+                 record, logs, save)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    evidence.require(loop.complete(record), record.get("coding_error", "Coding failed."))
+    return json.loads(logs[2].read_text())
+
+
+def _verify_candidate(step, baseline, inputs, root, plan, proposed, digest, record, save):
+    # Only trusted implementation and tests enter this fresh interpreter tree.
+    with tempfile.TemporaryDirectory(dir=step) as temp:
+        stage = Path(temp)
+        for folder in ("scripts", "tests"):
+            shutil.copytree(REPO_ROOT / folder, stage / folder,
+                            ignore=shutil.ignore_patterns("__pycache__", "local", "tmp", ".pytest_cache"))
+        candidate_path = stage / plan["file"]
+        candidate_path.write_bytes(proposed)
+        green = _regression(stage, baseline, plan, digest)
+        record.update(regression_after=green, contracts="running")
+        _contracts(stage, plan["modes"])
+        record.update(contracts="passed", rediscovery_invoked=True)
+        save()
+        verification = step / "verified"
+        result, after = _reproduce(verification, inputs, root, stage, plan, digest)
+        evidence.require(file_fingerprint(candidate_path) == digest, "Staged implementation changed.")
+    return green, result, after
+
+
+def _repair_provider(root, args, directory, summary, inputs, before):
+    diagnosis = summary["diagnosis"]
+    plan, policy = diagnosis["provider_plan"], diagnosis["coding"]
+    evidence.require(root == REPO_ROOT, "Run this repair in the installation containing the selected track.")
+    evidence.require(policy["provider"] == "codex" and os.environ.get("OPENAI_API_KEY"),
+                     "Isolated repair needs the Codex provider and a separately billed OPENAI_API_KEY in the "
+                     "environment. No local coding CLI was launched. Keep the private diagnosis for review.")
+    path = repair.provider_file(inputs["source"]["discovery_mode"])
+    original = path.read_bytes()
+    evidence.require(sha256(original).hexdigest() == plan["base"], "Local provider changed.")
+    (directory / "original.py").write_bytes(original)
+    loop = CodingLoop(policy["attempts"], policy["timeout"], policy["idle"], isolated=True)
+    retry = None
+
+    def save():
+        write_json_atomic(directory / "summary.json", summary)
+
+    @contextmanager
+    def authorized():
+        with _locked_inputs(root, args) as (raw, current):
+            expected = _approved(directory.parent, current, raw, args)
+            evidence.require(expected == (inputs, before, diagnosis)
+                             and (directory.parent / args.from_check / "attempt").read_text() == directory.name,
+                             "Repair authorization changed.")
+            yield
+
+    while not loop.exhausted:
+        with authorized():
+            step = directory / f"attempt-{loop.used + 1}"
+            step.mkdir()
+            summary.update(phase="reproducing")
+            save()
+        baseline = step / "baseline"
+        run, fresh = _reproduce(baseline, inputs, root, REPO_ROOT, plan, plan["base"])
+        repair.validate_sample(before, fresh, inputs)
+        current = repair.proposal(baseline, inputs, *fresh)
+        evidence.require(current == dict(plan, feed=current["feed"]), "Provider defect or repair strategy changed.")
+        red = _regression(REPO_ROOT, baseline, plan, plan["base"])
+        evidence.require(not any(ok for items in red.values() for ok in items.values()),
+                         "The raw adapter regression did not reproduce every omission.")
+        with authorized():
+            evidence.require(evidence.read_result(baseline, inputs, run) == fresh
+                             and fingerprint(read_json_payload(baseline / "feed.json")) == current["feed"],
+                             "Reproduction evidence changed.")
+        record = {"directory": step.name, "baseline": run, "regression_before": red,
+                  "coding_provider": policy["provider"], "coding_model": policy["model"]}
+        summary["attempts"].append(record)
+        summary.update(phase="coding", status="running")
+        try:
+            save()
+            edits = _generate_edits(loop, step, policy, plan, retry, record, save)
+            proposed = repair.candidate(original, plan, edits)
+            digest = sha256(proposed).hexdigest()
+            record.update(candidate_sha256=digest, edits=edits, files_touched=[plan["file"]])
+            diff = difflib.unified_diff(original.decode().splitlines(True), proposed.decode().splitlines(True),
+                                        "a/" + plan["file"], "b/" + plan["file"])
+            (step / "candidate.patch").write_text("".join(diff))
+            if retry and digest == summary.get("candidate_sha256"):
+                summary["status"] = "exhausted"
+                raise ValueError("The agent repeated the same failed edit.")
+            summary.update(phase="verifying", patch_state="candidate", candidate_sha256=digest)
+            save()
+            verification = step / "verified"
+            green, result, after = _verify_candidate(step, baseline, inputs, root, plan, proposed, digest, record, save)
+            row, evaluation_result = after
+            live = repair.target_results(row["candidates"], plan["targets"])
+            raw = read_json_payload(verification / "raw.json")
+            raw_live = repair.target_results(raw["candidates"], plan["targets"])
+            record.update(verification=result, live=live, raw_live=raw_live)
+            summary["status"] = "inconclusive"
+            repair.validate_sample(fresh, after, inputs)
+            remaining = [target for target in plan["targets"] if not (
+                green[target["dimension"]][target["url"]] and live[target["dimension"]][target["url"]]
+                and raw_live[target["dimension"]][target["url"]])]
+            summary["unresolved"] = [t["url"] for t in remaining]
+            if remaining:
+                summary["status"] = "exhausted" if loop.exhausted else "inconclusive"
+                evidence.require(len(remaining) < len(plan["targets"]) and not loop.exhausted,
+                                 "The provider did not recover all affected jobs and role text.")
+                # A further attempt is justified only by measurable partial progress
+                # on this exact defect and a remaining affirmative provider decision.
+                residual = repair.proposal(verification, inputs, *after)
+                evidence.require(residual["targets"] == remaining, "The remaining repair strategy changed.")
+                retry = {"edits": edits, "unresolved": sorted({t["dimension"] for t in remaining})}
+                record["error"] = "Partial repair. Affected fields still missing."
+                loop.failure(inputs["track"], summary["source"], args.today, fresh[1]["integration_ticket"],
+                             record, step / "postmortem.json")
+                summary["status"] = "running"
+                continue
+            evidence.require(evaluation_result["final_status"] == "pass", "Other quality problems remain.")
+            summary.update(status="running", verification="passed", patch_state="staged", phase="verified",
+                           patch=f"{step.name}/candidate.patch")
+            save()
+            with file_lock(root / "artifacts/maintenance" / path.name), authorized():
+                evidence.require(evidence.read_result(baseline, inputs, run) == fresh
+                                 and evidence.read_result(verification, inputs, result) == after
+                                 and read_json_payload(verification / "raw.json") == raw
+                                 and fingerprint(read_json_payload(baseline / "feed.json")) == current["feed"],
+                                 "Repair evidence changed.")
+                if args.provider_scope == "activate":
+                    summary["status"] = "committing"
+                    save()
+                    repair.activate(path, original, proposed)
+                    summary["patch_state"] = "active"
+                summary.update(status="successful", phase="finished")
+                return
+        except (*_MAINTENANCE_ERRORS, KeyboardInterrupt) as exc:
+            record["error"] = str(exc) or type(exc).__name__
+            if record.get("contracts") == "running":
+                record["contracts"] = "failed"
+            if summary["status"] == "committing":
+                if file_fingerprint(path) == digest:
+                    summary.update(status="successful", patch_state="active")
+                else:
+                    summary["status"] = "blocked"
+            loop.failure(inputs["track"], summary["source"], args.today, fresh[1]["integration_ticket"],
+                         record, step / "postmortem.json")
+            raise
+
+
 def _maintenance(root: Path, args: argparse.Namespace) -> int:
     parent = root / "artifacts/maintenance" / args.track
     folder = root / "tracks" / args.track
@@ -1438,27 +1672,41 @@ def _maintenance(root: Path, args: argparse.Namespace) -> int:
         print(json.dumps({"attempts": _history(parent, inputs)}, indent=2))
         return 0
     with _locked_inputs(root, args) as (raw, inputs):
-        if args.maintenance == "apply-config":
+        if args.maintenance in {"apply-config", "repair-provider"}:
             staged, before, diagnosis = _approved(parent, inputs, raw, args)
             claim = parent / args.from_check / "attempt"
             evidence.require(not claim.exists(), "This check already has an attempt. Inspect history.")
         directory, summary = _new_run(parent, inputs, args)
-        if args.maintenance == "apply-config":
+        if args.maintenance in {"apply-config", "repair-provider"}:
             with claim.open("x") as handle:
                 handle.write(directory.name)
-            summary.update(diagnosis=diagnosis, proposed_scope=_scope(staged), approval=args.approve)
+            summary.update(diagnosis=diagnosis, approval=args.approve)
+            if args.maintenance == "apply-config":
+                summary["proposed_scope"] = _scope(staged)
+            else:
+                summary.update(attempts=[], patch_state="none", unresolved=[
+                    t["url"] for t in diagnosis["provider_plan"]["targets"]
+                ])
+                write_json_atomic(directory / "inputs.json", inputs)
             write_json_atomic(directory / "summary.json", summary)
 
     try:
         if args.maintenance == "check":
             row, result = _investigate(directory, inputs, summary, root)
-            summary.update(status="checked", diagnosis=_diagnose(inputs, row, result))
+            summary.update(status="checked", diagnosis=_diagnose(directory, inputs, row, result))
             with _locked_inputs(root, args) as (_, current):
                 evidence.require(current == inputs, "Source settings or evidence changed during diagnosis.")
                 latest = next((s for s in _runs(parent, inputs["source"]["id"]) if s["action"] == "check"), None)
                 evidence.require(latest and latest["run_id"] == directory.name, "A newer check has started.")
             if summary["diagnosis"].get("eligible"):
                 summary["approval"] = _approval(directory, summary, inputs, row, result)
+            elif summary["diagnosis"].get("provider_plan"):
+                summary["provider_approvals"] = {
+                    scope: _approval(directory, summary, inputs, row, result, scope)
+                    for scope in ("stage", "activate")
+                }
+        elif args.maintenance == "repair-provider":
+            _repair_provider(root, args, directory, summary, inputs, before)
         else:
             after = _investigate(directory, staged, summary, root)
             summary["verification"] = "inconclusive"
@@ -1466,8 +1714,10 @@ def _maintenance(root: Path, args: argparse.Namespace) -> int:
             summary["verification"] = after[1]["verification"]
             _commit_config(root, args, parent, directory, summary, staged, before, after)
     except (*_MAINTENANCE_ERRORS, KeyboardInterrupt) as exc:
-        if summary["status"] not in {"committing", "applied"}:
-            summary["status"] = "failed"
+        if summary["status"] not in {"committing", "applied", "exhausted", "inconclusive", "successful"}:
+            summary["status"] = "blocked" if args.maintenance == "repair-provider" else "failed"
+        if args.maintenance == "repair-provider" and summary.get("phase") == "reproducing":
+            summary["status"] = "inconclusive"
         summary["error"] = str(exc) or type(exc).__name__
     try:
         write_json_atomic(directory / "summary.json", summary)
@@ -1480,21 +1730,24 @@ def _maintenance(root: Path, args: argparse.Namespace) -> int:
 def maintenance_main() -> int:
     parser = argparse.ArgumentParser(description="Investigate a configured site or verify one approved change.",
                                      allow_abbrev=False)
-    parser.add_argument("--maintenance", required=True, choices=("check", "apply-config", "history"))
+    parser.add_argument("--maintenance", required=True, choices=("check", "apply-config", "repair-provider", "history"))
     parser.add_argument("--track", required=True)
     parser.add_argument("--source-id", required=True)
     parser.add_argument("--today", default=_local_day())
     parser.add_argument("--incident")
     parser.add_argument("--from-check")
+    parser.add_argument("--provider-scope", choices=("stage", "activate"))
     parser.add_argument("--approve", help="Digest of the exact proposal authorized by the user")
     parser.add_argument("--reviewer", choices=("off", "force"), default="off",
                         help="force sends samples to the configured model and can incur charges")
     args = parser.parse_args()
-    if args.maintenance == "apply-config":
+    if (args.maintenance == "repair-provider") != bool(args.provider_scope):
+        parser.error("Only repair-provider requires --provider-scope stage or activate")
+    if args.maintenance in {"apply-config", "repair-provider"}:
         if not re.fullmatch("[0-9a-f]{32}", args.from_check or "") or not re.fullmatch("[0-9a-f]{64}", args.approve or ""):
-            parser.error("apply-config requires --from-check RUN --approve DIGEST")
+            parser.error("An approved repair requires --from-check RUN --approve DIGEST")
     elif args.from_check is not None or args.approve is not None:
-        parser.error("Only apply-config accepts --from-check and --approve")
+        parser.error("Only an approved repair accepts --from-check and --approve")
     if args.maintenance != "check" and args.reviewer != "off":
         parser.error("Model review is only available for an explicitly authorized check")
     try:
