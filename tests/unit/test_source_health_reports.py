@@ -231,7 +231,7 @@ def test_inspect_bounds_and_filters_attempts_and_omits_raw_text(tmp_path, monkey
     before = sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*"))
     text = inspect_source(tmp_path, "one", "board")
     assert "Latest assessment evidence" in text
-    assert "Observed reasons timeout" in text and "Inferred reasons access_denied" in text
+    assert "Observed reasons from description checks: timeout" in text and "Inferred reasons for the incomplete search: access_denied" in text
     assert "1/6 usable (1 ambiguous, 4 missing)" in text
     assert "2 queued, 1 reviewed" in text
     assert "Current streaks (2 missing)" in text

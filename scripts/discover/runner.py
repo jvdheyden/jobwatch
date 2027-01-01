@@ -53,10 +53,12 @@ def build_parser() -> argparse.ArgumentParser:
 def load_track_config(
     track: str,
     root: Path = ROOT,
+    *,
+    include_state: bool = True,
 ) -> tuple[list[SourceConfig], list[str], dict[str, SourceTermRule]]:
     track_dir = root / "tracks" / track
     config = load_sources_config(track_dir / "sources.json", track)
-    state = load_source_state(track_dir / "source_state.json", track)
+    state = load_source_state(track_dir / "source_state.json", track) if include_state else {}
     sources: list[SourceConfig] = []
     source_terms: dict[str, SourceTermRule] = {}
     for item in config["sources"]:

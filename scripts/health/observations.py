@@ -124,7 +124,7 @@ def _validate_identity(source: dict) -> None:
 
 def configured_sources(root: Path, track: str) -> list[dict]:
     """Identity for the current configuration, never used to reconstruct older scopes."""
-    sources, terms, overrides = load_track_config(validate_track(track), root)
+    sources, terms, overrides = load_track_config(validate_track(track), root, include_state=False)
     result = []
     for source in sources:
         effective = normalize_terms(terms, overrides.get(source.source_id) or overrides.get(source.source))

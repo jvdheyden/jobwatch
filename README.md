@@ -154,7 +154,14 @@ bash scripts/run_track.sh --track <track-slug> --delivery logseq --delivery tele
 Each fresh search updates the **Job site status** report in
 `tracks/<track-slug>/source_health.md`. It shows whether Jobwatch could check
 each site, finish searching its listings and read the descriptions of matching
-jobs. Use the issue ID in the report to manage reminders.
+jobs. If a digest shows **Job site updates**, you can ask Jobwatch “What's going
+on with IBM?” or “Why are so many IBM listings missing descriptions?” Jobwatch
+explains what it found in saved checks. You can also say “Snooze IBM for two
+weeks”, “I've seen this issue”, or “Resume notifications for IBM”. Site checks
+continue while reminders are paused.
+
+For command-line use, see the [reminder commands](docs/source-health.md#managing-incidents).
+Use the issue ID from the report to manage its reminders.
 
 ```bash
 ./.venv/bin/python scripts/source_health.py report --track <track-slug>

@@ -594,7 +594,11 @@ in `scripts/agent_provider.py`.
 `set-up` owns interactive new-track onboarding and the first digest.
 `discover-sources` recommends a bounded source pack for new or existing tracks.
 `existing-source-curation` owns existing-track additions, portfolio reviews and
-preference/retrieval reconciliation. Shared scripts own registration, evidence,
+preference/retrieval reconciliation. Its early job site maintenance branch uses
+the track-scoped health CLI for saved evidence and episode-specific reminder
+choices. The structured report index checks configured identity and scope against
+the saved views. Reminder actions still go through the track's incident ledger.
+Shared scripts own registration, evidence,
 quality checks and integration. Official-source/mode heuristics and the common
 operator procedure live in `shared/source_curation.md`.
 

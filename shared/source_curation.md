@@ -2,6 +2,10 @@
 
 Use this guide when a skill needs to identify the best official source URL for a track or choose a conservative `discovery_mode`.
 
+For questions about an existing **Job site updates** warning or its reminders,
+use the early job site maintenance branch in [existing-source-curation](../.agents/skills/existing-source-curation/SKILL.md#job-site-updates-and-reminders).
+It works from saved health evidence for the selected track.
+
 ## Official source priority
 
 - Start from the employer homepage when possible. Check the header, footer, and primary navigation for links such as `Careers`, `Jobs`, `Join us`, or `Work with us` before doing broader search.
