@@ -833,7 +833,78 @@ approved fields on the latest raw source record. The atomic replacement of
 `sources.json` is the commit point. Rendering `sources.md` and rebuilding
 health views can fail separately. A scope change can supersede an episode.
 Maintenance never records an observation, updates cadence or seen jobs,
-launches a coder, ranks or delivers.
+ranks or delivers. Only a separate provider authorization can start coding.
+
+### Local provider repair
+
+The curation conversation supplies informed consent. A check can identify
+one provider plan through `provider_repair.py` and `decide_repair`.
+The original evaluator strategy must support provider work. In addition
+to a demonstrated omission with role text from the official vacancy, a
+missing independent posting can qualify when its matching title appears
+in the actual listing under a corroborated alternate field. This extra
+input to the decision is private to maintenance. Rules, native filters or
+a title outside the current terms prevent automatic title repair. The
+first implementation handles one bounded JSON listing response (up to
+2 MiB serialized). Broader parser changes and pagination remain unsupported.
+
+The check has distinct `provider_approvals.stage` and
+`provider_approvals.activate` digests over action, scope, model policy,
+budget, module bytes, possible edits, targets and the original evidence.
+Both use the same exclusive claim as configuration repair. The coordinator
+requires the track in the installation being changed. Every dispatch
+revalidates the latest local-day claim, episode, input snapshot, eligibility
+and fresh evidence, including same-day missing and present canaries.
+
+The manual and maintenance paths share `CodingLoop` for bounded launches,
+activity monitoring, structured handoffs, failure classification and
+postmortems. Maintenance has at most two calls of 600 seconds with a
+90-second idle limit. Only independently measured partial progress with
+a still-eligible remaining defect permits another attempt. Each attempt
+has one fresh reproduction and at most one fresh patched verification.
+Both use the maintenance worker with its discovery deadline (at most
+1,800 seconds per run), normal request policy, enrichment limits and
+40-request evaluator budget. No model reviewer participates in repair.
+Offline replay has a 30-second limit per run and provider contracts 120 seconds.
+
+The trusted computing base includes the local installation, Python, tests
+and fixed HTTPS transport. The coding model has **no local process or
+tools**. Existing general coding CLIs have filesystem, command or network
+capabilities unsuitable for this role. With Codex policy, a fixed
+`repair_model.py` client runs under isolated Python with site imports off,
+empty environment and a private empty working directory. It uses the
+OpenAI Responses endpoint without redirects or tools. Only that client
+receives the API key from the coordinator over stdin. The request to the
+model contains selected extraction expressions, permitted field names and
+bounded retry feedback. There is no executable override or CLI fallback.
+The API account must have access to the selected model. Other providers or
+missing credentials stop locally.
+
+The model selects field additions at numbered syntax sites. The parent
+regenerates one module from existing lookups and an allowlist of title or
+description keys corroborated against the feed. It accepts no free-form Python,
+paths or tests. A private regression replays the captured response through
+the registered adapter before enrichment. Each target must fail on the
+original and pass on the patch. A fresh copy of the scripts and tests
+without bytecode caches runs registry extraction and pacing contracts for
+the modes sharing the module. Discovery records the registered callable's
+source path and digest. Verification checks raw and enriched results,
+official role excerpts, posting identities, previous usable descriptions,
+full terms, enumeration and independent canaries. Partial improvement
+is recorded separately for listings and descriptions.
+
+A verified diff stays private for `stage`. For `activate`, under a
+cross-track provider lock and the input locks, the parent rechecks evidence
+and module bytes. One same-directory atomic replacement changes only that
+module. A scheduled process sees the old or the new file. Ordinary editors
+do not participate in advisory locking, so avoid editing during the final
+replacement. The original, proposed diffs and per-attempt evidence remain
+private. `summary.json` includes the parent check, authorized scope,
+attempts, regression, contract and live results, unresolved jobs,
+`patch_state` and outcome. History compares current bytes with the candidate
+even after interruption. These are private local records containing source
+data. They carry no publication permission and are unsuitable for sharing
+without separate sanitization and review.
 
 ### Source integration artifacts
 

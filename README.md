@@ -168,6 +168,14 @@ Jobwatch test the agreed change privately and save it only if verification
 succeeds. Ask “What happened when we last tried to fix this?” to review
 [previous attempts](docs/source-health.md#recheck-one-site) without another search.
 
+Ask “Can you fix this automatically?” to see whether Jobwatch can repair
+a site reader. For supported missing titles or descriptions, Jobwatch can
+prepare a patch for review or install it after verification. You choose
+before any coding starts. This uses a separately billed OpenAI API model.
+An installed fix can affect other sites using the same reader. Ask “Did
+the repair work?” to see the [saved outcome](docs/source-health.md#automatic-local-repair).
+Scheduled checks confirm recovery. Local repair publishes nothing.
+
 For command-line use, see the [reminder commands](docs/source-health.md#managing-incidents).
 Use the issue ID from the report to manage its reminders.
 

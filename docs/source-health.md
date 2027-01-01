@@ -140,6 +140,56 @@ checking the settings, refresh failed reports with
 `scripts/render_sources_md.py --track T` or `scripts/source_health.py rebuild --track T`
 using the local Python environment.
 
+## Automatic local repair
+
+“Can you fix this automatically?” checks whether the saved evidence supports
+a repair. “Try to repair the missing descriptions” can start a fresh diagnosis.
+Jobwatch first explains the defect, the cost and which other sites could be
+affected. You can stop, ask for a verified patch for review, or authorize
+installation if it passes.
+
+The first supported cases are JSON feeds where a confirmed job's title or
+role text appears in a field that the reader missed. For example, an official
+page might describe the duties while the feed puts them under a new field
+name. Jobwatch checks the actual vacancy and the information in the feed.
+A low percentage of descriptions, empty search, timeout, temporary block or
+uncertain job availability alone cannot start coding. Other parsing problems,
+pagination and changes to search settings need separate investigation.
+
+The isolated coder uses the configured Codex coding model through the
+[OpenAI API](https://platform.openai.com/docs/overview). It needs a separately
+billed API key available as `OPENAI_API_KEY` in the launching environment.
+Never send keys in chat or put them in the project. Local agent CLI logins,
+Claude and Gemini cannot launch this repair. You can still check a site and
+read the local diagnosis. Jobwatch sends field names and small extraction
+expressions to the model. It keeps job text, track data and the patch local.
+It can make up to two coding calls and repeat the site check for each
+attempt. An installed change applies to **all sites using the same provider**
+in this installation, starting with their next discovery.
+
+For the CLI, use the latest same-day check's `run_id`. Choose one scope after
+reviewing its effects. Use the corresponding value in `provider_approvals`
+as DIGEST. Include the same `--incident I` when applicable.
+
+```bash
+./.venv/bin/python scripts/source_integration.py --maintenance repair-provider --track T --source-id S --from-check RUN --provider-scope stage --approve DIGEST
+```
+
+Use `activate` and its own digest in place of `stage` and its digest only
+when installation is authorized. Either attempt consumes the check. A staged
+patch remains available in the private run directory for review. The command
+cannot replay it or turn it into an installation later. A new automatic
+attempt needs a new check and approval.
+
+“What did the repair agent change?” and “Why couldn't Jobwatch fix this?”
+use `history`. Check the recorded outcome, each attempt's affected jobs and
+the current file match. A partially successful change stays inactive.
+A process stopped during installation may leave a `committing` record. Compare
+`provider_matches_now` and the saved original before considering another
+action. A matching file shows the current contents, not who installed it.
+A failed attempt leaves checks and reminders in place. No repair sends a
+report upstream, updates your preferences or declares a recovery.
+
 ## Managing incidents
 
 When a problem persists across comparable live checks, Jobwatch opens one
