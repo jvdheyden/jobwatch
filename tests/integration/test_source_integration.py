@@ -1171,3 +1171,39 @@ def test_direct_integration_keeps_coding_timeouts_independent(
         assert result == 0
         assert commands == ["eval_source_quality.py", "discover_jobs.py", "eval_source_quality.py"]
         process.terminate.assert_not_called()
+
+
+def test_queued_loop_requires_provider_evidence_again_before_launching_coder(tmp_job_agent_root, run_cmd, repo_root):
+    root = tmp_job_agent_root
+    config_path = root / "tracks" / "public_service" / "sources.json"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text(json.dumps({
+        "schema_version": 1, "track": "public_service", "track_terms": ["security"],
+        "sources": [{
+            "id": "example", "name": "Example Source", "url": "https://jobs.example.com/search",
+            "discovery_mode": "html", "cadence_group": "every_run", "filters": {},
+        }],
+    }))
+    before = config_path.read_bytes()
+    artifact = root / "discovery.json"
+    write_example_artifact(artifact)
+    summary = root / "summary.json"
+    coder = root / "fake_coder.sh"
+    coder.write_text('#!/bin/bash\ntouch "$JOB_AGENT_ROOT/coder-ran"\n')
+    coder.chmod(0o755)
+    result = run_cmd(
+        sys.executable, str(repo_root / "scripts" / "source_integration.py"),
+        "--track", "public_service", "--source", "Example Source", "--today", "2026-04-02",
+        "--artifact-path", str(artifact), "--summary-output", str(summary),
+        "--canary-title", "Privacy Engineer", "--canary-url", "https://jobs.example.com/jobs/999",
+        "--reviewer", "off", "--coder-bin", str(coder),
+        env={**os.environ, "JOB_AGENT_ROOT": str(root), "JOBWATCH_QUEUED_SOURCE_INTEGRATION": "1"}, cwd=root,
+    )
+
+    assert result.returncode == 1, result.stderr
+    outcome = json.loads(summary.read_text())
+    assert outcome["final_status"] == "blocked"
+    assert outcome["final_eval"]["integration_ticket"]["suggested_strategy"] == "config_terms_append"
+    assert outcome["integration_attempts_used"] == 0
+    assert not (root / "coder-ran").exists()
+    assert config_path.read_bytes() == before
