@@ -1,8 +1,11 @@
 """Queue contract through selection, persistence, rendering and escalation."""
 
 import json
+import os
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -193,3 +196,83 @@ def test_provider_defect_dispatches_single_source_loop_without_config_tuning(que
     assert integrate_next_source.main() == 0
     assert (queue / "sources.json").read_bytes() == before
     assert read_queue(queue)["example"]["integration"]["status"] == "pass"
+
+
+@pytest.mark.parametrize(("http_status", "coverage_status", "failing_checks"), [
+    (200, "complete", ["artifact_nonempty"]),
+    (429, "failed", ["execution_complete", "artifact_nonempty"]),
+])
+def test_empty_feed_and_rate_limit_defer_without_coding(
+    tmp_job_agent_root, run_cmd, http_status, coverage_status, failing_checks,
+):
+    root = tmp_job_agent_root
+    track_dir = root / "tracks" / TRACK
+    track_dir.mkdir(parents=True)
+    (root / "scripts").symlink_to(REPO_ROOT / "scripts")
+    coder = root / "record_coder.sh"
+    coder.write_text('#!/bin/bash\ntouch "$JOB_AGENT_ROOT/coder-ran"\n')
+    coder.chmod(0o755)
+    empty_feed = (REPO_ROOT / "tests" / "fixtures" / "sources" / "kula_rss" / "empty.html").read_bytes()
+    requests = []
+
+    class Feed(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(http_status)
+            if http_status == 429:
+                self.send_header("Retry-After", "120")
+            self.end_headers()
+            if http_status == 200:
+                self.wfile.write(empty_feed)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Feed) as site:
+        thread = threading.Thread(target=site.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{site.server_port}/example"
+            write_json_atomic(track_dir / "sources.json", {
+                "schema_version": 1, "track": TRACK, "track_terms": ["privacy"],
+                "sources": [{**SOURCE, "url": url, "discovery_mode": "kula_rss"}],
+            })
+            result = run_cmd(
+                sys.executable, str(REPO_ROOT / "scripts" / "integrate_next_source.py"),
+                "--track", TRACK, "--today", TODAY, "--source", "example", "--reviewer", "off",
+                "--coder-bin", str(coder), "--max-attempts", "1",
+                env={**os.environ, "JOB_AGENT_ROOT": str(root)}, cwd=root,
+            )
+        finally:
+            site.shutdown()
+            thread.join(timeout=5)
+
+    assert result.returncode == 1, result.stderr
+    state = read_queue(track_dir)["example"]["integration"]
+    output = json.loads(Path(state["artifacts"]["last_eval"]).read_text())
+    ticket = output["integration_ticket"]
+    assert ticket["suggested_strategy"] == "dedicated_provider_logic"
+    assert ticket["failing_checks"] == failing_checks
+    assert ticket["page_evidence"]["status"] == coverage_status
+    assert not (root / "coder-ran").exists()
+    assert requests == ["/example/feed"]
+    assert state["status"] == "deferred"
+
+
+def test_reviewer_changed_action_in_child_keeps_source_deferred(queue, monkeypatch):
+    first_eval = ticket("dedicated_provider_logic", checks=["duplicate_jobs"])
+    monkeypatch.setattr(integrate_next_source, "run_discovery", lambda **_: subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(integrate_next_source, "run_eval", lambda **kwargs: eval_to_file(kwargs["output"], first_eval))
+
+    def integrate(**kwargs):
+        write_json_atomic(kwargs["summary_output"], {
+            "final_status": "blocked", "final_eval": ticket("config_native_filters", suggestion={"filters_needed": ["location"]}),
+        })
+        return subprocess.CompletedProcess([], 1)
+
+    monkeypatch.setattr(integrate_next_source, "run_source_integration", integrate)
+
+    assert integrate_next_source.main() == 1
+    state = read_queue(queue)["example"]["integration"]
+    assert state["status"] == "deferred"
+    assert state["next_action"] == "config_native_filters"

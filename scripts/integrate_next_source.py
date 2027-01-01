@@ -25,7 +25,7 @@ from source_config import (
 )
 from source_quality import DEFAULT_REVIEW_TIMEOUT_SECONDS, positive_timeout_seconds, source_slug
 from source_evidence import stored_canaries
-from source_repair import TERM_STRATEGIES, decide_repair
+from source_repair import TERM_STRATEGIES, RepairDecision, decide_repair
 
 
 ROOT = Path(os.environ.get("JOB_AGENT_ROOT", Path(__file__).resolve().parents[1]))
@@ -286,6 +286,13 @@ def queued_config_values(ticket: dict[str, Any], integration: dict[str, Any]) ->
         if filters:
             return {"filters": filters}
     return None
+
+
+def defer_for_review(decision: RepairDecision, eval_status: str, ticket: dict[str, Any] | None) -> bool:
+    return (
+        decision.kind == "review" or eval_status == "inconclusive"
+        or (decision.kind == "insufficient" and eval_status == "integration_needed" and ticket is not None)
+    )
 
 
 def update_integration_state(
@@ -601,11 +608,7 @@ def main() -> int:
     if decision.kind != "provider":
         # A queue attempt may tune configuration once before reevaluation.
         # Further configuration suggestions belong to review.
-        deferred = (
-            decision.kind == "review" or status == "inconclusive"
-            or (status == "integration_needed" and ticket is not None)
-        )
-        state_status = "deferred" if deferred else "blocked"
+        state_status = "deferred" if defer_for_review(decision, status, ticket) else "blocked"
         update_integration_state(
             state_entry, today=args.today, status=state_status, discovery_path=discovery_path,
             eval_path=eval_path, ticket=ticket, note=decision.note,
@@ -631,6 +634,7 @@ def main() -> int:
         max_attempts=args.max_attempts,
     )
     loop_status = "blocked"
+    final_eval: dict[str, Any] = {}
     if summary_path.exists():
         try:
             summary = json.loads(summary_path.read_text())
@@ -641,6 +645,18 @@ def main() -> int:
         except json.JSONDecodeError:
             loop_status = "blocked"
     state_status = "pass" if loop_status == "pass" else "integration_needed" if loop_status == "retry_limit" else "blocked"
+    note = f"source_integration.py final_status={loop_status}"
+    if state_status != "pass" and final_eval:
+        final_status = str(final_eval.get("final_status") or "blocked")
+        final_ticket = final_eval.get("integration_ticket")
+        final_ticket = final_ticket if isinstance(final_ticket, dict) else None
+        decision = decide_repair(
+            source, final_eval, track_terms=config["track_terms"], supported_modes=supported_modes,
+        )
+        if defer_for_review(decision, final_status, final_ticket):
+            state_status = "deferred"
+            ticket = final_ticket
+            note = decision.note
     update_integration_state(
         state_entry,
         today=args.today,
@@ -649,7 +665,7 @@ def main() -> int:
         eval_path=eval_path,
         summary_path=summary_path,
         ticket=ticket,
-        note=f"source_integration.py final_status={loop_status}",
+        note=note,
     )
     write_state(args.track, config, state, source_id=source["id"])
     print(f"{source_name}: {state_status}")

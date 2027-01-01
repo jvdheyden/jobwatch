@@ -116,12 +116,10 @@ def propose_source_config(
     return proposed if proposed != source else None
 
 
-# A failed or partial scan can explain these checks without a provider defect.
-_EXECUTION_SYMPTOMS = {
-    "execution_complete", "source_coverage_present", "canary_present",
-    "candidate_recall", "enumeration_recall", "browser_fallback_quality",
-}
-_FLOORS = {"candidate_recall", "enumeration_recall", "detail_coverage"}
+# These checks identify defects in emitted postings. Execution, emptiness,
+# volume, acceptance floors and missing canaries describe outcomes whose
+# causes may be independent of provider code.
+_PROVIDER_DEFECT_CHECKS = {"detail_depth", "duplicate_jobs", "listing_kind", "required_fields", "url_allowlist"}
 
 
 def decide_repair(
@@ -171,14 +169,17 @@ def decide_repair(
     if status == "integration_needed" and strategy == "dedicated_provider_logic":
         failing_checks = ticket.get("failing_checks")
         checks = {name for name in failing_checks if isinstance(name, str)} if isinstance(failing_checks, list) else set()
-        incomplete = "execution_complete" in checks
-        symptoms = _EXECUTION_SYMPTOMS if incomplete else {"source_coverage_present"}
         defects = ticket.get("reviewer_defects")
-        reviewed_defect = not incomplete and isinstance(defects, list) and any(
-            isinstance(defect, dict) and defect.get("severity") in ("blocking", "major") for defect in defects
+        reviewed_defect = "execution_complete" not in checks and isinstance(defects, list) and any(
+            isinstance(defect, dict)
+            and defect.get("severity") in ("blocking", "major")
+            and defect.get("type") != "canary_missing"
+            and isinstance(defect.get("observed"), str)
+            and defect["observed"].strip()
+            for defect in defects
         )
         evidence = ticket.get("primary_evidence")
         if isinstance(evidence, list) and any(isinstance(item, str) and item.strip() for item in evidence):
-            if checks - symptoms - _FLOORS or reviewed_defect:
+            if checks & _PROVIDER_DEFECT_CHECKS or reviewed_defect:
                 return RepairDecision("provider", "The evaluator reports an actionable provider defect.")
     return RepairDecision("insufficient", "The evaluator did not establish an actionable provider defect.")

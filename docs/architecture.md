@@ -719,15 +719,18 @@ and `insufficient`. A concrete evaluator suggestion may yield a record for
 review. A configuration action requires concrete values reviewed for the current
 workflow. Only the queue supplies its queued term or filter values. Inferred
 official URLs, missing values, unsupported filters, and match-rule changes go
-to review. Generic execution failures and volume checks alone do not establish
-a provider defect. Both functions operate on the supplied data without writing
+to review. Provider routing requires a check that shows a defect in emitted
+postings or a reviewer observation that describes a defect. Execution failures,
+empty results, missing canaries and volume checks on their own do not establish
+the cause. Both functions operate on the supplied data without writing
 configuration or evidence. The caller owns scope checks, verification and writes.
 
 The queue writes an actionable proposal under its existing source lock, renders
 the source list, then rediscovers and reevaluates. It applies at most one proposal
 per attempt. If it invokes `source_integration.py` for provider work, the child
 checks each new evaluator result before launching a coder and scopes the prompt
-to the provider. Direct invocations keep their existing integration workflow.
+to the provider. The queue records the child's latest ticket if it needs review.
+Direct invocations keep their existing integration workflow.
 
 The reviewer role lives **inside each re-eval cycle**, not as a separate step between attempts. `scripts/eval_source_quality.py` runs a deterministic validator (`source_quality.validate_source_coverage`) and an LLM reviewer (`source_quality.review_source_with_llm`) over the discovery output; if defects remain, the eval emits an `integration_ticket` with a next action such as `config_terms_override`, `config_terms_append`, `config_native_filters`, `provider_filter_support`, or `dedicated_provider_logic`.
 
