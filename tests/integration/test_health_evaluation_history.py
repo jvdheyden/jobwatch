@@ -177,7 +177,7 @@ def test_incident_controls_affect_reminders_without_changing_the_search(store, i
         assert invoke("snooze", *target, "--until", until).returncode != 0
 
     assert invoke("acknowledge", *target).returncode == 0
-    assert "acknowledged" in report.read_text().lower()
+    assert "Marked as seen" in report.read_text()
     assert invoke("rebuild", "--track", "one").returncode == 0
     acknowledged = json.loads(path.read_text())
     assert acknowledged["changes"] == []

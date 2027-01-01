@@ -51,7 +51,7 @@ overwritten attempts or establish actual delivery.
 
 ## Reports and follow-up
 
-After an assessment, `tracks/<track>/source_health.md` lists that track's
+After an assessment, the **Job site status** report at `tracks/<track>/source_health.md` lists that track's
 sources and next steps. For a persistent issue, inspect the last checks for
 the affected source. For example, to review source ID `careers` on track
 `example`, run
@@ -81,12 +81,12 @@ gets a new ID. On the first day, consecutive adverse checks belong together
 if they share an issue. A correction that replaces the problem with an
 unrelated one gets a new ID.
 
-**Attention required** means a repeated failure, missing descriptions at the
+In **Job site updates**, ⚠️ means a repeated failure, missing descriptions at the
 failure threshold, or persistent partial discovery warrants investigation.
 A low fraction of usable descriptions alone stays advisory because the
 classifier can be uncertain. The digest offers a next step when the problem
-first appears or worsens. Use the source ID for `inspect` and the incident ID
-for reminder preferences.
+first appears or worsens. Use the source ID for `inspect`. The issue ID in
+the job site status report is the incident ID used by the commands below.
 
 List open incidents for the `example` track with
 `./.venv/bin/python scripts/source_health.py incidents --track example`.

@@ -91,9 +91,12 @@ def test_changes_group_sources_prioritize_failures_and_suppress_same_day_recheck
     _write(store, CURRENT, current)
     lines = _notices(store)
     assert len(lines) == 3
-    assert lines[0].startswith(f"{NAME} (new, failing)") and "Check access" in lines[0]
-    assert lines[1].startswith("Partial (worsened, failing)") and "Verify board access" in lines[1]
-    assert lines[2].startswith("Back (recovered)") and "Continue regular checks" in lines[2]
+    assert lines[0].startswith(f"⚠️ {NAME} — We couldn't check this site")
+    assert lines[1].startswith("⚠️ Partial — The problem has worsened.") and "can't tell" in lines[1]
+    assert lines[2].startswith("✅ Back — Back to normal.")
+    assert notifications.markdown_section(lines).count("Ask Jobwatch") == 1
+    assert "snooze" not in notifications.markdown_section(lines[2:])
+    assert "(new, failing)" not in str(lines) and "(worsened," not in str(lines)
     assert "PRIVATE" not in str(lines) and "Unchanged" not in str(lines)
     assert _notices(store) == lines  # a delivery retry has the same output
     histories["Another"] = histories[NAME]
@@ -111,14 +114,14 @@ def test_reminders_require_active_incidents_and_muted_sources_cannot_alert(store
     source.pop("incident")
     _write(store, CURRENT, current)
     legacy, = _notices(store)
-    assert "Check access" in legacy and "Attention required" not in legacy
+    assert "couldn't check" in legacy and "⚠️" not in legacy
     change["kind"] = "reminder"
     _write(store, CURRENT, current)
     assert not _notices(store)
     source["incident"] = {**ATTENTION, "detected": "2026-03-03"}
     _write(store, CURRENT, current)
     reminder, = _notices(store)
-    assert "reminder" in reminder and "Attention required" in reminder and "Check access" in reminder
+    assert "Reminder" in reminder and reminder.startswith("⚠️") and "couldn't check" in reminder
     for kind in ("new", "worsened", "reminder"):
         change["kind"] = kind
         for status, until in (("acknowledged", None), ("snoozed", "2026-03-06")):
@@ -143,10 +146,36 @@ def test_actionable_changes_outrank_advisories_at_the_delivery_cap(store):
         source["incident"] = {**ATTENTION, "id": str(i) * 32, "status": status}
     _write(store, CURRENT, current)
     failing, partial, advisory, overflow = _notices(store)
-    assert "Failing" in failing and "Attention required" in failing
-    assert "Z partial" in partial and "Attention required" in partial
-    assert "A advisory" in advisory and "Attention required" not in advisory
+    assert failing.startswith("⚠️ Failing")
+    assert partial.startswith("⚠️ Z partial") and "missed some jobs" in partial
+    assert advisory.startswith("ℹ️ A advisory") and "too little detail" in advisory
+    assert "snooze" not in notifications.markdown_section((advisory,))
     assert overflow.startswith("1 more")
+
+
+@pytest.mark.parametrize("missing", [149, 140])
+def test_missing_descriptions_distinguish_incomplete_details_from_site_access(store, missing):
+    row = {
+        "execution_status": "complete", "enumerated_jobs": 240, "matched_jobs": 149,
+        "description_coverage": {"total": 149, "usable": 149 - missing, "ambiguous": 0, "missing": missing},
+    }
+    current = _assess(store, {"Example": ["complete", "complete", row, row]})
+    notice, = _notices(store)
+    assert notice.startswith("⚠️ Example") and "descriptions" in notice
+    assert ("149 listings" if missing == 149 else "140 of 149") in notice
+    assert "240" not in notice and "missing relevant jobs" in notice
+    subscriber = reports.report(store, "demo")
+    assert "Missing details | OK | OK | Missing details" in subscriber
+    assert "Unable to check" not in subscriber
+    for bad_counts in (
+        {"total": "PRIVATE", "missing": 149},
+        {"total": 240, "usable": 0, "missing": 240, "ambiguous": 0},
+    ):
+        current["sources"][0]["description_coverage"] = bad_counts
+        _write(store, CURRENT, current)
+        fallback, = _notices(store)
+        assert "descriptions" in fallback and "PRIVATE" not in fallback
+        assert "149" not in fallback and "240" not in fallback
 
 
 def test_invalid_incidents_cannot_add_a_notice_or_leak_data(store):
@@ -200,8 +229,9 @@ def test_renderers_escape_notices_and_preserve_the_validated_digest(store, repo_
     assert "München &amp; [Careers] &lt;test&gt;" in email.html_body
     assert "<test>" not in email.html_body
     for output in (email.body, email.html_body):
-        assert "Attention required" in output and "Ask Jobwatch to investigate" in output
-        assert "Discovery failed" in output and "Check access" in output
+        assert output.count("Job site updates") == 1 and output.count("Ask Jobwatch to investigate") == 1
+        assert "⚠️" in output and "check this site" in output
+        assert "snooze reminders" in output and "mark an issue as seen" in output
     messages = render_telegram_messages(email.subject, email.body, limit=180)
     assert len(messages) > 1 and all(len(message) <= 180 for message in messages)
     assert sum(NAME in message for message in messages) == 1
@@ -216,22 +246,22 @@ def test_renderers_escape_notices_and_preserve_the_validated_digest(store, repo_
         assert result.returncode == 0, result.stderr
         if script == "render_digest":
             assert r"München &amp; \[Careers\] &lt;test&gt;" in markdown.read_text()
-            assert "Attention required" in markdown.read_text()
+            assert "## Job site updates" in markdown.read_text()
             assert digest.with_name("latest.json").read_bytes() == digest.read_bytes()
         else:
             assert NAME in result.stdout
-            assert "Attention required" in result.stdout
+            assert "Job site updates" in result.stdout
         assert "PRIVATE" not in result.stdout + result.stderr + markdown.read_text()
         custom = run_cmd(*args, "--input", str(digest))
         assert custom.returncode == 0, custom.stderr
-        assert "Source health changes" not in custom.stdout + markdown.read_text()
+        assert "Job site updates" not in custom.stdout + markdown.read_text()
 
         current = (store / CURRENT).read_text()
         (store / CURRENT).write_text("PRIVATE malformed evidence")
         fallback = run_cmd(*args)
         assert fallback.returncode == 0, fallback.stderr
         output = fallback.stdout + fallback.stderr + markdown.read_text()
-        assert "No new jobs." in output and "PRIVATE" not in output and "Source health changes" not in output
+        assert "No new jobs." in output and "PRIVATE" not in output and "Job site updates" not in output
         (store / CURRENT).write_text(current)
     assert json.loads(digest.read_text()) == DIGEST
 
@@ -269,12 +299,12 @@ def test_logseq_sync_requires_current_track_page_and_keeps_health_failures_local
     sync()
     original = page.read_bytes()
     assert original.startswith(saved.read_bytes()) and b"PRIVATE" not in original
-    assert b"Attention required" in original and ATTENTION["id"].encode() in original
+    assert b"Job site status" in original and ATTENTION["id"].encode() in original
     recovered = _assess(store, {NAME: ["failed", "failed", "complete", "complete"]})
     reports.render(store, recovered)
     sync()
     assert page.read_bytes() != original and page.read_bytes().startswith(saved.read_bytes())
-    edited = page.read_bytes().replace(b"Source health", b"Personal notes", 1)
+    edited = page.read_bytes().replace(b"Job site status", b"Personal notes", 1)
     page.write_bytes(edited)
     sync()
     assert page.read_bytes() == edited

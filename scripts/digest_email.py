@@ -17,6 +17,7 @@ from digest_json import (
     normalize_digest_payload,
     track_display_name,
 )
+from health import wording
 
 
 # None means "show every ranked job" (no cap). Callers may still pass an
@@ -128,9 +129,11 @@ def render_digest_email(
         lines.append("")
 
     if health_notices:
-        lines.append("Source health changes")
+        lines.append(wording.UPDATES_TITLE)
         lines.extend(f"- {notice}" for notice in health_notices)
         lines.append("")
+        if tip := wording.guidance(health_notices):
+            lines.extend([tip, ""])
 
     lines.extend(["New jobs"])
     if new_roles:
@@ -585,11 +588,14 @@ def _render_html_email(
 </div>"""
 
     if health_notices:
-        items = "".join(f"<li>{_h(notice)}</li>" for notice in health_notices)
+        items = "".join(f'<li style="margin-bottom:8px;">{_h(notice)}</li>' for notice in health_notices)
+        tip = wording.guidance(health_notices)
+        tip_html = f'<p style="font-size:13px;line-height:1.55;color:#475569;">{_h(tip)}</p>' if tip else ""
         actions_html += f"""
 <div style="margin-top:24px;">
-  <h2 style="margin:0 0 10px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:#9ca3af;">Source health changes</h2>
-  <ul style="margin:0;padding-left:20px;font-size:14px;line-height:1.6;color:#374151;">{items}</ul>
+  <h2 style="margin:0 0 10px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:#9ca3af;">{wording.UPDATES_TITLE}</h2>
+  <ul style="margin:0;padding-left:0;list-style:none;font-size:14px;line-height:1.6;color:#374151;">{items}</ul>
+  {tip_html}
 </div>"""
 
     # --- new roles ---

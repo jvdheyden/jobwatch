@@ -86,17 +86,16 @@ def test_subscriber_renders_dimensions_advice_and_recoveries_in_isolation(tmp_pa
     assert "Which?" in published
     assert r"\| \[Board\]\(invalid-target\)" in published
     assert "&lt;script&gt;" in published and "<script>" not in published
-    assert "since 2026-12-28" in published
-    assert "Persistent across comparable checks" in published
-    assert "| failing | failing | unknown | unknown |" in published
+    assert "# Job site status" in published and "2026-12-28" in published
+    assert "| Unable to check | Unable to check | Unknown | Unknown |" in published
     assert "6/9 usable (1 ambiguous, 2 missing)" in published
-    assert "Check access to the board" in published
-    assert "unknown, evidence stale" in published
+    assert "We couldn't check this site" in published
+    assert "Out of date" in published
     assert "Recovered** on 2026-12-29" in published
     assert "PRIVATE_ACTION" not in published
     assert "Another private track" not in published
     filtered = report(tmp_path, "one", unhealthy=True)
-    assert "2 unknown" in filtered and "unknown, evidence stale" in filtered
+    assert "1 unknown" in filtered and "1 out of date" in filtered
     assert "Recovered" not in filtered and "| New |" not in filtered
 
 
@@ -108,9 +107,9 @@ def test_empty_and_healthy_assessments_are_distinct_from_missing_assessment(tmp_
     _register(tmp_path, "unchecked")
     _write(tmp_path, _assessment("unknown", _source("no_data", overall="unknown")))
 
-    assert "No configured sources." in report(tmp_path, "empty")
-    assert "0 emitted candidates" in report(tmp_path, "healthy")
-    assert "No sources currently need follow-up." in report(tmp_path, "healthy", unhealthy=True)
+    assert "No job sites configured." in report(tmp_path, "empty")
+    assert "No sample" in report(tmp_path, "healthy")
+    assert "No sites currently need follow-up." in report(tmp_path, "healthy", unhealthy=True)
     with pytest.raises(ValueError, match="No current"):
         report(tmp_path, "unchecked")
 
@@ -140,7 +139,7 @@ def test_incident_dispositions_survive_reports_without_promoting_muted_sources(t
     _write(tmp_path, _assessment("two", affected("other", "4", "attention_required")))
     render(tmp_path, current)
     subscriber = (tmp_path / "tracks/one/source_health.md").read_text()
-    priority = subscriber.split("## Priority items")[1].split("##")[0]
+    priority = subscriber.split("## Needs attention")[1].split("##")[0]
     assert "Open" in priority and "Muted" not in priority and "Later" not in priority
     assert "4" * 32 not in subscriber and "4" * 32 not in report(tmp_path, "one", unhealthy=True)
     assert "Current issue" not in inspect_source(tmp_path, "one", "back")
@@ -158,7 +157,10 @@ def test_incident_dispositions_survive_reports_without_promoting_muted_sources(t
     for source, key, status in (
         ("open", "1", "Attention required"), ("muted", "2", "Acknowledged"), ("later", "3", "Snoozed until 2027-01-03"),
     ):
-        for text in (subscriber, overview, inspect_source(tmp_path, "one", source)):
+        label = {"open": "Needs attention", "muted": "Marked as seen"}.get(source, status)
+        assert label in subscriber and f"Issue `{key * 32}` since 2026-12-29" in subscriber
+        assert "PRIVATE" not in subscriber
+        for text in (overview, inspect_source(tmp_path, "one", source)):
             assert status in text and key * 32 in text and "2026-12-29" in text
             assert "PRIVATE" not in text
 

@@ -6,10 +6,12 @@ import json
 import re
 import tempfile
 import unicodedata
+from collections import Counter
 from datetime import date
 from html import escape
 from pathlib import Path
 
+from health import wording
 from source_config import VALID_CADENCE_GROUPS, file_lock
 
 
@@ -103,11 +105,11 @@ def _coverage(value: object) -> dict | None:
     return counts
 
 
-def _coverage_text(value: dict | None) -> str:
+def _coverage_text(value: dict | None, *, empty: str = "0 emitted candidates") -> str:
     if value is None:
         return "Unknown"
     if not value["total"]:
-        return "0 emitted candidates"
+        return empty
     return (
         f"{value['usable']}/{value['total']} usable "
         f"({value['ambiguous']} ambiguous, {value['missing']} missing)"
@@ -261,45 +263,58 @@ def _counts_text(counts: dict[str, int]) -> str:
     return ", ".join(f"{count} {state}" for state, count in counts.items() if count)
 
 
+def _site_status(source: dict, field: str) -> str:
+    if source["stale"]:
+        return "Out of date" if field == "overall" else "Unknown"
+    if source[field] == "failing":
+        # A site can return all the listings and still lack descriptions.
+        if field == "descriptions" or (field == "overall" and source["availability"] != "failing"):
+            return "Missing details"
+        if source["evidence"].get("execution_status") == "partial":
+            return "Limited coverage"
+        return "Unable to check"
+    return {
+        "healthy": "OK", "unknown": "Unknown", "degraded": "Limited coverage", "recovering": "Improving",
+    }[source[field]]
+
+
+def _site_issue(source: dict) -> str:
+    explanation = wording.explanation(source["action_code"], source)
+    line = f"- **{_md(source['source'])}** — {explanation}"
+    if issue := source.get("incident"):
+        label = {
+            "acknowledged": "Marked as seen", "snoozed": f"Snoozed until {issue['snoozed_until']}",
+            "attention_required": "Needs attention", "recovering": "Improving", "monitoring": "Monitoring",
+        }[issue["status"]]
+        return f"{line} {label} · Issue `{issue['id']}` since {issue['detected']}."
+    return line + (f" First seen in this state on {source['since']}." if source["since"] and not source["stale"] else "")
+
+
 def _subscriber(current: dict, unhealthy: bool = False) -> str:
     stamp = current["date"]
     sources = current["sources"]
-    concerns = sorted(
-        (source for source in sources if source["overall"] in ("failing", "degraded")),
-        key=lambda source: (_STATES.index(source["overall"]), not source["persistent"], _by_name(source)),
-    )
-    counts = _counts_text(_counts(sources))
-    lines = [f"# Source health — {_md(current['track'])}", "", f"Assessment dated {stamp}."]
-    if counts:
-        lines.append(f"{len(sources)} configured sources ({counts}).")
-    lines.append("")
-    lines += ["## Priority items", ""]
-    for source in concerns:
-        if _priority(source) == "Monitor":
-            continue
-        advice = _advice(source)
-        next_step = advice[1] if advice else "Inspect the saved evidence for this source."
-        since = f" since {source['since']}" if source["since"] else ""
-        lines.append(f"- **{_md(source['source'])}** ({source['overall']}{since}). {next_step}")
-    if not lines[-1]:
-        lines.append("No priority items.")
+    concerns = [s for s in sorted(sources, key=_by_name) if _needs_follow_up(s)]
+    priority = sorted((s for s in concerns if _priority(s) != "Monitor"), key=lambda s: _STATES.index(s["overall"]))
+    lines = [f"# Job site status — {_md(current['track'])}", "", f"Updated {stamp}."]
+    if sources:
+        counts = Counter(_site_status(s, "overall") for s in sources)
+        lines.append(" · ".join(
+            f"{count} {label.lower() if label != 'OK' else label}" for label, count in sorted(counts.items())
+        ))
+    lines += ["", "## Needs attention", ""]
+    lines.extend(_site_issue(s) for s in priority)
+    if priority:
+        lines += ["", "Ask Jobwatch to investigate a site. You can also snooze reminders or mark an issue as seen."]
+    else:
+        lines.append("No issues need your attention.")
 
-    lines += ["", "## Degraded sources and other follow-up", ""]
-    for source in sorted(sources, key=_by_name):
-        if not _needs_follow_up(source):
-            continue
-        name = _md(source["source"])
-        state = "unknown, evidence stale" if source["stale"] else source["overall"]
-        persistence = " Persistent across comparable checks." if source["persistent"] else ""
-        action = _advice(source)
-        next_step = f" {action[1]}" if action and _priority(source) == "Monitor" else ""
-        incident = f" {_incident_text(source['incident'])}" if "incident" in source else ""
-        lines.append(f"- **{name}** ({state}).{incident}{persistence}{next_step}")
-    if not lines[-1]:
-        lines.append("No sources currently need follow-up.")
+    monitored = [s for s in concerns if _priority(s) == "Monitor"]
+    if monitored:
+        lines += ["", "## Other sites we're watching", ""]
+        lines.extend(_site_issue(s) for s in monitored)
 
     if not unhealthy:
-        lines += ["", "## Recent confirmed recoveries", ""]
+        lines += ["", "## Recently back to normal", ""]
         recovered = sorted(
             (
                 source for source in sources
@@ -312,15 +327,15 @@ def _subscriber(current: dict, unhealthy: bool = False) -> str:
         )
         lines.extend(f"- **{_md(source['source'])}** on {source['last_recovered']}." for source in recovered)
         if not recovered:
-            lines.append(f"No confirmed recoveries in the last {_RECOVERY_DAYS} days.")
+            lines.append(f"No sites returned to normal in the last {_RECOVERY_DAYS} days.")
 
-    lines += ["", "## Sources requiring follow-up" if unhealthy else "## All configured sources", ""]
+    lines += ["", "## Sites to check" if unhealthy else "## All job sites", ""]
     displayed = [source for source in sources if not unhealthy or _needs_follow_up(source)]
     if not displayed:
-        lines.append("No configured sources." if not sources else "No sources currently need follow-up.")
+        lines.append("No job sites configured." if not sources else "No sites currently need follow-up.")
     else:
         lines += [
-            "| Source | Overall | Availability | Enumeration | Descriptions | Last checked | Last complete | Description sample |",
+            "| Site | Status | Site access | Listing search | Descriptions | Last checked | Last complete search | Job details |",
             "| --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
         for source in sorted(displayed, key=_by_name):
@@ -328,15 +343,15 @@ def _subscriber(current: dict, unhealthy: bool = False) -> str:
             source_id = source["source_id"]
             label = name if source_id == source["source"] else f"{name} (`{source_id}`)"
             cells = [
-                label, source["overall"], *(source[field] for field in _DIMENSIONS),
+                label, *(_site_status(source, field) for field in ("overall", *_DIMENSIONS)),
                 source["last_checked"] or "Unknown", source["last_complete"] or "Unknown",
-                _coverage_text(source["description_coverage"]),
+                _coverage_text(source["description_coverage"], empty="No sample"),
             ]
             lines.append("| " + " | ".join(cells) + " |")
     lines += [
         "",
-        "Unknown means comparable evidence is missing or stale. Description counts cover emitted candidates. "
-        "A successful enumeration does not establish complete recall.",
+        "Unknown means we need more recent information. Description counts cover matching listings. "
+        "Even a complete search can miss relevant jobs.",
     ]
     return "\n".join(lines) + "\n"
 
