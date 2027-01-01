@@ -720,9 +720,9 @@ review. A configuration action requires concrete values reviewed for the current
 workflow. Only the queue supplies its queued term or filter values. Inferred
 official URLs, missing values, unsupported filters, and match-rule changes go
 to review. Provider routing requires a check that shows a defect in emitted
-postings or a reviewer observation that describes a defect. Execution failures,
-empty results, missing canaries and volume checks on their own do not establish
-the cause. Both functions operate on the supplied data without writing
+postings or a specific evaluator-recognized reviewer defect supported by
+reviewable coverage. Execution failures, empty results, missing canaries and
+volume checks on their own do not establish the cause. Both functions operate on the supplied data without writing
 configuration or evidence. The caller owns scope checks, verification and writes.
 
 The queue writes an actionable proposal under its existing source lock, renders

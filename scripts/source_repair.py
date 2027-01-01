@@ -120,6 +120,34 @@ def propose_source_config(
 # volume, acceptance floors and missing canaries describe outcomes whose
 # causes may be independent of provider code.
 _PROVIDER_DEFECT_CHECKS = {"detail_depth", "duplicate_jobs", "listing_kind", "required_fields", "url_allowlist"}
+_INSUFFICIENT_REVIEW_COVERAGE = {"artifact_nonempty", "execution_complete", "source_coverage_present"}
+_POSTING_REVIEW_DEFECTS = (
+    "bad_url", "duplication", "missing_field", "navigation_noise", "partial_description", "wrong_content",
+)
+
+
+def _reviewer_provider_defect(ticket: dict[str, Any], checks: set[str]) -> bool:
+    # A model observation needs a specific diagnosis and matching evidence.
+    # The evaluator samples a listing page for generic HTML with no candidates.
+    counts = ticket.get("candidate_counts")
+    defects = ticket.get("reviewer_defects")
+    if checks & _INSUFFICIENT_REVIEW_COVERAGE or not isinstance(counts, dict) or not isinstance(defects, list):
+        return False
+    candidates = counts.get("candidates")
+    if isinstance(candidates, int) and candidates > 0:
+        allowed_types = _POSTING_REVIEW_DEFECTS
+    elif ticket.get("discovery_mode") == "html" and candidates == 0:
+        allowed_types = ("no_postings",)
+    else:
+        return False
+    return any(
+        isinstance(defect, dict)
+        and defect.get("severity") in ("blocking", "major")
+        and defect.get("type") in allowed_types
+        and isinstance(defect.get("observed"), str)
+        and defect["observed"].strip()
+        for defect in defects
+    )
 
 
 def decide_repair(
@@ -169,17 +197,8 @@ def decide_repair(
     if status == "integration_needed" and strategy == "dedicated_provider_logic":
         failing_checks = ticket.get("failing_checks")
         checks = {name for name in failing_checks if isinstance(name, str)} if isinstance(failing_checks, list) else set()
-        defects = ticket.get("reviewer_defects")
-        reviewed_defect = "execution_complete" not in checks and isinstance(defects, list) and any(
-            isinstance(defect, dict)
-            and defect.get("severity") in ("blocking", "major")
-            and defect.get("type") != "canary_missing"
-            and isinstance(defect.get("observed"), str)
-            and defect["observed"].strip()
-            for defect in defects
-        )
         evidence = ticket.get("primary_evidence")
         if isinstance(evidence, list) and any(isinstance(item, str) and item.strip() for item in evidence):
-            if checks & _PROVIDER_DEFECT_CHECKS or reviewed_defect:
+            if checks & _PROVIDER_DEFECT_CHECKS or _reviewer_provider_defect(ticket, checks):
                 return RepairDecision("provider", "The evaluator reports an actionable provider defect.")
     return RepairDecision("insufficient", "The evaluator did not establish an actionable provider defect.")

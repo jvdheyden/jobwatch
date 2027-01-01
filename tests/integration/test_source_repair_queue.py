@@ -198,24 +198,43 @@ def test_provider_defect_dispatches_single_source_loop_without_config_tuning(que
     assert read_queue(queue)["example"]["integration"]["status"] == "pass"
 
 
-@pytest.mark.parametrize(("http_status", "coverage_status", "failing_checks"), [
-    (200, "complete", ["artifact_nonempty"]),
-    (429, "failed", ["execution_complete", "artifact_nonempty"]),
+@pytest.mark.parametrize(("http_status", "coverage_status", "failing_checks", "mode", "defect"), [
+    (200, "complete", ["artifact_nonempty"], "kula_rss", None),
+    (429, "failed", ["execution_complete", "artifact_nonempty"], "kula_rss", None),
+    (200, "complete", ["artifact_nonempty"], "kula_rss", "other"),
+    (200, "complete", ["artifact_nonempty"], "kula_rss", "no_postings"),
+    (200, "complete", [], "html", "no_postings"),
 ])
-def test_empty_feed_and_rate_limit_defer_without_coding(
-    tmp_job_agent_root, run_cmd, http_status, coverage_status, failing_checks,
+def test_queue_dispatch_requires_affirmative_provider_evidence(
+    tmp_job_agent_root, run_cmd, http_status, coverage_status, failing_checks, mode, defect,
 ):
     root = tmp_job_agent_root
     track_dir = root / "tracks" / TRACK
     track_dir.mkdir(parents=True)
     (root / "scripts").symlink_to(REPO_ROOT / "scripts")
     coder = root / "record_coder.sh"
-    coder.write_text('#!/bin/bash\ntouch "$JOB_AGENT_ROOT/coder-ran"\n')
+    coder.write_text('#!/bin/bash\ncat >/dev/null\ntouch "$JOB_AGENT_ROOT/coder-ran"\n')
     coder.chmod(0o755)
-    empty_feed = (REPO_ROOT / "tests" / "fixtures" / "sources" / "kula_rss" / "empty.html").read_bytes()
+    review_args = ["--reviewer", "off"]
+    should_code = mode == "html"
+    if defect:
+        reviewer = root / "record_reviewer.sh"
+        reviewer.write_text(
+            '#!/bin/bash\ncat >"$JOB_AGENT_ROOT/review-input.txt"\ncat "$JOB_AGENT_ROOT/review-result.json"\n'
+        )
+        reviewer.chmod(0o755)
+        observed = "The sampled landing page only contains company navigation." if should_code else "The feed returned zero jobs."
+        write_json_atomic(root / "review-result.json", {
+            "defects": [{"type": defect, "severity": "major", "observed": observed}],
+        })
+        review_args = ["--reviewer-bin", str(reviewer)]  # Leave the default automatic reviewer enabled.
+    if should_code:
+        content = b'<h1>Company overview</h1><nav><a href="/about">About</a><a href="/contact">Contact</a></nav>'
+    else:
+        content = (REPO_ROOT / "tests" / "fixtures" / "sources" / "kula_rss" / "empty.html").read_bytes()
     requests = []
 
-    class Feed(BaseHTTPRequestHandler):
+    class Board(BaseHTTPRequestHandler):
         def do_GET(self):
             requests.append(self.path)
             self.send_response(http_status)
@@ -223,23 +242,23 @@ def test_empty_feed_and_rate_limit_defer_without_coding(
                 self.send_header("Retry-After", "120")
             self.end_headers()
             if http_status == 200:
-                self.wfile.write(empty_feed)
+                self.wfile.write(content)
 
         def log_message(self, *_):
             pass
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Feed) as site:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Board) as site:
         thread = threading.Thread(target=site.serve_forever, daemon=True)
         thread.start()
         try:
             url = f"http://127.0.0.1:{site.server_port}/example"
             write_json_atomic(track_dir / "sources.json", {
                 "schema_version": 1, "track": TRACK, "track_terms": ["privacy"],
-                "sources": [{**SOURCE, "url": url, "discovery_mode": "kula_rss"}],
+                "sources": [{**SOURCE, "url": url, "discovery_mode": mode}],
             })
             result = run_cmd(
                 sys.executable, str(REPO_ROOT / "scripts" / "integrate_next_source.py"),
-                "--track", TRACK, "--today", TODAY, "--source", "example", "--reviewer", "off",
+                "--track", TRACK, "--today", TODAY, "--source", "example", *review_args,
                 "--coder-bin", str(coder), "--max-attempts", "1",
                 env={**os.environ, "JOB_AGENT_ROOT": str(root)}, cwd=root,
             )
@@ -254,9 +273,16 @@ def test_empty_feed_and_rate_limit_defer_without_coding(
     assert ticket["suggested_strategy"] == "dedicated_provider_logic"
     assert ticket["failing_checks"] == failing_checks
     assert ticket["page_evidence"]["status"] == coverage_status
-    assert not (root / "coder-ran").exists()
-    assert requests == ["/example/feed"]
-    assert state["status"] == "deferred"
+    if defect:
+        assert ticket["reviewer_defects"][0]["type"] == defect
+        reviewer_input = (root / "review-input.txt").read_text()
+        assert ('"kind": "listing_page"' if should_code else '"raw_samples": []') in reviewer_input
+    assert (root / "coder-ran").exists() == should_code
+    if should_code:
+        assert state["status"] == "integration_needed"
+    else:
+        assert requests == ["/example/feed"]
+        assert state["status"] == "deferred"
 
 
 def test_reviewer_changed_action_in_child_keeps_source_deferred(queue, monkeypatch):

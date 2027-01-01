@@ -129,12 +129,16 @@ def test_ineffective_proposals_return_no_candidate(source, strategy, values):
     assert propose_source_config(source, strategy, values, track_terms=["privacy"]) is None
 
 
-def evaluation(strategy, *, suggestion=None, status="integration_needed", checks=(), defects=()):
+def evaluation(
+    strategy, *, suggestion=None, status="integration_needed", checks=(), defects=(),
+    mode="html", candidate_count=0,
+):
     return {
         "final_status": status,
         "integration_ticket": {
             "suggested_strategy": strategy, "config_suggestion": suggestion or {},
             "failing_checks": list(checks), "reviewer_defects": list(defects),
+            "discovery_mode": mode, "candidate_counts": {"candidates": candidate_count},
             "primary_evidence": ["Observed outcome from the evaluation."],
         },
     }
@@ -176,7 +180,19 @@ def test_reviewed_values_produce_actionable_config_for_current_workflow(strategy
     (evaluation("dedicated_provider_logic", defects=[{
         "type": "no_postings", "severity": "major", "observed": "The sampled landing page only contains navigation.",
     }]), "provider"),
-    (evaluation("dedicated_provider_logic", defects=[{"type": "other", "severity": "major"}]), "insufficient"),
+    (evaluation("dedicated_provider_logic", defects=[{
+        "type": "other", "severity": "major", "observed": "The result count is zero.",
+    }]), "insufficient"),
+    (evaluation("dedicated_provider_logic", defects=[{"type": "no_postings", "severity": "major"}]), "insufficient"),
+    (evaluation("dedicated_provider_logic", mode="kula_rss", defects=[{
+        "type": "no_postings", "severity": "major", "observed": "No in-scope jobs were found in the feed.",
+    }]), "insufficient"),
+    (evaluation("dedicated_provider_logic", candidate_count=1, defects=[{
+        "type": "missing_field", "severity": "major", "observed": "The job card has no employer.",
+    }]), "provider"),
+    (evaluation("dedicated_provider_logic", defects=[{
+        "type": "missing_field", "severity": "major", "observed": "A job card has no employer.",
+    }]), "insufficient"),
     (evaluation("dedicated_provider_logic", checks=["execution_complete", "canary_present"]), "insufficient"),
     (evaluation("dedicated_provider_logic", checks=["artifact_nonempty"]), "insufficient"),
     (evaluation("dedicated_provider_logic", checks=["execution_complete", "artifact_nonempty"]), "insufficient"),
