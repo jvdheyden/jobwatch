@@ -151,25 +151,32 @@ def _advance(old: _State, evidence: dict, extra: int) -> _State:
     return state
 
 
-def _change(old: _State, state: _State) -> dict | None:
-    escalations = [
-        code for key, code in state.issues.items()
-        if key not in old.issues or (code in _FAILING and old.issues[key] not in _FAILING)
+def escalations(before: dict, after: dict) -> list[str]:
+    return [
+        code for key, code in after.items()
+        if key not in before or (code in _FAILING and before[key] not in _FAILING)
     ]
-    if escalations:
+
+
+def _change(old: _State, state: _State) -> dict | None:
+    if worse := escalations(old.issues, state.issues):
         kind = "worsened" if old.detected else "new"
         # A long-standing failure can still dominate the overall severity.
         # Name the dimension that actually changed in this attempt.
-        code = max(escalations, key=lambda value: value in _FAILING)
+        code = max(worse, key=lambda value: value in _FAILING)
     elif old.detected and not state.detected:
         kind, code = "recovered", "recovered"
     else:
         return None
 
-    source = state.evidence
     # Recovery closes the whole episode. Each escalation has its own onset.
     started = old.started if kind == "recovered" else state.starts[_TRIGGER_STREAK[code]]
-    detected = old.detected if kind == "recovered" else source["date"]
+    detected = old.detected if kind == "recovered" else state.evidence["date"]
+    return _event(state, kind, code, started, detected)
+
+
+def _event(state: _State, kind: str, code: str, started: str, detected: str) -> dict:
+    source = state.evidence
     reason, action = ADVICE[code]
     return {
         "source_id": source["source_id"], "source": source["source"], "subscription_id": source["subscription_id"],
@@ -182,7 +189,8 @@ def _change(old: _State, state: _State) -> dict | None:
 
 
 def _history(
-    track: str, runs: list[dict], since: str, as_of: str, extra: int = 0
+    track: str, runs: list[dict], since: str, as_of: str, extra: int = 0,
+    *, ledger=None,
 ) -> tuple[dict[str, _State], list[dict], Counter, str | None]:
     """Fold attempts in time order. Recheck retries against the previous *date*."""
     ordered = sorted(
@@ -196,6 +204,8 @@ def _history(
         attempts = defaultdict(list)
         for run in group:
             for source in run["sources"]:
+                if ledger is not None and run["origin"] != "live":
+                    source = {**source, "config_fingerprint": None}
                 attempts[source["subscription_id"]].append({
                     **source, "date": day, "run_id": run["run_id"], "origin": run["origin"],
                     "generated_at": run["generated_at"],
@@ -204,17 +214,27 @@ def _history(
             previous = states.get(subscription, _State())
             last = previous.evidence
             first_trigger = {}
+            comparable = []
             for check in checks:
-                if last and (_scope(last) != _scope(check) or _days(last["date"], day) > STALE_DAYS):
+                if last and (
+                    _scope(last) != _scope(check) or _days(last["date"], day) > STALE_DAYS
+                    or (ledger is not None and ledger.ended(last))
+                ):
                     previous = _State()
                     first_trigger.clear()
+                    comparable.clear()
                 last = check
                 state = _advance(previous, check, extra)
+                comparable.append(state)
                 change = _change(previous, state)
                 if change:
                     # Only the first equivalent attempt owns a material transition.
                     key = (change["kind"], change["overall"], change["action_code"])
+                    if ledger is not None:
+                        key += tuple(state.issues.items())
                     change = first_trigger.setdefault(key, change)
+            if ledger is not None:
+                change = ledger.observe(previous, comparable, change)
             states[subscription] = state
             if day >= since:
                 counts["checks"] += 1
@@ -257,23 +277,40 @@ def _summary(config: dict, state: _State, as_of: str) -> dict:
 
 def assess(track: str, configured: list[dict], runs: list[dict], as_of: str) -> dict:
     """Build the current read model from validated configuration and observations."""
-    states, changes, _, run_id = _history(track, runs, as_of, as_of)
-    sources = [_summary(row, states.get(row["subscription_id"], _State()), as_of) for row in configured]
+    from health import incidents
+
+    return _assess(track, configured, runs, as_of, incidents.Ledger())
+
+
+def _assess(track, configured, runs, as_of, ledger, control=None):
+    states, changes, _, run_id = _history(track, runs, as_of, as_of, ledger=ledger)
+    sources = []
+    for row in configured:
+        state = states.get(row["subscription_id"], _State())
+        if state.evidence and ledger.ended(state.evidence):
+            state = _State(code="configuration_changed")
+        sources.append(_summary(row, state, as_of))
     eligible = {row["subscription_id"] for row in sources if row["overall"] != "unknown"}
-    return {
+    current = {
         "schema_version": 1, "policy_version": POLICY_VERSION, "track": track, "date": as_of,
         "run_id": run_id, "sources": sources,
         "changes": [event for event in changes if event["run_id"] == run_id and event["subscription_id"] in eligible],
     }
+    ledger.attach(current, states, control)
+    return current
 
 
-def refresh(root: Path, track: str, as_of: str) -> dict:
+def refresh(root: Path, track: str, as_of: str, *, _control=None) -> dict:
     """Serialize readers and publishers with observation writers for this track."""
-    from health import observations
+    from health import incidents, observations, reports
 
     observations.validate_track(track)
     observations.validate_date(as_of)
-    path = root / "artifacts" / "source-health" / "current" / f"{track}.json"
+    path = reports._store(root, "current", f"{track}.json")
+    reports._store(root, "locks", f"{track}.lock")
+    reports._store(root, "current", f".{track}.json.tmp")
+    reports._store(root, "incidents", f".{track}.json.tmp")
+    reports._path(root, "tracks", track, "sources.json")
     with observations.track_lock(root, track):
         runs = observations.read_observations(root, track)
         try:
@@ -285,7 +322,9 @@ def refresh(root: Path, track: str, as_of: str) -> dict:
             previous_date = None
         if any(run["date"] > as_of for run in runs) or (previous_date and previous_date > as_of):
             raise ValueError("A newer source health assessment or observation exists.")
-        current = assess(track, observations.configured_sources(root, track), runs, as_of)
+        ledger = incidents.Ledger(incidents.read(root, track, as_of=as_of))
+        current = _assess(track, observations.configured_sources(root, track), runs, as_of, ledger, _control)
+        ledger.save(root, track, as_of)
         write_json_atomic(path, current)
         return current
 
