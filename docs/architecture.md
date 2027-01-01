@@ -789,6 +789,8 @@ Each check and each approved attempt has its own private directory under
 `artifacts/maintenance/<track>/<run-id>/`. The version 1 `summary.json`
 records the action, target, time, scope, attempted terms, counts, evidence
 references, decision, proposed changes and outcome as available.
+`request.json` records start order and target independently of the mutable
+summary. A damaged summary cannot restore an older approval.
 `inputs.json` holds the selected settings, relevant canary records and
 checks, applicable rules, preference fingerprints and health context.
 The isolated track files contain only retrieval inputs and canary evidence.
@@ -799,8 +801,13 @@ optionally restricted to one episode. Interrupted runs stay visible.
 evaluator in one bounded subprocess. Explicit configuration and rule loaders
 read the staged track. Both steps share a request policy, a deadline, and
 the usual durable HTTP origin timings. The evaluator's bounded vacancy
-probes preserve final URL and HTTP status. Only an explicitly requested
-check can use a model reviewer. The worker produces `discovery.json`,
+probes preserve final URL and HTTP status. Staged verification rechecks live
+canaries even when confirmed earlier that day. Both the final vacancy URL
+and structured posting URL must match the original normalized identity.
+Fresh role text at the same URL can corroborate an already current posting
+without structured data. It cannot renew stale evidence. Only an explicitly requested
+check can use a model reviewer. The coordinator stops the worker process group
+on timeout or cancellation. The worker produces `discovery.json`,
 `evaluation.json` and `worker.log`. The coordinator validates identities,
 inputs, freshness, counts, canaries, ticket and exit status, including
 nonzero evaluator exits with useful evidence.

@@ -195,6 +195,8 @@ def verify(before: tuple[dict, dict], after: tuple[dict, dict], staged: dict) ->
             continue
         require(new["status"] == "pass", "A previously live canary is no longer verified.")
         job = _posting(jobs, old)
+        require(description_status(job.get("description")) == "usable",
+                "Could not verify usable role details for a known posting.")
         require(job["url"] not in seen, "Several canaries resolved to the same posting.")
         seen.add(job["url"])
         if old["status"] == "fail" and _independent(old):
@@ -212,7 +214,7 @@ def verify(before: tuple[dict, dict], after: tuple[dict, dict], staged: dict) ->
     return "The reviewed board returned the affected postings without the domain mismatch."
 
 
-def _worker(directory: Path, runtime: Path, reviewer: str, budget: int) -> int:
+def _worker(directory: Path, runtime: Path, reviewer: str, budget: int, action: str) -> int:
     """One process shares admission, path denials and a deadline across both steps."""
     import eval_source_quality
 
@@ -238,11 +240,11 @@ def _worker(directory: Path, runtime: Path, reviewer: str, budget: int) -> int:
         with request_budget(10, deadline=deadline, requests=40):
             return eval_source_quality.main(
                 [*common, "--artifact-path", artifact, "--output", str(directory / "evaluation.json"),
-                 "--reviewer", reviewer], maintenance=True,
+                 "--reviewer", reviewer], maintenance=True, verify_present=action == "apply-config",
             )
     finally:
         policy_context.reset(token)
 
 
 if __name__ == "__main__":
-    raise SystemExit(_worker(Path.cwd(), Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])))
+    raise SystemExit(_worker(Path.cwd(), Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4]))

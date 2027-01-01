@@ -165,7 +165,7 @@ def test_verified_repair_of_integrated_source_preserves_cadence_scope_and_histor
     assert applied["status"] == "applied" and not applied["report_failures"]
     assert applied["verification"] == "independently_verified"
     assert applied["run_id"] != check["run_id"]
-    assert site.requests == ["/openings", "/jobs/1", "/openings", "/jobs/1", "/jobs/2"]
+    assert site.requests == ["/openings", "/jobs/1", "/openings", "/jobs/1", "/jobs/2", "/jobs/2"]
     assert read(site.config)["sources"][0] == {**site.source, "search_terms": change}
     assert "systems, Privacy" in (site.folder / "sources.md").read_text()
     for path, content in before.items():
@@ -182,7 +182,7 @@ def test_verified_repair_of_integrated_source_preserves_cadence_scope_and_histor
     assert incidents.read(site.root, "example")[0]["status"] == "superseded"
     assert site.run("history", "--incident", issue)["attempts"][0]["proposed_settings_active"]
     site.run("apply-config", "--incident", issue, check=check, code=1)
-    assert len(site.requests) == 5
+    assert len(site.requests) == 6
     # Ordinary discovery locates match rules relative to its installed scripts.
     shutil.copytree(REPO / "scripts", site.root / "scripts", ignore=shutil.ignore_patterns("__pycache__", "local"))
     later = subprocess.run([sys.executable, str(site.root / "scripts/discover_jobs.py"),
@@ -455,25 +455,26 @@ def test_worker_result_must_match_request_before_write(site, corrupt, monkeypatc
     import source_integration
 
     check = site.run("check")
-    run_child = subprocess.run
+    communicate = subprocess.Popen.communicate
 
-    def worker(*args, **kwargs):
+    def worker(process, *args, **kwargs):
         if corrupt == "interrupted":
-            raise subprocess.TimeoutExpired(args[0], 1)
-        result = run_child(*args, **kwargs)
-        assert result.returncode == 0
-        path = kwargs["cwd"] / "evaluation.json"
+            raise subprocess.TimeoutExpired(process.args, 1)
+        stdout, stderr = communicate(process, *args, **kwargs)
+        assert process.returncode == 0
+        path, = site.runs.glob("*/attempt")
+        path = site.runs / path.read_text() / "evaluation.json"
         payload = read(path)
         if corrupt == "missing":
             path.unlink()
         elif corrupt == "malformed":
             path.write_text("{")
         elif corrupt == "exit":
-            result.returncode = 1
+            process.returncode = 1
         elif corrupt == "crash":
-            result.returncode = -9
+            process.returncode = -9
         elif corrupt == "scope":
-            discovery = kwargs["cwd"] / "discovery.json"
+            discovery = path.with_name("discovery.json")
             data = read(discovery)
             data["sources"][0]["search_terms_tried"] = ["Privacy"]
             write_json_atomic(discovery, data)
@@ -489,10 +490,10 @@ def test_worker_result_must_match_request_before_write(site, corrupt, monkeypatc
             else:
                 payload["canaries"] = []
             write_json_atomic(path, payload)
-            result.stdout = path.read_bytes()
-        return result
+            stdout = path.read_bytes()
+        return stdout, stderr
 
-    monkeypatch.setattr(subprocess, "run", worker)
+    monkeypatch.setattr(subprocess.Popen, "communicate", worker)
     monkeypatch.setattr(sys, "argv", site.command("apply-config", check=check)[1:])
     assert source_integration.main() == 1
     assert json.loads(capsys.readouterr().out)["status"] == "failed"
@@ -555,3 +556,56 @@ def test_legacy_term_fallback_cannot_change_a_second_site(site):
     site.run("apply-config", check=check, code=1)
     assert site.requests == ["/openings", "/jobs/1"]
     assert read(site.config) == config
+
+
+@pytest.mark.parametrize("response", [404, 410, 403, 429, 302])
+def test_unavailable_or_redirected_recovered_posting_cannot_verify(site, response):
+    check = site.run("check")
+    site.responses["/jobs/2"] = (response, "", {"Location": "/other/jobs/2", "Retry-After": "600"}
+                                 if response == 429 else {"Location": "/other/jobs/2"})
+    attempted = site.run("apply-config", check=check, code=1)
+    assert attempted["status"] == "failed"
+    assert attempted.get("verification") != "independently_verified"
+    assert read(site.config)["sources"][0] == site.source
+
+
+@pytest.mark.parametrize("redirect", [True, False])
+def test_probe_cannot_renew_from_another_vacancy_with_the_same_id(site, redirect):
+    state = read(site.state)
+    state["sources"]["board"]["integration"]["canaries"][0].update(
+        checked_on="2025-01-01", expires_on="2025-01-15", posting_id="2",
+    )
+    write_json_atomic(site.state, state)
+    url = site.url + "/other/jobs/2"
+    markup = '<script type="application/ld+json">' + json.dumps({
+        "@type": "JobPosting", "url": url, "identifier": "2", "title": "Another role", "description": DETAIL,
+    }) + "</script>"
+    if redirect:
+        site.responses["/jobs/2"] = (302, "", {"Location": url})
+    site.responses["/other/jobs/2" if redirect else "/jobs/2"] = (200, markup, {})
+    check = site.run("check")
+    assert "approval" not in check
+    assert read(site.runs / check["run_id"] / "evaluation.json")["canaries"][0]["availability"] == "unknown"
+
+
+def test_timeout_stops_reviewer_and_its_descendants(site, monkeypatch):
+    fake = site.root / "fake-agent"
+    started, finished = site.root / "started", site.root / "finished"
+    fake.write_text(f'#!/bin/sh\ncat >/dev/null\ntouch "{started}"\nsleep 4\ntouch "{finished}"\n')
+    monkeypatch.setenv("DISCOVERY_TIMEOUT_SECS", "3")
+    result = site.run("check", "--reviewer", "force", code=1)
+    assert started.exists() and result["status"] == "failed"
+    threading.Event().wait(4.5)
+    assert not finished.exists()
+
+
+def test_damaged_summary_is_scoped_and_never_restores_previous_approval(site):
+    other = site.run("check", target="other")
+    (site.runs / other["run_id"] / "summary.json").write_text("{")
+    first = site.run("check")
+    assert [row["run_id"] for row in site.run("history")["attempts"]] == [first["run_id"]]
+    second = site.run("check")
+    (site.runs / second["run_id"] / "summary.json").write_text("{")
+    site.run("apply-config", check=first, code=1)
+    assert site.run("history")["attempts"][0]["status"] == "unavailable"
+    assert read(site.config)["sources"][0] == site.source

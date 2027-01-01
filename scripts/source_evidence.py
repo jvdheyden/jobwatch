@@ -267,10 +267,14 @@ def canary_id(url: str) -> str:
     return "posting_" + hashlib.sha256(identity_url(url).encode()).hexdigest()[:16]
 
 
-def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, fetcher=None) -> dict:
+def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, maintenance: bool = False,
+                               confirm_present: bool = False) -> dict:
     """Independently inspect a vacancy. Ambiguous/dynamic/error pages stay unknown."""
     from html.parser import HTMLParser
-    from probe_career_source import fetch_http
+    if maintenance:
+        from discover.http import probe_page as fetch_http
+    else:
+        from probe_career_source import fetch_http
 
     url = canary.get('url') or canary.get('evidence_url')
     result = {'availability': 'unknown', 'checked_on': today, 'evidence_url': url or '',
@@ -278,11 +282,14 @@ def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, f
     if not url:
         return result
     try:
-        html, final_url, status, hints = (fetcher or fetch_http)(url, timeout)
+        html, final_url, status, hints = fetch_http(url, timeout)
     except (OSError, ValueError, LookupError) as exc:
         result['evidence_note'] = f'Availability check failed: {exc}'[:1000]
         return result
     result['evidence_url'] = final_url or url
+    if maintenance and identity_url(final_url) != identity_url(url):
+        result['evidence_note'] = 'The vacancy redirected to a different URL.'
+        return result
     if status in {404, 410}:
         result.update(availability='expired', evidence_note=f'Official vacancy returned HTTP {status}.')
         return result
@@ -326,12 +333,21 @@ def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, f
             visit(json.loads(block))
         except (ValueError, RecursionError):
             continue
+    if confirm_present and not postings:
+        # A current, independently observed posting can be corroborated by
+        # fresh role text at its exact URL. Never renew stale evidence this way.
+        from discover.descriptions import description_status
+        if description_status(html) == "usable":
+            result.update(availability='live', evidence_note='Current vacancy still serves role text at its URL.')
+        return result
     for posting in postings:
         raw_id = posting.get('identifier', '')
         posting_id = raw_id.get('value', '') if isinstance(raw_id, dict) else raw_id
         candidate = {'title': posting.get('title', ''), 'url': posting.get('url', ''), 'posting_id': posting_id}
         if not candidate['url'] and len(postings) == 1 and identity_url(final_url) == identity_url(url):
             candidate['url'] = final_url
+        if maintenance and identity_url(candidate['url']) != identity_url(url):
+            continue
         if not matches_posting(candidate, canary):
             continue
         valid_through = posting.get('validThrough', '')
@@ -367,7 +383,7 @@ def latest_canary_check(record: dict, checks: dict | None) -> dict:
 
 
 def effective_canaries(canaries: list[dict], candidates: list[dict], *, today: str, timeout: int = 15,
-                       checks: dict | None = None, fetcher=None) -> list[dict]:
+                       checks: dict | None = None, maintenance: bool = False, verify_present: bool = False) -> list[dict]:
     """Resolve uncertain/stale evidence outside scheduled discovery; preserve stored records."""
     resolved = []
     for record in canaries:
@@ -384,8 +400,10 @@ def effective_canaries(canaries: list[dict], candidates: list[dict], *, today: s
         present = any(matches_posting(c, current) for c in candidates)
         stale = not current.get('expires_on') or current['expires_on'] < today or current.get('checked_on', '') > today
         needs_check = current.get('availability') != 'live' or stale or (not present and current.get('checked_on') != today)
-        if needs_check and not reviewed_today:
-            observation = check_posting_availability(current, today=today, timeout=timeout, fetcher=fetcher)
+        confirm = verify_present and present and current.get("availability") == "live" and current.get("scope") == "in_scope"
+        if confirm or (needs_check and not reviewed_today):
+            observation = check_posting_availability(current, today=today, timeout=timeout, maintenance=maintenance,
+                                                     confirm_present=confirm and not stale)
             current.update(observation)
             current['prior_evidence'] = dict(record)
         resolved.append(current)

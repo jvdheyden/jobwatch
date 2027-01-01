@@ -9,6 +9,7 @@ from datetime import date, datetime, timezone
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -1069,13 +1070,26 @@ def _scope(inputs: dict) -> str:
 
 def _runs(parent: Path, source_id: str) -> list[dict]:
     summaries = []
-    for path in parent.glob("*/summary.json"):
-        if not re.fullmatch("[0-9a-f]{32}", path.parent.name) or path.resolve() != path:
+    # Keep start order and identity even if a later summary is damaged.
+    # An interrupted or unreadable newer check still supersedes older ones.
+    for folder in parent.glob("*"):
+        if not re.fullmatch("[0-9a-f]{32}", folder.name) or not folder.is_dir():
             continue
-        summary = read_json_payload(path)
-        if (summary["schema_version"] == 1 and summary["track"] == parent.name
-                and summary["source_id"] == source_id and summary["run_id"] == path.parent.name):
-            summaries.append(summary)
+        path = folder / "request.json"
+        evidence.require(path.resolve() == path, "Unexpected linked maintenance request.")
+        request = read_json_payload(path)
+        if request["source_id"] != source_id:
+            continue
+        evidence.require(request["schema_version"] == 1 and request["track"] == parent.name
+                         and request["run_id"] == path.parent.name, "Invalid maintenance request.")
+        try:
+            summary_path = path.with_name("summary.json")
+            evidence.require(not summary_path.is_symlink(), "Invalid summary path.")
+            summary = read_json_payload(summary_path)
+            evidence.require(summary.get("status") and all(summary[k] == v for k, v in request.items()), "Mismatched attempt.")
+        except _MAINTENANCE_ERRORS:
+            summary = dict(request, status="unavailable")
+        summaries.append(summary)
     return sorted(summaries, key=lambda s: s["started"], reverse=True)
 
 
@@ -1100,11 +1114,36 @@ def _new_run(parent: Path, inputs: dict, args: argparse.Namespace) -> tuple[Path
         "schema_version": 1, "run_id": directory.name, "action": args.maintenance,
         "track": args.track, "source_id": inputs["source"]["id"], "source": inputs["source"]["name"],
         "incident": args.incident, "date": args.today, "started": datetime.now(timezone.utc).isoformat(),
-        "scope": _scope(inputs), "terms": inputs["terms"], "status": "running", "reviewer": args.reviewer,
+        "scope": _scope(inputs), "terms": inputs["terms"], "reviewer": args.reviewer,
         "from_check": args.from_check,
     }
+    write_json_atomic(directory / "request.json", summary)
+    summary["status"] = "running"
     write_json_atomic(directory / "summary.json", summary)
     return directory, summary
+
+
+def _cancel_worker(signum, frame):
+    raise KeyboardInterrupt("Maintenance cancelled.")
+
+
+def _run_worker(command, directory, budget):
+    # The worker may have a browser or paid reviewer below it. A timeout
+    # must also stop those descendants when their Python watchdog exits.
+    env = {**os.environ, "JOB_AGENT_ROOT": str(directory)}
+    with (directory / "worker.log").open("w") as log, subprocess.Popen(
+        command, cwd=directory, env=env, stdout=subprocess.PIPE, stderr=log, start_new_session=True,
+    ) as worker:
+        previous = signal.signal(signal.SIGTERM, _cancel_worker)
+        try:
+            stdout, _ = worker.communicate(timeout=budget)
+            return worker.returncode, stdout
+        finally:
+            try:
+                os.killpg(worker.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            signal.signal(signal.SIGTERM, previous)
 
 
 def _investigate(directory: Path, inputs: dict, summary: dict, root: Path) -> tuple[dict, dict]:
@@ -1113,20 +1152,17 @@ def _investigate(directory: Path, inputs: dict, summary: dict, root: Path) -> tu
     runtime = root / "artifacts/discovery-state"
     budget = min(1800, positive_timeout_seconds(os.environ.get("DISCOVERY_TIMEOUT_SECS", "1800")))
     command = [resolve_repo_python(), str(REPO_ROOT / "scripts/maintenance_evidence.py"),
-               str(runtime), summary["reviewer"], str(budget)]
-    env = {**os.environ, "JOB_AGENT_ROOT": str(directory)}
-    with (directory / "worker.log").open("w") as log:
-        process = subprocess.run(command, cwd=directory, env=env, stdout=subprocess.PIPE,
-                                 stderr=log, timeout=budget, check=False)
-    summary["exit_code"] = process.returncode
-    evidence.require(process.returncode in (0, 1), f"Worker stopped with exit code {process.returncode}.")
+               str(runtime), summary["reviewer"], str(budget), summary["action"]]
+    code, stdout = _run_worker(command, directory, budget)
+    summary["exit_code"] = code
+    evidence.require(code in (0, 1), f"Worker stopped with exit code {code}.")
     row, result = evidence.read_result(directory, inputs, summary)
-    evidence.require(json.loads(process.stdout) == result, "Evaluation output changed during the check.")
+    evidence.require(json.loads(stdout) == result, "Evaluation output changed during the check.")
     summary.update(
         discovery="discovery.json", evaluation="evaluation.json", execution=row["status"],
         enumerated=row["enumerated_jobs"], matched=row["matched_jobs"], descriptions=row["description_coverage"],
         attempted_terms=row["search_terms_tried"], evaluation_status=result["final_status"],
-        verification=result["verification"], reviewer_status=result["reviewer"]["status"],
+        evaluation_verification=result["verification"], reviewer_status=result["reviewer"]["status"],
     )
     return row, result
 
@@ -1277,7 +1313,9 @@ def _maintenance(root: Path, args: argparse.Namespace) -> int:
                 summary["approval"] = _approval(directory, summary, inputs, row, result)
         else:
             after = _investigate(directory, staged, summary, root)
+            summary["verification"] = "inconclusive"
             summary["verification_result"] = evidence.verify(before, after, staged)
+            summary["verification"] = after[1]["verification"]
             _commit_config(root, args, parent, directory, summary, staged, before, after)
     except (*_MAINTENANCE_ERRORS, KeyboardInterrupt) as exc:
         if summary["status"] not in {"committing", "applied"}:
