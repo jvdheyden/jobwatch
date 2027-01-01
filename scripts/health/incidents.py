@@ -147,11 +147,8 @@ class Ledger:
         if not evidence["config_fingerprint"] or not (previous.detected or state.detected):
             return None
         if not previous.detected:
-            # An equivalent retry keeps its episode. A correction triggering
-            # only a different dimension cannot inherit an unrelated mute.
-            first = next(s for s in attempts if s.issues.keys() & state.issues.keys())
             record = {key: evidence[key] for key in _IDENTITY}
-            record.update(detected=day, detected_run_id=first.evidence["run_id"], checks=0)
+            record.update(detected=day, detected_run_id=attempts[0].evidence["run_id"], checks=0)
             key = record["id"] = _id(record)
             saved = self.records.get(key)
             record["control"] = saved["control"] if saved else None
@@ -177,12 +174,13 @@ class Ledger:
             elif old_status == "acknowledged" and not change:
                 status = "acknowledged"
             elif old_status == "snoozed":
-                if day < control["until"] or not _adverse_code(state):
+                # The first eligible attempt consumes the reminder. A later
+                # same-day correction can change health without rearming it.
+                first = next((s for s in attempts if _adverse_code(s)), None)
+                if day < control["until"] or first is None:
                     status = "snoozed"
-                else:
-                    first = next(s for s in attempts if _adverse_code(s))
-                    if not change or not evaluation.escalations(first.issues, state.issues):
-                        change = evaluation._event(first, "reminder", _adverse_code(first), state.started, state.detected)
+                elif not change or not evaluation.escalations(first.issues, state.issues):
+                    change = evaluation._event(first, "reminder", _adverse_code(first), state.started, state.detected)
 
         record.update(
             status=status, snoozed_until=control["until"] if status == "snoozed" else None,

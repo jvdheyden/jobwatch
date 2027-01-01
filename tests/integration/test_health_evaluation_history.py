@@ -376,3 +376,71 @@ def test_damaged_or_foreign_history_cannot_be_overwritten_by_refresh_or_controls
         with pytest.raises(ValueError):
             incidents.act(store, "one", incident, "snooze", "2026-02-03", until="2026-02-05")
         assert path.read_text() == damaged and current.read_bytes() == saved
+
+
+def test_same_day_corrections_cannot_carry_a_snooze_through_a_shared_earlier_trigger(store):
+    # Both gaps qualify on day 3. The first retry leaves only the description gap.
+    live(store, 1, "partial", **MISSING)
+    live(store, 2, "partial", enumerated_jobs=6)
+    first = live(store, 3, "partial", **MISSING)
+    detail = live(store, 3, "complete", retry=1, **MISSING)
+    detail_id = detail["sources"][0]["incident"]["id"]
+    assert detail_id == first["sources"][0]["incident"]["id"]
+    incidents.act(store, "one", detail_id, "snooze", "2026-02-03", until="2026-02-10")
+    listing = live(store, 3, "partial", retry=2, enumerated_jobs=6)
+    incident = listing["sources"][0]["incident"]
+    assert incident["id"] != detail_id and incident["status"] == "attention_required"
+    assert listing["changes"][0]["action_code"] == "partial"
+    assert not detail["changes"]  # The first attempt already announced the description failure.
+    live(store, 4)
+    assert live(store, 5)["changes"][0]["kind"] == "worsened"
+
+
+def test_same_day_combined_result_keeps_the_current_incident_and_its_snooze(store):
+    live(store, 1, "partial", **MISSING)
+    live(store, 2, "partial", enumerated_jobs=6)
+    listing = live(store, 3, "partial", enumerated_jobs=6)
+    detail = live(store, 3, "complete", retry=1, **MISSING)
+    detail_id = detail["sources"][0]["incident"]["id"]
+    assert detail_id != listing["sources"][0]["incident"]["id"]
+    incidents.act(store, "one", detail_id, "snooze", "2026-02-03", until="2026-02-10")
+    combined = live(store, 3, "partial", retry=2, **MISSING)
+    active = combined["sources"][0]["incident"]
+    assert active["id"] == detail_id and active["status"] == "snoozed"
+    assert not combined["changes"]
+
+
+def test_correcting_an_eligible_attempt_does_not_restore_an_expired_snooze(store):
+    live(store, 1)
+    incident = live(store, 2)["sources"][0]["incident"]
+    incidents.act(store, "one", incident["id"], "snooze", "2026-02-02", until="2026-02-03")
+    assert live(store, 3)["changes"][0]["kind"] == "reminder"
+    corrected = live(store, 3, "complete", retry=1)
+    assert not corrected["changes"]
+    failed = live(store, 4)
+    assert failed["sources"][0]["incident"]["id"] == incident["id"]
+    assert not failed["changes"]
+    assert corrected["sources"][0]["incident"]["status"] == "recovering"
+
+
+def test_same_day_worsening_after_acknowledgment_names_the_added_problem_once(store):
+    live(store, 1, "partial", **MISSING)
+    live(store, 2, "partial", enumerated_jobs=6)
+    detail = live(store, 3, "complete", **MISSING)
+    incident_id = detail["sources"][0]["incident"]["id"]
+    incidents.act(store, "one", incident_id, "acknowledge", "2026-02-03")
+    combined = live(store, 3, "partial", retry=1, **MISSING)
+    assert combined["sources"][0]["incident"]["id"] == incident_id
+    change, = combined["changes"]
+    assert (change["kind"], change["action_code"]) == ("worsened", "partial")
+    assert not live(store, 3, "partial", retry=2, **MISSING)["changes"]
+
+
+def test_equivalent_retry_stays_quiet_even_if_an_intervening_attempt_was_healthy(store):
+    live(store, 1)
+    original = live(store, 2)
+    assert original["changes"][0]["kind"] == "new"
+    assert not live(store, 2, "complete", retry=1)["changes"]
+    repeated = live(store, 2, retry=2)
+    assert not repeated["changes"]
+    assert repeated["sources"][0]["incident"] == original["sources"][0]["incident"]
