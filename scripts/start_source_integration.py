@@ -46,7 +46,7 @@ def parse(foreground):
     mode = parser.add_mutually_exclusive_group()
     for name in ("status", "cancel", "resume"):
         mode.add_argument("--" + name, metavar="BATCH")
-    parser.add_argument("--confirm", help="Current status fingerprint for resuming paid or approved work")
+    parser.add_argument("--confirm", help="Reviewed --dry-run or --status fingerprint for paid checks or approved resume")
     for action in ("apply-config", "repair-provider"):
         parser.add_argument("--" + action, nargs=3, action="append", default=[], metavar=("SOURCE_ID", "CHECK", "DIGEST"))
     parser.add_argument("--max-model-calls", type=int, help="Lower the total quality, coding and independent review cap")
@@ -67,8 +67,12 @@ def parse(foreground):
     if args.status or args.cancel:
         if selection or actions or args.dry_run or args.reviewer != "off" or caps or args.confirm:
             parser.error("Use --track T with --status BATCH or --cancel BATCH alone.")
-    if (args.resume and (selection or caps or args.dry_run)) or (args.confirm and not args.resume):
-        parser.error("Resume the frozen selection and budgets. Use --confirm only with --resume.")
+    if args.resume and (selection or caps or args.dry_run):
+        parser.error("Resume the frozen selection and budgets.")
+    if args.confirm and (args.dry_run or not args.resume and args.reviewer != "force"):
+        parser.error("Use --confirm for a paid check or to resume approved work.")
+    if args.reviewer == "force" and not (args.dry_run or args.resume or args.confirm):
+        parser.error("Preview paid checks with --dry-run, then supply --confirm HASH for the reviewed sites and costs.")
     if actions and (selection or args.reviewer != "off"):
         parser.error("Submit approved actions separately from fresh checks.")
     if (actions or args.resume or args.status or args.cancel) and any(
@@ -130,6 +134,8 @@ def prepare(root, parent, args, state, approvals):
     candidates = actions or [(s["id"], "check", None) for s in worker.queue(root, args, state)]
     for sid, action, run in candidates:
         info = state.get(sid, {}).get("integration", {})
+        if run:
+            info = state.setdefault(sid, {"last_checked": None}).setdefault("integration", {})
         if busy(parent, sid, info):
             require(not actions, "An approved site is already claimed.")
             continue
@@ -188,6 +194,14 @@ def quality_policy(args):
         return None
     return {k: v for k, v in maintenance.repair_review.policy(os.environ).items()
             if k in {"provider", "binary", "model", "reasoning"}}
+
+
+def selection_plan(args, items):
+    """The preview and launch must agree on every site, model, input and limit."""
+    return dict(schema_version=1, track=args.track, date=args.today, items=items,
+                limits=limits(args, items), reviewer=args.reviewer,
+                timeout_seconds=args.timeout_seconds, reviewer_timeout_seconds=args.reviewer_timeout_seconds,
+                quality_policy=quality_policy(args))
 
 
 def describe(root, folder, request, progress):
@@ -271,16 +285,17 @@ def coordinate(root, parent, args, foreground):
                 (folder / "cancel").unlink(missing_ok=True)
             else:
                 items = prepare(root, parent, args, state, approvals)
+                plan = selection_plan(args, items)
+                if args.reviewer == "force":
+                    require(args.confirm == fingerprint(plan),
+                            "Paid selection, inputs, reviewer or budget changed. Review a new --dry-run.")
                 if not items:
                     print(json.dumps({"status": "empty", "items": []}))
                     return 0
                 folder.mkdir(mode=0o700, parents=True)
                 lease = stack.enter_context((folder / "lease").open("xb"))
                 fcntl.flock(lease, fcntl.LOCK_EX)
-                request = dict(schema_version=1, batch_id=folder.name, track=args.track, date=args.today,
-                               items=items, limits=limits(args, items), reviewer=args.reviewer,
-                               timeout_seconds=args.timeout_seconds, reviewer_timeout_seconds=args.reviewer_timeout_seconds,
-                               quality_policy=quality_policy(args))
+                request = dict(plan, batch_id=folder.name)
                 progress = dict(request=fingerprint(request), used=dict.fromkeys(request["limits"], 0),
                                 items={}, started=worker.now())
                 for item in items:
@@ -356,8 +371,10 @@ def main(*, foreground=False):
                 state = load_source_state(root / "tracks" / args.track / "source_state.json", args.track)
                 approvals = {sid: digest for sid, _, digest in args.apply_config + args.repair_provider}
                 items = prepare(root, parent, args, state, approvals)
-                print(json.dumps(dict(track=args.track, items=items, limits=limits(args, items),
-                                      quality_policy=quality_policy(args))))
+                plan = selection_plan(args, items)
+                if args.reviewer == "force":
+                    plan["confirm"] = fingerprint(plan)
+                print(json.dumps(plan))
                 return 0
             return coordinate(root, parent, args, foreground)
 

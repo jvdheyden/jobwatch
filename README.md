@@ -200,8 +200,6 @@ evidence. Use `replay --since YYYY-MM-DD` to see how the health policy would hav
 classified saved observations. Add `--track <track-slug>` to limit replay to one track.
 See [source health](docs/source-health.md) for historical imports and alert thresholds.
 
-<!--
-
 ## Check job sites in the background
 
 After your first preview or a change to an existing track, ask “Check the
@@ -220,6 +218,8 @@ vacancy. Jobwatch reports listing and description coverage separately.
 You decide whether to request additional review, approve specific settings,
 stage a repair or activate a verified patch. See [batch controls](docs/source-health.md#background-site-checks)
 and the [manual CLI migration guide](docs/contributing/adding-sources.md#migrating-from-the-integration-loop).
+
+<!--
 
 ## Agent Provider
 

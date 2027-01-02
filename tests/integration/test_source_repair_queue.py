@@ -25,6 +25,11 @@ def cli(site, *args, code=0, **options):
     return json.loads(result.stdout) if result.stdout else result.stderr
 
 
+def paid(site, *args):
+    preview = cli(site, *args, "--dry-run")
+    return cli(site, *args, "--confirm", preview["confirm"])
+
+
 def wait(site, batch, *, track="example", timeout=30):
     end = time.monotonic() + timeout
     path = site.root / "artifacts/maintenance" / track / "batches" / batch / "progress.json"
@@ -101,6 +106,8 @@ def test_apply_requires_exact_current_approval_and_private_verification(site, ef
         assert info(site)["quality_level"] == "configured"
     else:
         assert site.config.read_bytes() == before
+        assert item["integration"] == {"verification": "failed", "quality_level": "configured", "status": "deferred"}
+        assert info(site)["verification"] == "failed"
     calls = len(site.requests)
     cli(site, *args, check["approval"], code=1)
     assert len(site.requests) == calls and not (site.root / "agents").exists()
@@ -189,7 +196,7 @@ def test_interrupted_quality_work_never_replays_and_resume_requires_authority(si
 
     site.on_request = hold
     try:
-        request = cli(site, "--limit", "3", "--reviewer", "force", "--max-model-calls", "2")
+        request = paid(site, "--limit", "3", "--reviewer", "force", "--max-model-calls", "2")
         batch = request["batch_id"]
         assert entered.wait(5)
         if kill:
@@ -236,6 +243,7 @@ def test_background_repair_is_bounded_and_only_separate_activation_installs(boar
             assert item["outcome"] == "inconclusive" and result["used"]["independent"] == 1
         return
     assert item["status"] == "decision_pending" and item["patch_state"] == "staged", item
+    assert info(board)["attempts"] == 1
     assert info(board)["quality_level"] == "configured" and not item["provider_matches_now"]
     assert cli(board, "--source", "board", "--force")["status"] == "empty"
     staged = board.run("history")["attempts"][0]
@@ -342,9 +350,46 @@ def test_real_registration_three_opt_in_reviews_and_requeue_during_check(site):
                            check=True, capture_output=True)
 
     site.on_request = requeue
-    result = cli(site, "--limit", "3", "--reviewer", "force")
+    result = paid(site, "--limit", "3", "--reviewer", "force")
     status = wait(site, result["batch_id"])
     assert status["used"]["quality"] == status["limits"]["quality"] == 3
     assert len((site.root / "agents").read_text().splitlines()) == 3
     assert info(site, "first")["status"] == "pending"
     assert info(site, "new")["quality_level"] == "basic_support"
+
+
+@pytest.mark.parametrize("change", ["target", "count", "policy", "input", "cap"])
+def test_quality_review_requires_unchanged_preview(site, monkeypatch, change):
+    queue(site, "wanted", "private")
+    flags = ["--reviewer", "force", *(["--all-eligible"] if change == "count" else ["--limit", "1"])]
+    preview = cli(site, *flags, "--dry-run")
+    assert preview["items"][0]["source_id"] == "wanted"
+    cli(site, *flags, code=2)
+    if change == "target":
+        state = read(site.state)
+        state["sources"]["private"]["integration"]["priority"] = 500
+        write_json_atomic(site.state, state)
+    elif change == "count":
+        queue(site, "extra")
+    elif change == "policy":
+        monkeypatch.setenv("JOB_AGENT_CODEX_REVIEWER_MODEL", "new-reviewer")
+    elif change == "input":
+        config = read(site.config)
+        config["sources"][-2]["url"] = site.url + "/private-tenant"
+        write_json_atomic(site.config, config)
+    else:
+        flags.extend(["--max-model-calls", "0"])
+    cli(site, *flags, "--confirm", preview["confirm"], code=1)
+    assert not site.requests and not (site.root / "agents").exists()
+    assert not (site.runs / "batches").exists()
+
+
+def test_staged_manual_repair_cannot_reuse_old_queue_pass(board):
+    assert info(board)["verification"] == "independently_verified"
+    check = board.run("check")
+    assert check["evaluation_verification"] == "failed"
+    batch = cli(board, "--repair-provider", "board", check["run_id"], check["provider_approval"])
+    item, = wait(board, batch["batch_id"], timeout=100)["items"]
+    assert item["current"] and item["patch_state"] == "staged" and not item["provider_matches_now"]
+    assert item["integration"] == {"status": "integration_needed", "quality_level": "configured", "verification": "failed"}
+    assert info(board)["verification"] == "failed" and info(board)["attempts"] == 1

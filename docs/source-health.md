@@ -120,8 +120,15 @@ maintenance action confirms incident recovery.
 Only after reviewing the targets, configured reviewer and cost, add
 `--reviewer force` to allow up to one sample review per selected site.
 This can send search settings, posting samples and canary evidence to the
-configured CLI. Preview these limits with `--dry-run`. A blocked reviewer
-provides no independent assurance.
+configured CLI. Preview the paid selection and limits first. After consent
+repeat the options with the returned `confirm` fingerprint. Changes to
+the selection, inputs, reviewer or limits require a new preview. A blocked
+reviewer provides no independent assurance.
+
+```bash
+./.venv/bin/python scripts/start_source_integration.py --track T --limit 3 --reviewer force --dry-run
+./.venv/bin/python scripts/start_source_integration.py --track T --limit 3 --reviewer force --confirm HASH
+```
 
 For each exact change approved after inspecting [the check](#recheck-one-site)
 or [provider diagnosis](#automatic-local-repair), use a separate action batch.

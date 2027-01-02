@@ -119,6 +119,10 @@ def target(root, args, sid, info, approvals, action="check", run=None):
     if run:
         staged, _, diagnosis = maintenance._approved(parent, inputs, raw, request)
         versions.append(staged["provider"])
+        # A manual check may be newer than the queue's last known quality.
+        # Adopt that validated baseline in the same write as the claim.
+        if not args.resume and not args.dry_run:
+            record_result(info, check, parent / run, inputs)
         if action == "repair-provider":
             item.update(coder=diagnosis["coding"], reviewer=diagnosis["reviewer"])
     elif outstanding(parent, inputs, check, runs):
@@ -140,7 +144,11 @@ def record_result(info, summary, directory, inputs):
     else:
         status = "deferred"
     verification = summary["evaluation_verification"] if summary["status"] == "checked" else "inconclusive"
-    info.update(status=status, last_attempted=summary["date"], attempts=_priority(info.get("attempts")) + 1,
+    paths = info.setdefault("artifacts", {})
+    summary_path = str(directory / "summary.json")
+    if paths.get("last_summary") != summary_path:
+        info["attempts"] = _priority(info.get("attempts")) + 1
+    info.update(status=status, last_attempted=summary["date"],
                 provider=inputs["provider"], verification=verification,
                 config_fingerprint=inputs["health"]["identity"]["config_fingerprint"],
                 quality_level=summary["quality_level"] if passed else "configured")
@@ -151,8 +159,7 @@ def record_result(info, summary, directory, inputs):
         if diagnosis.get("strategy"):
             info["next_action"] = diagnosis["strategy"]
             info["last_ticket_summary"] = diagnosis["note"]
-    paths = info.setdefault("artifacts", {})
-    paths["last_summary"] = str(directory / "summary.json")
+    paths["last_summary"] = summary_path
     for key in ("discovery", "eval"):
         path = directory / ("evaluation.json" if key == "eval" else "discovery.json")
         paths.pop("last_" + key, None)

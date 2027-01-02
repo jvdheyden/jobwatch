@@ -760,6 +760,12 @@ Activation also serializes its atomic provider replacement. The queue only
 overlays integration fields. An installed provider change makes results
 recorded against previous bytes eligible for rechecking.
 
+Paid quality checks require an explicit reviewer flag and the exact fingerprint
+of the reviewed selection, inputs, reviewer and budgets. An approved action
+imports the verified baseline check into integration state when claiming a
+site, including checks made outside the queue. An unsuccessful edit or a
+candidate awaiting activation cannot inherit an older passing result.
+
 The worker links a unique maintenance run before dispatch, reserves each
 paid call or extra reviewer read against the batch, and checks for cancellation
 through the owning process. A quality reservation covers one scoped worker.
