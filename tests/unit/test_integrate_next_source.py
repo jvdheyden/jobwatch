@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-import integrate_next_source
+from copy import deepcopy
+
+import pytest
+
+from integrate_next_source import select_sources
 
 
 def test_select_next_source_uses_priority_and_skips_attempted_today():
@@ -20,14 +24,13 @@ def test_select_next_source_uses_priority_and_skips_attempted_today():
         },
     }
 
-    selected, reason = integrate_next_source.select_next_source(
+    selected = select_sources(
         config,
         state,
         today="2026-04-21",
     )
 
-    assert reason == "selected"
-    assert selected["id"] == "high"
+    assert selected[0]["id"] == "high"
 
 
 def test_select_next_source_force_allows_same_day_attempt():
@@ -39,46 +42,21 @@ def test_select_next_source_force_allows_same_day_attempt():
         }
     }
 
-    selected, _reason = integrate_next_source.select_next_source(
+    selected = select_sources(
         config,
         state,
         today="2026-04-21",
         force=True,
     )
 
-    assert selected["id"] == "attempted"
-
-
-def test_update_integration_state_clears_stale_ticket_fields_on_pass():
-    state_entry = {
-        "last_checked": None,
-        "integration": {
-            "status": "deferred",
-            "next_action": "config_native_filters",
-            "last_ticket_summary": "old ticket",
-            "last_note": "old note",
-        },
-    }
-
-    integrate_next_source.update_integration_state(
-        state_entry,
-        today="2026-05-05",
-        status="pass",
-    )
-
-    integration = state_entry["integration"]
-    assert integration["status"] == "pass"
-    assert integration["last_attempted"] == "2026-05-05"
-    assert "next_action" not in integration
-    assert "last_ticket_summary" not in integration
-    assert "last_note" not in integration
+    assert selected[0]["id"] == "attempted"
 
 
 def test_passed_source_with_unverified_canaries_still_gets_selected():
     config = {'sources': [{'id': 'example', 'name': 'Example'}]}
     state = {'example': {'integration': {'status': 'pass', 'canary': {'title': 'Known vacancy', 'url': 'https://jobs.example.test/42'}}}}
-    selected, _ = integrate_next_source.select_next_source(config, state, today='2026-11-17')
-    assert selected['id'] == 'example'
+    selected = select_sources(config, state, today='2026-11-17')
+    assert selected[0]['id'] == 'example'
 
 
 def test_independently_verified_source_stays_out_of_the_default_queue():
@@ -95,10 +73,22 @@ def test_independently_verified_source_stays_out_of_the_default_queue():
         }],
     }}}
 
-    selected, _ = integrate_next_source.select_next_source(config, state, today="2026-11-18")
-    assert selected is None
+    selected = select_sources(config, state, today="2026-11-18")
+    assert selected == []
 
-    selected, _ = integrate_next_source.select_next_source(
-        config, state, today="2026-11-18", requested_source="example",
+    selected = select_sources(
+        config, state, today="2026-11-18", requested="example",
     )
-    assert selected["id"] == "example"
+    assert selected[0]["id"] == "example"
+
+def test_ties_and_aliases_are_deterministic_without_initializing_state():
+    config = {"sources": [{"id": sid, "name": name} for sid, name in
+                          (("x", "Same"), ("a", "same"), ("third", "Alpha"), ("new", "New"))]}
+    state = {sid: {"integration": {"status": "pending"}} for sid in ("x", "a", "third")}
+    original = deepcopy(state)
+    assert [s["id"] for s in select_sources(config, state, today="2026-04-20")] == ["third", "a", "x"]
+    assert select_sources(config, state, requested="New", today="2026-04-20")[0]["id"] == "new"
+    for query in ("SAME", "unknown", ""):
+        with pytest.raises(ValueError):
+            select_sources(config, state, requested=query, today="2026-04-20")
+    assert state == original

@@ -854,6 +854,7 @@ def review_source_with_llm(
     provider: str | None = None,
     ambiguous_description_urls: list[str] | None = None,
     samples_only: bool = False,
+    before_review: Callable[[], None] | None = None,
     raw_text_fetcher: Callable[[str, int], str] = fetch_text,
 ) -> dict[str, Any]:
     if reviewer_bin is None or not reviewer_bin.exists():
@@ -916,6 +917,8 @@ def review_source_with_llm(
     )
     print(policy.describe(), file=sys.stderr)
     try:
+        if before_review:
+            before_review()
         completed = subprocess.run(
             command,
             input=prompt,

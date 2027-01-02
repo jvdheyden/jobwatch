@@ -85,6 +85,9 @@ with log.open("a") as out:
     print(json.dumps({"command":sys.argv, "prompt":prompt, "workspace":str(work),
                       "sandbox":os.getenv("GEMINI_SANDBOX")}), file=out)
 if behavior == "sleep":
+    provider = Path("scripts/discover/sources/pinpoint.py")
+    provider.write_text(provider.read_text() + "\n# apparent progress\n")
+    print(json.dumps({"type":"agent_message", "text":"Ready for rediscovery"}), flush=True)
     time.sleep(20)
 if behavior == "claim":
     print('{"type":"agent_message","text":"I fixed everything!"}')

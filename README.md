@@ -202,21 +202,24 @@ See [source health](docs/source-health.md) for historical imports and alert thre
 
 <!--
 
-## Source Integration Loop
+## Check job sites in the background
 
-The setup agent auto-runs the source integration loop on the top 2 `integration_needed` sources during initial bring-up of a new track, so most users won't need to invoke it directly. Run it manually when you want to integrate sources beyond that budget, when you add a new source to an existing track, or when you want to upgrade lower-importance sources later:
+After your first preview or a change to an existing track, ask “Check the
+next three sites while we set up delivery.” Jobwatch returns a batch ID and
+log paths. You can close the conversation and ask how the checks went later.
+The local computer must stay on. Scheduled runs never start or resume this work.
 
 ```bash
-./.venv/bin/python scripts/source_integration.py --track <track-slug> --source "<Source Name>" --today YYYY-MM-DD --canary-title "<Expected Title>"
+./.venv/bin/python scripts/start_source_integration.py --track T --limit 3
+./.venv/bin/python scripts/start_source_integration.py --track T --status BATCH
 ```
 
-The script orchestrates `eval_source_quality.py` (deterministic validator plus an LLM reviewer) and dispatches a coding agent against the resulting `integration_ticket`, then rediscovers and re-evaluates. It iterates up to `--max-attempts` and exits at `pass`, `blocked`, or `retry_limit`.
-
-Each coding attempt has a separate 600-second limit (`--integration-timeout-seconds`)
-and a 90-second limit without output (`--idle-timeout-seconds`).
-
-Successful source integrations land as edits in your working tree. To upstream them, push the branch from your fork and open a PR per [`CONTRIBUTING.md`](./CONTRIBUTING.md). See [`docs/architecture.md`](./docs/architecture.md) for the full source-integration-loop diagram and artifact layout.
-
+Checks use the installed provider, your search settings and available examples.
+They make no model calls by default. A site may return jobs yet miss a known
+vacancy. Jobwatch reports listing and description coverage separately.
+You decide whether to request additional review, approve specific settings,
+stage a repair or activate a verified patch. See [batch controls](docs/source-health.md#background-site-checks)
+and the [manual CLI migration guide](docs/contributing/adding-sources.md#migrating-from-the-integration-loop).
 
 ## Agent Provider
 

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+import sys
+import time
 from pathlib import Path
 import shutil
 import subprocess
@@ -119,7 +122,7 @@ def test_guided_setup_uses_two_bounded_workers_and_no_model_scaffolding(
 ) -> None:
     real_popen = subprocess.Popen
     def without_expensive_integration(command, *args, **kwargs):
-        forbidden = {"source_integration.py", "integrate_next_source.py", "eval_source_quality.py", "probe_career_source.py"}
+        forbidden = {"start_source_integration.py", "source_integration.py", "integrate_next_source.py", "eval_source_quality.py", "probe_career_source.py"}
         assert not any(Path(str(part)).name in forbidden for part in command), "First digest must not wait for source quality/integration"
         return real_popen(command, *args, **kwargs)
     monkeypatch.setattr(subprocess, "Popen", without_expensive_integration)
@@ -199,6 +202,22 @@ def test_guided_setup_uses_two_bounded_workers_and_no_model_scaffolding(
         assert "Senior Cryptography Engineer" in markdown
         assert "One strong synthetic match" in markdown
         assert (root / "tracks" / "applied_crypto" / "seen_jobs.json").read_text().count("Senior Cryptography Engineer") == 1
+
+        monkeypatch.setattr(subprocess, "Popen", real_popen)
+        launcher = Path(__file__).resolve().parents[2] / "scripts/start_source_integration.py"
+        launch = subprocess.run([sys.executable, str(launcher), "--track", "applied_crypto", "--limit", "3"],
+                                capture_output=True, check=True, timeout=10,
+                                env=dict(os.environ, JOB_AGENT_ROOT=str(root), JOB_AGENT_TODAY="2026-07-20",
+                                         JOB_AGENT_BIN=str(fake)))
+        batch = json.loads(launch.stdout)
+        progress = root / "artifacts/maintenance/applied_crypto/batches" / batch["batch_id"] / "progress.json"
+        for _ in range(300):
+            result = json.loads(progress.read_text())
+            if result["status"] == "completed":
+                break
+            time.sleep(.05)
+        assert result["items"]["local_careers"]["matched"] == 1
+        assert result["used"]["models"] == 0 and Path(preview["digest_markdown"]).read_text() == markdown
     finally:
         server.shutdown()
         server.server_close()

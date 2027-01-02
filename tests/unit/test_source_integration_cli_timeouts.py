@@ -27,7 +27,8 @@ def parse_at_entry_point(monkeypatch):
     monkeypatch.setattr(argparse.ArgumentParser, "parse_args", stop_after_parsing)
 
     def invoke(module, *flags):
-        monkeypatch.setattr(sys, "argv", [module, "--track", "demo", "--source", "Example",
+        target = ["--maintenance", "check", "--source-id", "example"] if module == "source_integration" else ["--source", "Example"]
+        monkeypatch.setattr(sys, "argv", [module, "--track", "demo", *target,
                                          "--today", "2030-01-15", *flags])
         importlib.import_module(module).main()
 

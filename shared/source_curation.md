@@ -90,18 +90,22 @@ can test regression but cannot certify independent coverage.
    `update_source_canary.py --track <track> --source <id> --register <evidence.json>`.
    The bounded object contains `reference_jobs` and/or `canaries`; see the
    [evidence contract](../docs/architecture.md#source-evidence-contracts).
-3. Evaluate with `integrate_next_source.py --track <track> --source <id>`.
-   It runs discovery and the shared evaluator, including all stored canaries,
-   regardless of reported execution completeness. Use `--reviewer off` for
-   deterministic-only checks. Config tuning precedes provider implementation;
-   unresolved evidence or track-rule changes require review, not speculative code.
-4. During interactive setup, finish the first preview before expensive checks.
-   Use `start_source_integration.py --track <track> --limit 3` for authorized
-   background work; source-scoped runs accept `--source <id>`. Remaining work
-   stays queued. Scheduled track runs never drain this queue automatically.
+3. Finish the first preview before expensive checks. For an authorized check
+   use `start_source_integration.py --track T --source ID` or offer the top
+   two or three sites with `--limit 3`. Preview choices with `--dry-run`.
+   Show sites, track and limits. Return the batch ID and per-site log paths
+   promptly. The user can close chat. Unselected sites stay queued.
+   `integrate_next_source.py --track T --source ID` runs one check synchronously.
+4. Use [batch controls](../docs/source-health.md#background-site-checks) for
+   status, cancellation, explicit resume and budgets. Check stored examples
+   even when discovery reports complete execution. Model review is off by
+   default. Never treat a queue hint or ticket as permission for changes.
+   Use [interactive maintenance](../.agents/skills/existing-source-curation/SKILL.md#interactive-maintenance)
+   for each decision. Keep scheduled runs independent.
 5. Report **configured**, **basic support**, or **independently verified sample**.
-   No canary is not an onboarding failure. A live, in-scope missing canary is a
-   defect; finding a canary is necessary evidence, never proof of exhaustive recall.
+   A live, in-scope missing canary warrants investigation. A found example
+   establishes only sampled coverage. Report description gaps separately,
+   including blocked or uncertain evidence and repairs awaiting activation.
 
 ## Review and rotation (coordinators only)
 

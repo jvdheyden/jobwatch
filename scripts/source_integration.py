@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the source-quality integration loop for one source."""
+"""Investigate a site, verify an approved change or activate a verified provider."""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ import argparse
 import difflib
 from hashlib import sha256
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
+from contextvars import ContextVar
+import fcntl
 from datetime import date, datetime, timezone
 import json
 import os
@@ -25,7 +27,7 @@ import maintenance_evidence as evidence
 import provider_repair as repair
 import repair_review
 import repair_workspace as workspace
-from agent_provider import build_coder_command, resolve_agent_bin, resolve_agent_provider, resolve_model_policy
+from agent_provider import build_coder_command, resolve_agent_bin, resolve_model_policy
 from candidate_reviews import file_fingerprint, fingerprint
 from discover.constants import DEFAULT_TIMEOUT_SECONDS
 from discover.core import SourceConfig
@@ -34,58 +36,20 @@ from discover.track_filters import applicable_rules
 from health import evaluation, incidents, observations, reports
 from runtime_env import RuntimeEnvError, apply_runtime_env, resolve_runtime_env
 from source_config import (
-    SourceConfigError, file_lock, load_source_state, load_sources_config, normalize_sources_payload,
+    file_lock, load_source_state, normalize_sources_payload,
     read_json_payload, render_sources_markdown, write_json_atomic,
 )
-from source_evidence import identity_url, matches_posting, posting_url, stored_canaries
+from source_evidence import identity_url, posting_url, stored_canaries
 from source_quality import (
     DEFAULT_REVIEW_TIMEOUT_SECONDS,
-    description_status,
     generated_at,
-    load_source_coverage,
     positive_timeout_seconds,
-    source_slug,
     truncate_text,
 )
 from source_repair import decide_repair
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-WORK_ROOT = Path(os.environ.get("JOB_AGENT_ROOT", REPO_ROOT))
-POLL_INTERVAL_SECONDS = 2.0
-SNAPSHOT_IGNORED_PATH_PREFIXES = ("artifacts/evals/", ".git/")
-
-
-def default_artifact_path(track: str, stamp: str) -> Path:
-    return WORK_ROOT / "artifacts" / "discovery" / track / f"{stamp}.json"
-
-
-def default_eval_output(track: str, source: str, stamp: str) -> Path:
-    return WORK_ROOT / "artifacts" / "evals" / track / source_slug(source) / f"{stamp}.json"
-
-
-def default_summary_output(track: str, source: str, stamp: str) -> Path:
-    return WORK_ROOT / "artifacts" / "evals" / track / source_slug(source) / f"{stamp}.source_integration_loop.json"
-
-
-def default_fresh_artifact_path(track: str, source: str, stamp: str) -> Path:
-    return WORK_ROOT / "artifacts" / "evals" / track / source_slug(source) / f"{stamp}.discovery.json"
-
-
-def default_coder_stdout_log_path(track: str, source: str, stamp: str, attempt: int) -> Path:
-    return WORK_ROOT / "artifacts" / "evals" / track / source_slug(source) / f"{stamp}.attempt{attempt}.coder.stdout.jsonl"
-
-
-def default_coder_stderr_log_path(track: str, source: str, stamp: str, attempt: int) -> Path:
-    return WORK_ROOT / "artifacts" / "evals" / track / source_slug(source) / f"{stamp}.attempt{attempt}.coder.stderr.log"
-
-
-def default_coder_last_message_path(track: str, source: str, stamp: str, attempt: int) -> Path:
-    return WORK_ROOT / "artifacts" / "evals" / track / source_slug(source) / f"{stamp}.attempt{attempt}.coder.last_message.txt"
-
-
-def default_postmortem_path(track: str, source: str, stamp: str, attempt: int) -> Path:
-    return WORK_ROOT / "artifacts" / "evals" / track / source_slug(source) / f"{stamp}.attempt{attempt}.postmortem.json"
 
 
 def resolve_repo_python() -> str:
@@ -93,49 +57,6 @@ def resolve_repo_python() -> str:
     if venv_python.exists():
         return str(venv_python)
     return sys.executable
-
-
-def resolve_coder_bin(explicit: str | None) -> Path | None:
-    return resolve_agent_bin(explicit, role="coder")
-
-
-def write_summary(
-    path: Path,
-    *,
-    track: str,
-    source: str,
-    today: str,
-    artifact_path: Path,
-    active_artifact_path: Path,
-    eval_output: Path,
-    canary_title: str,
-    canary_url: str,
-    max_attempts: int,
-    integration_attempts: int,
-    attempts: list[dict[str, Any]],
-    final_status: str,
-    final_eval: dict[str, Any] | None,
-    phase: str,
-) -> None:
-    payload = {
-        "schema_version": 1,
-        "generated_at": generated_at(),
-        "track": track,
-        "source": source,
-        "date": today,
-        "artifact_path": str(artifact_path),
-        "active_artifact_path": str(active_artifact_path),
-        "eval_output": str(eval_output),
-        "canary": {"title": canary_title, "url": canary_url},
-        "max_attempts": max_attempts,
-        "integration_attempts_used": integration_attempts,
-        "attempts": attempts,
-        "phase": phase,
-        "final_status": final_status,
-        "final_eval": final_eval,
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2) + "\n")
 
 
 def _maybe_parse_json_line(line: str) -> dict[str, Any] | None:
@@ -261,31 +182,6 @@ def update_attempt_from_logs(
     return stdout_offset, stderr_offset, last_message_mtime, activity
 
 
-def snapshot_workspace_files(root: Path) -> dict[str, int]:
-    snapshot: dict[str, int] = {}
-    for path in root.rglob("*"):
-        if not path.is_file():
-            continue
-        relative = path.relative_to(root).as_posix()
-        if relative.startswith(SNAPSHOT_IGNORED_PATH_PREFIXES):
-            continue
-        if "/__pycache__/" in relative or relative.endswith(".pyc"):
-            continue
-        try:
-            snapshot[relative] = path.stat().st_mtime_ns
-        except FileNotFoundError:
-            continue
-    return snapshot
-
-
-def detect_files_touched(before: dict[str, int], after: dict[str, int]) -> list[str]:
-    touched: list[str] = []
-    for relative in sorted(set(before) | set(after)):
-        if before.get(relative) != after.get(relative):
-            touched.append(relative)
-    return touched
-
-
 def iter_coder_events(stdout_log_path: Path) -> list[dict[str, Any]]:
     if not stdout_log_path.exists():
         return []
@@ -295,95 +191,6 @@ def iter_coder_events(stdout_log_path: Path) -> list[dict[str, Any]]:
         if parsed is not None:
             events.append(parsed)
     return events
-
-
-def iter_completed_command_events(stdout_log_path: Path) -> list[dict[str, Any]]:
-    completed: list[dict[str, Any]] = []
-    for event in iter_coder_events(stdout_log_path):
-        item = event.get("item")
-        if not isinstance(item, dict):
-            message = event.get("message")
-            if isinstance(message, dict):
-                for content_item in message.get("content", []):
-                    if not isinstance(content_item, dict):
-                        continue
-                    if content_item.get("type") != "tool_use" or content_item.get("name") != "Bash":
-                        continue
-                    tool_input = content_item.get("input")
-                    if not isinstance(tool_input, dict):
-                        continue
-                    command = tool_input.get("command")
-                    if isinstance(command, str) and command.strip():
-                        completed.append(
-                            {
-                                "type": "command_execution",
-                                "status": "completed",
-                                "command": command,
-                                "exit_code": 0,
-                                "provider": "claude",
-                            }
-                        )
-            continue
-        if item.get("type") == "command_execution" and item.get("status") == "completed":
-            completed.append(item)
-    return completed
-
-
-def extract_tests_touched_or_run(stdout_log_path: Path, files_touched: list[str]) -> list[str]:
-    seen: list[str] = []
-    for relative in files_touched:
-        if relative.startswith("tests/"):
-            seen.append(relative)
-
-    for item in iter_completed_command_events(stdout_log_path):
-        command = item.get("command")
-        if not isinstance(command, str):
-            continue
-        if "pytest" in command or "scripts/test.sh" in command or "python3 -m py_compile" in command:
-            seen.append(truncate_text(command, 200))
-
-    deduped: list[str] = []
-    for value in seen:
-        if value not in deduped:
-            deduped.append(value)
-    return deduped
-
-
-def detect_ready_for_rediscovery_signals(
-    *,
-    stdout_log_path: Path,
-    files_touched: list[str],
-    likely_file: str,
-    track: str,
-    source: str,
-    today: str,
-) -> dict[str, Any]:
-    touched_likely_file = likely_file in files_touched
-    source_discovery_commands: list[str] = []
-    focused_test_commands: list[str] = []
-    source_token = source.replace('"', '\\"')
-
-    for item in iter_completed_command_events(stdout_log_path):
-        command = item.get("command")
-        exit_code = item.get("exit_code")
-        if not isinstance(command, str) or exit_code != 0:
-            continue
-        if (
-            "scripts/discover_jobs.py" in command
-            and f"--track {track}" in command
-            and today in command
-            and (source in command or source_token in command)
-        ):
-            source_discovery_commands.append(truncate_text(command, 240))
-        if "pytest" in command and (source.lower() in command.lower() or source_slug(source) in command):
-            focused_test_commands.append(truncate_text(command, 240))
-
-    return {
-        "touched_likely_file": touched_likely_file,
-        "source_scoped_discovery_commands": source_discovery_commands,
-        "focused_test_commands": focused_test_commands,
-        "ready_for_rediscovery": touched_likely_file and bool(source_discovery_commands),
-    }
 
 
 HANDOFF_PREFIX = "SOURCE_INTEGRATION_HANDOFF:"
@@ -632,360 +439,33 @@ def write_postmortem(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2) + "\n")
 
 
-def run_eval(
-    *,
-    track: str,
-    source: str,
-    today: str,
-    artifact_path: Path,
-    eval_output: Path,
-    canary_title: str,
-    canary_url: str,
-    reviewer: str,
-    reviewer_bin: str | None,
-    timeout_seconds: int,
-    reviewer_timeout_seconds: int,
-    min_detail_fraction: float | None = None,
-) -> tuple[int, dict[str, Any]]:
-    command = [
-        resolve_repo_python(),
-        str(REPO_ROOT / "scripts" / "eval_source_quality.py"),
-        "--track",
-        track,
-        "--source",
-        source,
-        "--today",
-        today,
-        "--artifact-path",
-        str(artifact_path),
-        "--output",
-        str(eval_output),
-        "--reviewer",
-        reviewer,
-        "--timeout-seconds",
-        str(timeout_seconds),
-        "--reviewer-timeout-seconds",
-        str(reviewer_timeout_seconds),
-    ]
-    if canary_title:
-        command.extend(["--canary-title", canary_title])
-    if canary_url:
-        command.extend(["--canary-url", canary_url])
-    if reviewer_bin:
-        command.extend(["--reviewer-bin", reviewer_bin])
-    if min_detail_fraction is not None:
-        command.extend(["--min-detail-fraction", str(min_detail_fraction)])
-
-    completed = subprocess.run(
-        command,
-        check=False,
-        text=True,
-        stdout=subprocess.PIPE,
-        cwd=WORK_ROOT,
-    )
-    payload = json.loads(eval_output.read_text())
-    return completed.returncode, payload
-
-
-def run_discovery(
-    *,
-    track: str,
-    source: str,
-    today: str,
-    artifact_path: Path,
-    timeout_seconds: int,
-) -> subprocess.CompletedProcess[str]:
-    command = [
-        resolve_repo_python(),
-        str(WORK_ROOT / "scripts" / "discover_jobs.py"),
-        "--track",
-        track,
-        "--source",
-        source,
-        "--today",
-        today,
-        "--pretty",
-        "--timeout-seconds",
-        str(timeout_seconds),
-        "--output",
-        str(artifact_path),
-    ]
-    return subprocess.run(
-        command,
-        check=False,
-        text=True,
-        capture_output=True,
-        cwd=WORK_ROOT,
-    )
-
-
-def load_configured_source(track: str, source: str) -> tuple[dict[str, Any], list[str]]:
-    path = WORK_ROOT / "tracks" / track / "sources.json"
-    config = load_sources_config(path, track)
-    for item in config["sources"]:
-        if item["name"] == source:
-            return item, config["track_terms"]
-    raise SourceConfigError(f"source {source!r} not found in {path}")
-
-
-def load_source_config_context(track: str, source: str) -> dict[str, Any]:
-    track_dir = WORK_ROOT / "tracks" / track
-    try:
-        item, track_terms = load_configured_source(track, source)
-    except SourceConfigError as exc:
-        return {"error": str(exc)}
-    return {
-        "source_id": item["id"],
-        "source": item["name"],
-        "url": item["url"],
-        "discovery_mode": item["discovery_mode"],
-        "track_terms": track_terms,
-        "source_search_terms": item.get("search_terms"),
-        "source_filters": item["filters"],
-        "sources_json": str(track_dir / "sources.json"),
-        "sources_md": str(track_dir / "sources.md"),
-    }
-
-
 HANDOFF_INSTRUCTIONS = [
     f'- End handoff_mode with a final assistant message exactly starting with {HANDOFF_PREFIX} followed by JSON.',
     '- Use this handoff JSON shape: {"reason":"why a quick fix is not credible now","likely_file":"path to resume in","hypothesis":"best current explanation","next_edit":"single narrow next edit","test_hint":"preferred focused test file","evidence":["most useful fact 1","most useful fact 2"]}.',
 ]
 
 
-def build_coder_prompt(
-    *,
-    track: str,
-    source: str,
-    today: str,
-    artifact_path: Path,
-    fresh_artifact_path: Path,
-    eval_output: Path,
-    integration_ticket: dict[str, Any],
-    canary_title: str,
-    canary_url: str,
-    prior_postmortem: dict[str, Any] | None,
-    queued_provider: bool = False,
-) -> str:
-    failure_mode = str(integration_ticket.get("failure_mode", "unknown") or "unknown")
-    target_outcome = str(integration_ticket.get("target_outcome", "") or integration_ticket.get("success_condition", ""))
-    suggested_strategy = str(integration_ticket.get("suggested_strategy", "") or "inspect the likely file and make the narrowest fix")
-    test_hint = str(integration_ticket.get("test_hint", "") or "")
-    likely_file = str(integration_ticket.get("likely_file", "") or "scripts/discover_jobs.py")
-    source_config_context = load_source_config_context(track, source)
-    strategy_label = str(integration_ticket.get("suggested_strategy_label", "") or "")
-    config_suggestion = integration_ticket.get("config_suggestion", {})
-    current_evidence = {
-        "search_terms_tried": integration_ticket.get("search_terms_tried", []),
-        "configured_search_terms": source_config_context.get("source_search_terms"),
-        "configured_filters": source_config_context.get("source_filters") or integration_ticket.get("configured_filters", {}),
-        "canary": {"title": canary_title, "url": canary_url},
-        "candidate_counts": integration_ticket.get("candidate_counts", {}),
-        "page_evidence": integration_ticket.get("page_evidence", {}),
-        "reviewer_defects": integration_ticket.get("reviewer_defects", []),
-        "primary_evidence": integration_ticket.get("primary_evidence", []),
-        "failing_checks": integration_ticket.get("failing_checks", []),
-    }
-    if likely_file == "scripts/discover_jobs.py":
-        missing_path_guidance = (
-            "- If no source-specific path exists yet, implement the minimal source-specific parser or strategy needed "
-            "in scripts/discover_jobs.py and wire it into the existing discovery dispatch."
-        )
-    else:
-        missing_path_guidance = (
-            f"- If no source-specific path exists yet, implement the minimal source-specific parser or strategy in {likely_file} "
-            "and wire it through the discovery registry or scripts/discover_jobs.py facade exports as needed."
-        )
-    primary_evidence = integration_ticket.get("primary_evidence", [])
-    lines = [
-        f"You are a non-interactive source-integration coder dispatched by scripts/source_integration.py for the {source} source. This prompt is your contract — follow it literally.",
-        "Aim for one focused integration attempt for this source only.",
-        f"Track: {track}",
-        f"Source: {source}",
-        f"Date: {today}",
-        f"Previous discovery artifact: {artifact_path}",
-        f"Fresh discovery artifact target: {fresh_artifact_path}",
-        f"Current eval artifact: {eval_output}",
-    ]
-    if canary_title or canary_url:
-        lines.extend(
-            [
-                "Canary:",
-                json.dumps({"title": canary_title, "url": canary_url}, ensure_ascii=False, indent=2),
-            ]
-        )
-    if prior_postmortem:
-        lines.extend(
-            [
-                "Prior blocked attempt context:",
-                json.dumps(prior_postmortem, ensure_ascii=False, indent=2),
-                "Use the prior blocked attempt context to avoid repeating the same failed investigation path.",
-            ]
-        )
-    lines.extend(
-        [
-            "Use this source integration ticket as the source of truth:",
-            json.dumps(integration_ticket, ensure_ascii=False, indent=2),
-            "Current source config:",
-            json.dumps(source_config_context, ensure_ascii=False, indent=2),
-            "Current evidence:",
-            json.dumps(current_evidence, ensure_ascii=False, indent=2),
-            "Layered strategy order:",
-            "1. Inspect the current discovery mode and evaluate whether existing mode support can work.",
-            "2. Report any required source configuration changes in the handoff."
-            if queued_provider else "2. Tune this source's `search_terms` or native `filters` in `sources.json` when the ticket's suggested strategy is `config_terms_override`, `config_terms_append`, or `config_native_filters`.",
-            "3. Add provider filter support when the config is right but the provider ignores stable native filters.",
-            "4. If the board family is shared by multiple accepted sources (Applied, Jobvite, Workable, Recruitee, Personio, Ashby, Lever, Greenhouse, Workday, or similar), prefer a reusable provider module under `scripts/discover/sources/` over a one-off branch.",
-            "5. Add dedicated provider parsing/enumeration logic only when config and generic provider support cannot satisfy the canary and quality checks.",
-            "Execution modes:",
-            "- quick_fix_mode: if the ticket points to a credible focused fix, inspect only the likely file and preferred focused test target, then patch immediately.",
-            "- handoff_mode: if a focused quick fix is not credible after the first local pass, stop broad investigation and emit a structured handoff for the next integration child.",
-            "Operational guidance:",
-            f"- Failure mode: {failure_mode}",
-            f"- Target outcome: {target_outcome}",
-            f"- Suggested strategy: {suggested_strategy}",
-            f"- Suggested strategy label: {strategy_label}",
-            *([] if queued_provider else [f"- If the suggested strategy is config tuning, update only this source's `sources.json` entry, run `./.venv/bin/python scripts/render_sources_md.py --track {track}`, then run source-scoped discovery before considering code."]),
-            "- If the suggested strategy is provider_filter_support, keep the existing config and add reusable provider support for those configured native filters.",
-            "- If the suggested strategy is dedicated_provider_logic, make the narrowest provider change needed for this source or source family.",
-            *([] if queued_provider else [f"- URL/mode pivot exception: if your investigation shows the configured URL points at a dead, deprecated, or wrong endpoint (HTTP 500 maintenance, decommissioned ATS tenant, migrated to a different platform) and a different host serves the same employer's current jobs under a `discovery_mode` already implemented in `scripts/discover/sources/` (e.g., greenhouse_api, workday_api, eightfold_api, lever_json, ashby_api, personio_page, recruitee_inline, workable_api, getro_api), update this source's `url` and `discovery_mode` in `tracks/{track}/sources.json` to point at the working endpoint, run `./.venv/bin/python scripts/render_sources_md.py --track {track}`, then run source-scoped rediscovery to validate. This pivot is allowed even when the suggested strategy is `dedicated_provider_logic`, because writing new provider logic is wasteful when an existing provider already covers the employer's new ATS. Do not invent a new `discovery_mode`; only pivot to one already registered."]),
-            "- Avoid one-off branches in `scripts/discover/sources/generic_html.py` when the source is part of a reusable ATS or job-board family.",
-            "- Config suggestion:",
-            json.dumps(config_suggestion, ensure_ascii=False, indent=2),
-            "Constraints:",
-            f"- Unless the source integration ticket clearly indicates config tuning or a validator bug, make the functional fix in {likely_file}.",
-            f"- Start by inspecting the source-specific parser path in {likely_file} and any existing source-specific tests before broader investigation.",
-            f"- Start in {likely_file} and look first for source-specific functions or helpers named after {source} (for example discover/extract/advance helpers) or the relevant HTML/browser parser used by this source.",
-            "- If a source-specific function or strategy already exists, patch that path instead of exploring unrelated files.",
-            missing_path_guidance,
-            "- Within the first local pass, decide whether you are in quick_fix_mode or handoff_mode. Do not continue exploratory reading once you can state a credible patch hypothesis or a credible blocker.",
-            f"- Your first concrete step in quick_fix_mode must be either updating/adding a focused test for the source path or patching the source-specific parser/helper in {likely_file}.",
-            "- Only change another file when required for a focused test, a directly related helper, or when the source integration ticket clearly indicates a validator bug.",
-            "- Do not use external web search or raw HTTP/network probes unless local code, existing tests, and the eval artifact are insufficient to design the first patch.",
-            "- Keep the configured source URL, discovery mode, search terms, filters and track match rules."
-            if queued_provider else "- Do not modify unrelated sources. Modify this source's track configuration only when the suggested strategy is config tuning or when the URL/mode pivot exception above applies for this same source.",
-            *([] if queued_provider else ["- Do not broaden search terms unless the ticket explicitly requires it."]),
-            "- Do not edit discovery or eval artifacts directly.",
-            "- Apply .agents/skills/testing/SKILL.md and docs/testing.md: capture a sanitized regression fixture with independent expected jobs; a missed vacancy must fail the test.",
-            "- New provider registrations need tests/fixtures/sources/<mode>/contract.json and required response/empty/duplicate fixtures. Run the affected registry contracts plus relevant pagination/detail/browser checks; do not skip required evidence.",
-            "- Do not run bash scripts/test.sh or scripts/test_track_workflow.sh as part of this source integration.",
-            "- Do not debug unrelated e2e, workflow, or repo-wide test failures after the focused source validation succeeds.",
-            f"- After your code change, validate with: ./.venv/bin/python scripts/discover_jobs.py --track {track} --source {json.dumps(source)} --today {today} --pretty",
-            "- Use the repo-local virtualenv for Python tests and helper scripts; if it is missing, bootstrap it with `bash scripts/bootstrap_venv.sh` before Python test commands.",
-            "- After your code change, check that the fresh source artifact meets the target outcome and success condition in the source integration ticket.",
-            "- Run only the most relevant focused tests for the changed code before finishing.",
-            "- Stop as soon as the focused validation command completes; do not continue into broader verification after that point.",
-            f"- The orchestrator owns rediscovery and final eval. It will regenerate {fresh_artifact_path} and rerun scripts/eval_source_quality.py after your fix.",
-            "- If you switch to handoff_mode, do not keep exploring broadly. Gather only the minimum evidence needed to unblock the next integration child and then exit.",
-            *HANDOFF_INSTRUCTIONS,
-        ]
-    )
-    if isinstance(primary_evidence, list) and primary_evidence:
-        lines.extend(
-            [
-                "Primary evidence:",
-                json.dumps(primary_evidence, ensure_ascii=False, indent=2),
-            ]
-        )
-    if test_hint:
-        lines.append(f"- Preferred focused test target: {test_hint}")
-    else:
-        lines.append("- No focused test target was inferred. If you need a test, choose the closest existing source-family test file and explain that choice in a handoff if unsure.")
-    if failure_mode == "missing_detail":
-        lines.append(
-            "- Keep the affected postings and their retrieval scope. Trace the paired excerpts in the ticket to the "
-            "existing provider and pass the full retrieved duties or qualifications to set_candidate_description before "
-            "shortening note excerpts. Add a focused test on serialized candidate.description and candidate retention. "
-            "Address the description repair first and leave independent coverage failures visible for re-evaluation."
-        )
-    else:
-        lines.append("- Do not add detail enrichment unless the ticket's target outcome explicitly requires it.")
-    return "\n".join(lines) + "\n"
-
-
-def run_coder(
-    *,
-    provider: str,
-    coder_bin: Path,
-    track: str,
-    source: str,
-    today: str,
-    artifact_path: Path,
-    fresh_artifact_path: Path,
-    eval_output: Path,
-    integration_ticket: dict[str, Any],
-    canary_title: str,
-    canary_url: str,
-    prior_postmortem: dict[str, Any] | None,
-    timeout_seconds: int,
-    stdout_log_path: Path,
-    stderr_log_path: Path,
-    last_message_path: Path,
-    queued_provider: bool = False,
-) -> subprocess.Popen[str]:
-    prompt = build_coder_prompt(
-        track=track,
-        source=source,
-        today=today,
-        artifact_path=artifact_path,
-        fresh_artifact_path=fresh_artifact_path,
-        eval_output=eval_output,
-        integration_ticket=integration_ticket,
-        canary_title=canary_title,
-        canary_url=canary_url,
-        prior_postmortem=prior_postmortem,
-        queued_provider=queued_provider,
-    )
-    env = os.environ.copy()
-    env.update(
-        {
-            "JOB_AGENT_ROOT": str(WORK_ROOT),
-            "JOB_AGENT_TRACK": track,
-            "JOB_AGENT_SOURCE": source,
-            "JOB_AGENT_TODAY": today,
-            "JOB_AGENT_DISCOVERY_ARTIFACT": str(artifact_path),
-            "JOB_AGENT_REDISCOVERY_ARTIFACT": str(fresh_artifact_path),
-            "JOB_AGENT_EVAL_ARTIFACT": str(eval_output),
-            "JOB_AGENT_CANARY_TITLE": canary_title,
-            "JOB_AGENT_CANARY_URL": canary_url,
-            "JOB_AGENT_INTEGRATION_TICKET": json.dumps(integration_ticket),
-            "JOB_AGENT_PRIOR_POSTMORTEM": json.dumps(prior_postmortem) if prior_postmortem else "",
-        }
-    )
-    return _start_coder(provider, coder_bin, WORK_ROOT, env, prompt,
-                        (stdout_log_path, stderr_log_path, last_message_path))
-
-
-def _start_coder(provider, coder_bin, workspace, env, prompt, logs, *, isolated=False):
+def _start_coder(provider, coder_bin, workspace, env, prompt, logs):
     stdout, stderr, message = logs
     if provider == "gemini":
         env["GEMINI_SANDBOX"] = env.get("JOB_AGENT_GEMINI_SANDBOX") or env.get("GEMINI_SANDBOX") or "false"
     policy = resolve_model_policy(provider, "coder", env=env)
-    command = build_coder_command(policy, workspace, coder_bin, message, env=env, gitless=isolated)
+    command = build_coder_command(policy, workspace, coder_bin, message, env=env)
     print(policy.describe(), file=sys.stderr)
-    return _launch_coder(command, prompt, workspace, env, stdout, stderr, isolated=isolated)
-
-
-def _launch_coder(command, prompt, cwd, env, stdout, stderr, *, isolated=False):
     stdout.parent.mkdir(parents=True, exist_ok=True)
     # A stalled CLI must not block a full stdin pipe before the watchdog starts.
     with stdout.open("w") as out, stderr.open("w") as err, tempfile.TemporaryFile("w+") as request:
         request.write(prompt)
         request.seek(0)
         return subprocess.Popen(command, stdin=request, stdout=out, stderr=err,
-                                text=True, cwd=cwd, env=env, start_new_session=isolated)
+                                text=True, cwd=workspace, env=env, start_new_session=True)
 
 
 class CodingLoop:
-    """Shared bounded launch, watchdog, handoff and failure lifecycle.
+    """Supervise isolated coding attempts. Any timeout stops the attempt."""
 
-    Callers own ticket authorization and rediscovery. Only legacy workspace
-    integrations can continue on evidence of progress after a timeout.
-    """
-
-    def __init__(self, limit=2, timeout=600, idle=90, *, isolated=False):
+    def __init__(self, limit=2, timeout=600, idle=90):
         self.limit, self.timeout, self.idle = limit, timeout, idle
-        self.isolated = isolated
         self.used = 0
         self.postmortem = None
 
@@ -1002,14 +482,8 @@ class CodingLoop:
         self.used += 1
         try:
             self._monitor(process, record, *logs, progress)
-        except BaseException:
-            if not self.isolated:
-                process.kill()
-                process.wait()
-            raise
         finally:
-            if self.isolated:
-                _stop_group(process)
+            _stop_group(process)
 
     def _monitor(self, process, attempt_record, stdout_log_path, stderr_log_path, last_message_path, progress):
         attempt_record["coding_pid"] = process.pid
@@ -1020,6 +494,7 @@ class CodingLoop:
         last_message_mtime: float | None = None
         completed_returncode: int | None = None
         while True:
+            _checkpoint()
             stdout_offset, stderr_offset, last_message_mtime, activity = update_attempt_from_logs(
                 attempt_record,
                 stdout_log_path,
@@ -1056,7 +531,7 @@ class CodingLoop:
                     attempt_record["coding_last_event_type"] = "idle_timeout"
                 completed_returncode = process.returncode
                 break
-            time.sleep(0.1 if self.isolated else POLL_INTERVAL_SECONDS)
+            time.sleep(0.1)
 
         stdout_offset, stderr_offset, last_message_mtime, _ = update_attempt_from_logs(
             attempt_record,
@@ -1084,21 +559,11 @@ class CodingLoop:
             attempt_record["coding_error"] = structured_handoff.get("reason") or "integration child exited with structured handoff for the next attempt"
 
     @staticmethod
-    def complete(attempt_record, ready_signals=None):
+    def complete(attempt_record):
         completed_returncode = attempt_record["coding_exit_code"]
         structured_handoff = attempt_record.get("coding_handoff")
         attempt_blocked = "coding_error" in attempt_record
-        ready_for_rediscovery = attempt_blocked and ready_signals and ready_signals["ready_for_rediscovery"] and structured_handoff is None
-
-        if ready_for_rediscovery:
-            attempt_record["coding_completion_state"] = (
-                "ready_for_rediscovery_idle" if "idle" in str(attempt_record.get("coding_error", "")) else "ready_for_rediscovery_timeout"
-            )
-            attempt_record["coding_completion_reason"] = attempt_record.get("coding_error", "")
-            attempt_record["coding_success_signals"] = ready_signals
-            attempt_record.pop("coding_error", None)
-            attempt_blocked = False
-        elif structured_handoff is not None:
+        if structured_handoff is not None:
             attempt_record["coding_completion_state"] = "blocked_handoff"
         elif attempt_blocked and ("idle" in attempt_record["coding_error"] or "timed out" in attempt_record["coding_error"]):
             attempt_record["coding_completion_state"] = (
@@ -1132,31 +597,6 @@ def _stop_group(process):
     process.wait()
 
 
-def reviewer_description_targets(
-    artifact_path: Path, source: str, ticket: dict[str, Any],
-) -> list[dict[str, str]]:
-    # The ticket already limits reviewer defects to major or blocking findings.
-    urls = {
-        defect["candidate_url"] for defect in ticket.get("reviewer_defects", [])
-        if defect.get("type") == "partial_description" and defect.get("candidate_url")
-    }
-    if not urls:
-        return []
-
-    _, coverage = load_source_coverage(artifact_path, source)
-    targets = []
-    for url in sorted(urls):
-        try:
-            candidate = next((item for item in coverage["candidates"] if matches_posting(item, {"url": url})), None)
-        except ValueError:
-            continue
-        if candidate is not None:
-            posting_id = candidate.get("posting_id") or candidate.get("job_id") or candidate.get("requisition_id")
-            targets.append({"posting_id": str(posting_id or ""), "url": candidate.get("url") or ""})
-    return targets
-
-
-# Interactive maintenance never enters the manual coding loop or the onboarding queue.
 _MAINTENANCE_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError,
                        OverflowError, subprocess.SubprocessError, RuntimeEnvError, argparse.ArgumentTypeError)
 
@@ -1183,6 +623,14 @@ def _configured_target(root: Path, args: argparse.Namespace) -> tuple[dict, dict
         s["id"] == source["name"] and "search_terms" in s for s in sources
     ), "Ambiguous source term rule.")
     return raw, source, identity, config["track_terms"]
+
+
+def provider_version(mode):
+    try:
+        path = repair.provider_file(mode)
+    except (AttributeError, KeyError, ValueError):
+        return None  # Diagnosis may still be useful for non-isolatable adapters.
+    return {"module": path.name, "sha256": file_fingerprint(path)}
 
 
 def _snapshot(root: Path, args: argparse.Namespace) -> tuple[dict, dict]:
@@ -1222,7 +670,7 @@ def _snapshot(root: Path, args: argparse.Namespace) -> tuple[dict, dict]:
     latest = next((run["run_id"] for run in reversed(runs)
                    if any(r["subscription_id"] == identity["subscription_id"] for r in run["sources"])), None)
     return raw, {
-        **inputs,
+        **inputs, "provider": provider_version(source["discovery_mode"]),
         "integration": canaries, "health": {"identity": identity, "episode": episode, "last_run": latest},
         "preferences": fingerprint([file_fingerprint(path) for path in (
             directory / "prefs.md", directory / "AGENTS.md", root / "profile/prefs_global.md",
@@ -1231,11 +679,54 @@ def _snapshot(root: Path, args: argparse.Namespace) -> tuple[dict, dict]:
 
 
 @contextmanager
-def _locked_inputs(root: Path, args: argparse.Namespace):
-    folder = root / "tracks" / args.track
+def track_locks(root, track):
+    folder = root / "tracks" / track
     with (file_lock(folder / "sources.json"), file_lock(folder / "source_state.json"),
-          file_lock(folder / "match_rules.json"), observations.track_lock(root, args.track)):
-        yield _snapshot(root, args)
+          file_lock(folder / "match_rules.json"), observations.track_lock(root, track)):
+        yield
+
+
+@contextmanager
+def _locked_inputs(root, args):
+    with track_locks(root, args.track):
+        raw, inputs = _snapshot(root, args)
+        if control := _execution.get():
+            control.guard(inputs)
+        yield raw, inputs
+
+
+# Coordination hooks apply only within one invocation. They can stop an
+# operation or reduce its budget, never authorize one.
+_execution = ContextVar("integration_execution", default=None)
+
+
+def _checkpoint():
+    if control := _execution.get():
+        control.checkpoint()
+
+
+def _reserve(kind):
+    if control := _execution.get():
+        control.reserve(kind)
+
+
+@contextmanager
+def provider_work(root, versions, checkpoint):
+    """Acquire work leases before any track locks. Activation still owns its commit lock."""
+    modules = {version["module"] for version in versions if version}
+    with ExitStack() as stack:
+        for module in sorted(modules):
+            path = root / "artifacts/maintenance/locks" / (fingerprint(module) + ".lock")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lease = stack.enter_context(path.open("a"))
+            while True:
+                checkpoint()
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.1)
+        yield
 
 
 def _scope(inputs: dict) -> str:
@@ -1298,6 +789,8 @@ def _new_run(parent: Path, inputs: dict, args: argparse.Namespace) -> tuple[Path
         "scope": _scope(inputs), "terms": inputs["terms"], "reviewer": args.reviewer,
         "from_check": args.from_check,
     }
+    if args.maintenance == "check":
+        summary.update(timeout_seconds=args.timeout_seconds, reviewer_timeout_seconds=args.reviewer_timeout_seconds)
     if args.maintenance == "repair-provider":
         summary.update(scope_authorized="stage", approval=args.approve)
     elif args.maintenance == "activate-provider":
@@ -1305,6 +798,8 @@ def _new_run(parent: Path, inputs: dict, args: argparse.Namespace) -> tuple[Path
     write_json_atomic(pending / "request.json", summary)
     summary["status"] = "running"
     write_json_atomic(pending / "summary.json", summary)
+    if control := _execution.get():
+        control.link(summary)
     pending.rename(directory)
     return directory, summary
 
@@ -1325,13 +820,25 @@ def _run_worker(command, directory, budget, *, clean=False, prompt=None, reviewe
         if "-m" in command or any(Path(p).parts[-2:] == ("tests", "offline")
                                   for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)):
             env["PYTHONPATH"] = str(REPO_ROOT / "tests/offline")
+    _checkpoint()
     with (directory / "worker.log").open("a") as log, subprocess.Popen(
         command, cwd=directory, env=reviewer_env or env, stdin=subprocess.PIPE if prompt else None,
         stdout=subprocess.PIPE, stderr=log, start_new_session=True,
     ) as worker:
         previous = signal.signal(signal.SIGTERM, _cancel_worker)
         try:
-            stdout, _ = worker.communicate(input=prompt, timeout=budget)
+            deadline = time.monotonic() + budget
+            while True:
+                _checkpoint()
+                try:
+                    remaining = deadline - time.monotonic()
+                    timeout = min(remaining, 0.25) if _execution.get() else remaining
+                    stdout, _ = worker.communicate(input=prompt, timeout=timeout)
+                    break
+                except subprocess.TimeoutExpired:
+                    if not _execution.get() or time.monotonic() >= deadline:
+                        raise
+                    prompt = None
             return worker.returncode, stdout
         finally:
             _stop_group(worker)
@@ -1345,15 +852,25 @@ def _investigate(directory: Path, inputs: dict, summary: dict, root: Path, *, in
     budget = min(1800, positive_timeout_seconds(os.environ.get("DISCOVERY_TIMEOUT_SECS", "1800")))
     command = [resolve_repo_python(), str((installation or REPO_ROOT) / "scripts/maintenance_evidence.py"),
                str(runtime), summary["reviewer"], str(budget), summary["action"]]
+    if summary["action"] == "check":
+        command.extend([str(summary["timeout_seconds"]), str(summary["reviewer_timeout_seconds"]), str(os.getpid())])
+        if summary["reviewer"] == "force":
+            _reserve("quality")
     code, stdout = _run_worker(command, directory, budget, clean=installation is not None)
     summary["exit_code"] = code
     evidence.require(code in (0, 1), f"Worker stopped with exit code {code}.")
     row, result = evidence.read_result(directory, inputs, summary)
     evidence.require(json.loads(stdout) == result, "Evaluation output changed during the check.")
+    if summary["action"] == "check" and inputs["provider"]:
+        observed = read_json_payload(directory / "provider.json")
+        evidence.require(observed["sha256"] == inputs["provider"]["sha256"], "Checked provider changed.")
     summary.update(
         discovery="discovery.json", evaluation="evaluation.json", execution=row["status"],
         enumerated=row["enumerated_jobs"], matched=row["matched_jobs"], descriptions=row["description_coverage"],
         attempted_terms=row["search_terms_tried"], evaluation_status=result["final_status"],
+        quality_level=result["quality_level"], reviewed_descriptions=result["reviewed_description_coverage"],
+        evidence_digest=fingerprint([row, result]),
+        limitations=row.get("limitations", []),
         evaluation_verification=result["verification"], reviewer_status=result["reviewer"]["status"],
     )
     return row, result
@@ -1407,10 +924,13 @@ def _diagnose(directory: Path, inputs: dict, row: dict, result: dict) -> dict:
         return diagnosis
     proposed = decision.proposed_source
     if not proposed:
+        if ticket and ticket["suggested_strategy"] in {"dedicated_provider_logic", "provider_filter_support"}:
+            diagnosis["provider_limitation"] = "No independently verifiable repair for this provider."
         return diagnosis
     strategy = ticket["suggested_strategy"]
     diagnosis["diff"] = {key: {"before": source.get(key), "after": value}
                          for key, value in proposed.items() if source.get(key) != value}
+    diagnosis["proposed_provider"] = provider_version(proposed["discovery_mode"])
     diagnosis["proposed_terms"] = evidence.terms(proposed, inputs["track_terms"])
     diagnosis["impact"] = {
         "config_terms_append": "Adds queries for this site. It may recover missed jobs and increase noise and requests.",
@@ -1468,7 +988,7 @@ def _approved(parent: Path, inputs: dict, raw: dict, args: argparse.Namespace) -
             evidence.require(identity_url(other["url"]) != identity_url(changes["url"]), "Board already configured.")
         if "search_terms" in changes and "search_terms" not in other:
             evidence.require(other["name"] != source["id"], "Another source inherits this term rule by name.")
-    staged = dict(inputs, source=proposed, terms=diagnosis["proposed_terms"])
+    staged = dict(inputs, source=proposed, terms=diagnosis["proposed_terms"], provider=diagnosis["proposed_provider"])
     return staged, (row, result), diagnosis
 
 
@@ -1633,8 +1153,9 @@ def _develop(loop, step, policy, plan, files, previous, record, save):
         child["PATH"] = str(Path(resolve_repo_python()).parent) + os.pathsep + child.get("PATH", os.defpath)
 
         def launch():
+            _reserve("coding")
             return _start_coder(policy["provider"], Path(policy["binary"]), work, child,
-                                "\n".join(prompt), logs, isolated=True)
+                                "\n".join(prompt), logs)
 
         prior = signal.signal(signal.SIGTERM, _cancel_worker)
         try:
@@ -1725,12 +1246,12 @@ def _repair_provider(root, args, directory, summary, inputs, before):
     (directory / "original.py").write_bytes(original)
     summary.update(dependencies=workspace.dependencies(files, plan["modes"]),
                    other_sources=_shared_sources(root, inputs, plan["modes"]))
-    loop = CodingLoop(policy["attempts"], policy["timeout"], policy["idle"], isolated=True)
+    loop = CodingLoop(policy["attempts"], policy["timeout"], policy["idle"])
     previous = None
     known_ids = plan["posting_ids"].copy()
     summary.update(outcome="inconclusive", investigation={"calls": 0, "requests": 0})
     review = repair_review.Investigation(directory, root, inputs, diagnosis["reviewer"],
-                                         resolve_runtime_env(load_secrets=False), _run_worker, summary["investigation"])
+                                         resolve_runtime_env(load_secrets=False), _run_worker, summary["investigation"], reserve=_reserve)
 
     def save():
         write_json_atomic(directory / "summary.json", summary)
@@ -1929,19 +1450,48 @@ def _activate_provider(root, args, parent):
     return int("error" in summary)
 
 
-def _maintenance(root: Path, args: argparse.Namespace) -> int:
-    parent = root / "artifacts/maintenance" / args.track
-    folder = root / "tracks" / args.track
+def validate_paths(root, track):
+    observations.validate_track(track)
+    parent = root / "artifacts/maintenance" / track
+    folder = root / "tracks" / track
     evidence.require(folder.is_dir() and folder.resolve() == folder and parent.resolve() == parent,
                      "Expected a configured local track and private artifact directory.")
     for name in ("sources.json", "source_state.json", "match_rules.json"):
         evidence.require(not (folder / name).is_symlink(), "Unexpected linked track input.")
+    return parent
+
+
+def _maintenance(root: Path, args: argparse.Namespace) -> int:
+    parent = validate_paths(root, args.track)
     if args.maintenance == "history":
         _, inputs = _snapshot(root, args)
         print(json.dumps({"attempts": _history(parent, inputs)}, indent=2))
         return 0
-    if args.maintenance == "activate-provider":
-        return _activate_provider(root, args, parent)
+    if args.maintenance in {"activate-provider", "repair-provider"}:
+        _, initial = _snapshot(root, args)
+        with provider_work(root, [initial["provider"]], _checkpoint):
+            if args.maintenance == "activate-provider":
+                return _activate_provider(root, args, parent)
+            summary = run_action(root, args)
+    else:
+        summary = run_action(root, args)
+    print(json.dumps(summary, indent=2))
+    return int("error" in summary or bool(summary.get("report_failures")))
+
+
+def run_action(root, args, control=None):
+    """Check, verify settings, or stage one specific repair for either entry point."""
+    token = _execution.set(control)
+    try:
+        return _run_action(root, args)
+    finally:
+        _execution.reset(token)
+
+
+def _run_action(root, args):
+    parent = validate_paths(root, args.track)
+    evidence.require(args.maintenance in {"check", "repair-provider", "apply-config"}
+                     and args.today == _local_day(), "Expected an action for the current local day.")
     with _locked_inputs(root, args) as (raw, inputs):
         if args.maintenance in {"apply-config", "repair-provider"}:
             staged, before, diagnosis = _approved(parent, inputs, raw, args)
@@ -1991,8 +1541,7 @@ def _maintenance(root: Path, args: argparse.Namespace) -> int:
         write_json_atomic(directory / "summary.json", summary)
     except OSError:
         summary["error"] = "Could not save final summary. Compare settings with the attempt in history."
-    print(json.dumps(summary, indent=2))
-    return int("error" in summary or bool(summary.get("report_failures")))
+    return summary
 
 
 def maintenance_main() -> int:
@@ -2003,6 +1552,8 @@ def maintenance_main() -> int:
     parser.add_argument("--source-id", required=True)
     parser.add_argument("--today", default=_local_day())
     parser.add_argument("--incident")
+    parser.add_argument("--timeout-seconds", type=positive_timeout_seconds, default=DEFAULT_TIMEOUT_SECONDS)
+    parser.add_argument("--reviewer-timeout-seconds", type=positive_timeout_seconds, default=DEFAULT_REVIEW_TIMEOUT_SECONDS)
     parser.add_argument("--from-check")
     parser.add_argument("--from-repair")
     parser.add_argument("--approve", help="Digest of the exact proposal authorized by the user")
@@ -2018,6 +1569,10 @@ def maintenance_main() -> int:
             parser.error(f"This action requires {flag} RUN --approve DIGEST")
     elif any(value is not None for value in (args.from_check, args.from_repair, args.approve)):
         parser.error("Only approved changes accept a run and approval")
+    if args.maintenance != "check" and any(arg.split("=")[0] in {
+        "--timeout-seconds", "--reviewer-timeout-seconds"
+    } for arg in sys.argv[1:]):
+        parser.error("Request and sample reviewer timeouts apply only to checks")
     if args.maintenance != "check" and args.reviewer != "off":
         parser.error("Model review is only available for an explicitly authorized check")
     try:
@@ -2034,360 +1589,14 @@ def maintenance_main() -> int:
 
 
 def main() -> int:
-    if any(arg.split("=", 1)[0] == "--maintenance" for arg in sys.argv[1:]):
-        return maintenance_main()
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--track", required=True, help="Track slug, e.g. core_crypto")
-    parser.add_argument("--source", required=True, help="Source name exactly as it appears in the discovery artifact")
-    parser.add_argument("--today", required=True, help="Date stamp in YYYY-MM-DD format")
-    parser.add_argument("--artifact-path", help="Path to the discovery artifact; defaults to today's track artifact")
-    parser.add_argument("--eval-output", help="Path for the latest eval artifact")
-    parser.add_argument("--summary-output", help="Path for the source-integration-loop summary artifact")
-    parser.add_argument("--canary-title", default="", help="Expected canary title for this source")
-    parser.add_argument("--canary-url", default="", help="Expected canary URL for this source")
-    parser.add_argument(
-        "--reviewer",
-        choices=("auto", "off", "force"),
-        default="auto",
-        help="Whether to run the LLM reviewer during each eval pass",
-    )
-    parser.add_argument("--reviewer-bin", help="Binary to invoke for the LLM reviewer")
-    parser.add_argument(
-        "--coder-bin",
-        help="Binary to invoke for the coding integration run; defaults to JOB_AGENT_CODER_BIN/JOB_AGENT_BIN/provider default",
-    )
-    parser.add_argument(
-        "--timeout-seconds",
-        type=positive_timeout_seconds,
-        default=DEFAULT_TIMEOUT_SECONDS,
-        help="Network timeout in seconds for discovery and evaluation requests (default: %(default)s)",
-    )
-    parser.add_argument(
-        "--reviewer-timeout-seconds",
-        type=positive_timeout_seconds,
-        default=DEFAULT_REVIEW_TIMEOUT_SECONDS,
-        help="Timeout in seconds for the LLM reviewer subprocess (default: %(default)s)",
-    )
-    parser.add_argument("--integration-timeout-seconds", type=int, default=600, help="Timeout in seconds for each coding integration run (default: %(default)s)")
-    parser.add_argument("--idle-timeout-seconds", type=int, default=90, help="Abort a coding integration attempt after this many seconds without new output (default: %(default)s)")
-    parser.add_argument("--max-attempts", type=int, default=2, help="Maximum coding integration attempts")
-    parser.add_argument("--min-detail-fraction", type=float, help="Reviewed minimum fraction of candidates with usable descriptions (0 to 1)")
-    args = parser.parse_args()
-    if args.min_detail_fraction is not None and not 0 <= args.min_detail_fraction <= 1:
-        parser.error("minimum detail fraction must be between 0 and 1")
-
-    try:
-        apply_runtime_env(load_secrets=False)
-    except RuntimeEnvError as exc:
-        print(f"source_integration.py: {exc}", file=sys.stderr)
-        return 1
-
-    global WORK_ROOT
-    WORK_ROOT = Path(os.environ.get("JOB_AGENT_ROOT", REPO_ROOT))
-    queued_provider = os.environ.get("JOBWATCH_QUEUED_SOURCE_INTEGRATION") == "1"
-
-    artifact_path = Path(args.artifact_path) if args.artifact_path else default_artifact_path(args.track, args.today)
-    fresh_artifact_path = default_fresh_artifact_path(args.track, args.source, args.today)
-    eval_output = Path(args.eval_output) if args.eval_output else default_eval_output(args.track, args.source, args.today)
-    summary_output = Path(args.summary_output) if args.summary_output else default_summary_output(args.track, args.source, args.today)
-    try:
-        coder_provider = resolve_agent_provider()
-        coder_bin = resolve_coder_bin(args.coder_bin)
-    except ValueError as exc:
-        print(str(exc), file=sys.stderr)
+    if not any(arg.split("=", 1)[0] == "--maintenance" for arg in sys.argv[1:]) and not (
+        len(sys.argv) == 2 and sys.argv[1] in ("-h", "--help")
+    ):
+        print("The integration loop was retired. Use source_integration.py --maintenance check "
+              "--track T --source-id S for a fresh check, or eval_source_quality.py --reviewer off "
+              "for a saved artifact. See docs/contributing/adding-sources.md.", file=sys.stderr)
         return 2
-
-    attempts: list[dict[str, Any]] = []
-    loop = CodingLoop(args.max_attempts, args.integration_timeout_seconds, args.idle_timeout_seconds)
-    final_status = "running"
-    final_eval: dict[str, Any] | None = None
-    phase = "starting"
-    active_artifact_path = artifact_path
-    checking_detail_repair = False
-    description_targets: dict[tuple[str, str], dict[str, str]] = {}
-
-    write_summary(
-        summary_output,
-        track=args.track,
-        source=args.source,
-        today=args.today,
-        artifact_path=artifact_path,
-        active_artifact_path=active_artifact_path,
-        eval_output=eval_output,
-        canary_title=args.canary_title,
-        canary_url=args.canary_url,
-        max_attempts=args.max_attempts,
-        integration_attempts=loop.used,
-        attempts=attempts,
-        final_status="running",
-        final_eval=final_eval,
-        phase=phase,
-    )
-
-    while True:
-        phase = "evaluating"
-        eval_returncode, eval_payload = run_eval(
-            track=args.track,
-            source=args.source,
-            today=args.today,
-            artifact_path=active_artifact_path,
-            eval_output=eval_output,
-            canary_title=args.canary_title,
-            canary_url=args.canary_url,
-            reviewer=args.reviewer,
-            reviewer_bin=args.reviewer_bin,
-            timeout_seconds=args.timeout_seconds,
-            reviewer_timeout_seconds=args.reviewer_timeout_seconds,
-            min_detail_fraction=args.min_detail_fraction,
-        )
-        final_eval = eval_payload
-        attempt_record: dict[str, Any] = {
-            "eval_index": len(attempts) + 1,
-            "eval_returncode": eval_returncode,
-            "artifact_path": str(active_artifact_path),
-            "eval_output": str(eval_output),
-            "eval_final_status": eval_payload.get("final_status", "blocked"),
-            "deterministic_confidence": eval_payload.get("deterministic", {}).get("confidence", "failed"),
-            "reviewer_status": eval_payload.get("reviewer", {}).get("status", "unknown"),
-            "integration_ticket_summary": (eval_payload.get("integration_ticket") or {}).get("summary", ""),
-            "coding_invoked": False,
-            "rediscovery_invoked": False,
-        }
-
-        status = eval_payload.get("final_status", "blocked")
-        if status == "pass":
-            final_status = "pass"
-            if checking_detail_repair and not eval_payload["deterministic"]["description_coverage"]["total"]:
-                final_status = "inconclusive"
-                attempt_record["error"] = "Rediscovery produced no candidates to verify the description repair."
-            elif description_targets:
-                _, fresh_source = load_source_coverage(active_artifact_path, args.source)
-                reviewed_urls = set(eval_payload.get("reviewed_description_coverage", {}).get("confirmed_urls", []))
-                usable_candidates = [
-                    candidate for candidate in fresh_source["candidates"]
-                    if candidate.get("url") in reviewed_urls or description_status(candidate.get("description")) == "usable"
-                ]
-                unverified = [
-                    target["url"] or target["posting_id"] or "(unknown posting)"
-                    for target in description_targets.values()
-                    if not any(matches_posting(candidate, target) for candidate in usable_candidates)
-                ]
-                if unverified:
-                    final_status = "inconclusive"
-                    attempt_record["error"] = (
-                        "Rediscovery did not verify usable descriptions for affected postings: "
-                        + ", ".join(unverified[:3])
-                    )
-            attempts.append(attempt_record)
-            break
-        if status in {"blocked", "inconclusive"}:
-            final_status = status
-            attempts.append(attempt_record)
-            break
-        if status != "integration_needed":
-            final_status = "blocked"
-            attempt_record["error"] = f"unexpected eval final_status: {status}"
-            attempts.append(attempt_record)
-            break
-        if loop.exhausted:
-            final_status = "retry_limit"
-            attempts.append(attempt_record)
-            break
-        integration_ticket = eval_payload.get("integration_ticket") or {}
-        if not integration_ticket:
-            final_status = "blocked"
-            attempt_record["error"] = "Eval reported integration_needed but produced no integration_ticket."
-            attempts.append(attempt_record)
-            break
-
-        if integration_ticket.get("suggested_strategy") == "config_match_rules":
-            final_status = "blocked"
-            attempt_record["error"] = "Track match-rule changes require preference review before provider implementation."
-            attempts.append(attempt_record)
-            break
-
-        if queued_provider:
-            try:
-                configured, track_terms = load_configured_source(args.track, args.source)
-            except SourceConfigError as exc:
-                final_status = "blocked"
-                attempt_record["error"] = str(exc)
-                attempts.append(attempt_record)
-                break
-            decision = decide_repair(
-                configured, eval_payload, track_terms=track_terms, supported_modes=load_registry(),
-            )
-            if decision.kind != "provider":
-                final_status = "blocked"
-                attempt_record["error"] = decision.note
-                attempts.append(attempt_record)
-                break
-
-        affected_postings = [
-            *eval_payload["deterministic"]["description_coverage"]["affected_postings"],
-            *reviewer_description_targets(active_artifact_path, args.source, integration_ticket),
-        ]
-        checking_detail_repair |= bool(affected_postings) or integration_ticket.get("failure_mode") == "missing_detail"
-        description_targets.update({(item["posting_id"], item["url"]): item for item in affected_postings})
-
-        if integration_ticket.get("needs_fresh_discovery"):
-            attempts.append(attempt_record)
-            if active_artifact_path == fresh_artifact_path:
-                final_status = "inconclusive"
-                attempt_record["error"] = "Fresh artifact still lacks the description field."
-                break
-            rediscovery = run_discovery(
-                track=args.track,
-                source=args.source,
-                today=args.today,
-                artifact_path=fresh_artifact_path,
-                timeout_seconds=args.timeout_seconds,
-            )
-            attempt_record["rediscovery_invoked"] = True
-            attempt_record["rediscovery_exit_code"] = rediscovery.returncode
-            attempt_record["rediscovery_artifact"] = str(fresh_artifact_path)
-            if rediscovery.returncode != 0:
-                final_status = "blocked"
-                attempt_record["error"] = "Rediscovery failed while checking legacy description evidence."
-                attempt_record["rediscovery_stderr"] = truncate_text(rediscovery.stderr, 2000)
-                break
-            active_artifact_path = fresh_artifact_path
-            continue
-
-        if coder_bin is None or not coder_bin.exists():
-            final_status = "blocked"
-            attempt_record["error"] = "No coding binary available for source integration."
-            attempts.append(attempt_record)
-            break
-
-        attempt_number = loop.used + 1
-        stdout_log_path = default_coder_stdout_log_path(args.track, args.source, args.today, attempt_number)
-        stderr_log_path = default_coder_stderr_log_path(args.track, args.source, args.today, attempt_number)
-        last_message_path = default_coder_last_message_path(args.track, args.source, args.today, attempt_number)
-        attempt_record["coding_invoked"] = True
-        attempt_record["coding_provider"] = coder_provider
-        attempt_record["coding_stdout_log"] = str(stdout_log_path)
-        attempt_record["coding_stderr_log"] = str(stderr_log_path)
-        attempt_record["coding_last_message_path"] = str(last_message_path)
-        attempt_record["coding_last_event_type"] = "launched"
-        attempt_record["coding_last_event_excerpt"] = "integration child launched"
-        pre_coder_snapshot = snapshot_workspace_files(WORK_ROOT)
-        phase = "integrating"
-
-        def progress():
-            write_summary(
-                summary_output,
-                track=args.track,
-                source=args.source,
-                today=args.today,
-                artifact_path=artifact_path,
-                active_artifact_path=active_artifact_path,
-                eval_output=eval_output,
-                canary_title=args.canary_title,
-                canary_url=args.canary_url,
-                max_attempts=args.max_attempts,
-                integration_attempts=loop.used,
-                attempts=attempts + [attempt_record],
-                final_status="running",
-                final_eval=final_eval,
-                phase=phase,
-            )
-
-        try:
-            progress()
-            loop.run(lambda: run_coder(
-                provider=coder_provider,
-                coder_bin=coder_bin,
-                track=args.track,
-                source=args.source,
-                today=args.today,
-                artifact_path=artifact_path,
-                fresh_artifact_path=fresh_artifact_path,
-                eval_output=eval_output,
-                integration_ticket=integration_ticket,
-                canary_title=args.canary_title,
-                canary_url=args.canary_url,
-                prior_postmortem=loop.postmortem,
-                timeout_seconds=args.integration_timeout_seconds,
-                stdout_log_path=stdout_log_path,
-                stderr_log_path=stderr_log_path,
-                last_message_path=last_message_path,
-                queued_provider=queued_provider,
-            ), attempt_record, (stdout_log_path, stderr_log_path, last_message_path), progress)
-        except Exception as exc:
-            final_status = "blocked"
-            attempt_record["coding_error"] = f"failed to launch coding integration run: {exc}"
-            attempts.append(attempt_record)
-            break
-
-        attempts.append(attempt_record)
-        files_touched = detect_files_touched(pre_coder_snapshot, snapshot_workspace_files(WORK_ROOT))
-        tests_touched_or_run = extract_tests_touched_or_run(stdout_log_path, files_touched)
-        ready_signals = detect_ready_for_rediscovery_signals(
-            stdout_log_path=stdout_log_path,
-            files_touched=files_touched,
-            likely_file=integration_ticket.get("likely_file") or "scripts/discover_jobs.py",
-            track=args.track,
-            source=args.source,
-            today=args.today,
-        )
-        attempt_record["files_touched"] = files_touched
-        attempt_record["tests_touched_or_run"] = tests_touched_or_run
-        if not loop.complete(attempt_record, ready_signals):
-            postmortem_path = default_postmortem_path(args.track, args.source, args.today, attempt_number)
-            loop.failure(args.track, args.source, args.today, integration_ticket, attempt_record, postmortem_path)
-            if loop.exhausted:
-                final_status = "blocked"
-                break
-            continue
-
-        phase = "rediscovering"
-        rediscovery = run_discovery(
-            track=args.track,
-            source=args.source,
-            today=args.today,
-            artifact_path=fresh_artifact_path,
-            timeout_seconds=args.timeout_seconds,
-        )
-        attempt_record["rediscovery_invoked"] = True
-        attempt_record["rediscovery_exit_code"] = rediscovery.returncode
-        attempt_record["rediscovery_artifact"] = str(fresh_artifact_path)
-        attempt_record["rediscovery_stdout"] = truncate_text(rediscovery.stdout, 2000)
-        attempt_record["rediscovery_stderr"] = truncate_text(rediscovery.stderr, 2000)
-
-        if rediscovery.returncode != 0:
-            attempt_record["error"] = "rediscovery failed after coding source integration"
-            files_touched = detect_files_touched(pre_coder_snapshot, snapshot_workspace_files(WORK_ROOT))
-            attempt_record["files_touched"] = files_touched
-            attempt_record["tests_touched_or_run"] = extract_tests_touched_or_run(stdout_log_path, files_touched)
-            postmortem_path = default_postmortem_path(args.track, args.source, args.today, attempt_number)
-            loop.failure(args.track, args.source, args.today, integration_ticket, attempt_record, postmortem_path)
-            if loop.exhausted:
-                final_status = "blocked"
-                break
-            continue
-
-        active_artifact_path = fresh_artifact_path
-
-    write_summary(
-        summary_output,
-        track=args.track,
-        source=args.source,
-        today=args.today,
-        artifact_path=artifact_path,
-        active_artifact_path=active_artifact_path,
-        eval_output=eval_output,
-        canary_title=args.canary_title,
-        canary_url=args.canary_url,
-        max_attempts=args.max_attempts,
-        integration_attempts=loop.used,
-        attempts=attempts,
-        final_status=final_status,
-        final_eval=final_eval,
-        phase="finished",
-    )
-    print(summary_output.read_text().rstrip())
-    return 0 if final_status == "pass" else 1
+    return maintenance_main()
 
 
 if __name__ == "__main__":

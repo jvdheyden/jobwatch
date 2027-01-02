@@ -1,675 +1,276 @@
 #!/usr/bin/env python3
-"""Integrate one queued source for a track."""
+"""Select queued sites and run one claimed maintenance action at a time."""
 
 from __future__ import annotations
 
 import argparse
-import json
-import os
-import subprocess
-import sys
-from datetime import date
-from pathlib import Path
-from typing import Any
+from datetime import datetime, timezone
 
-from discover.constants import DEFAULT_TIMEOUT_SECONDS
-from discover.registry import load_registry
-from runtime_env import RuntimeEnvError, apply_runtime_env
-from source_config import (
-    SourceConfigError,
-    file_lock,
-    load_source_state,
-    load_sources_config,
-    mutate_source_state,
-    write_json_atomic,
-)
-from source_quality import DEFAULT_REVIEW_TIMEOUT_SECONDS, positive_timeout_seconds, source_slug
+import source_integration as maintenance
+from health import observations
+from candidate_reviews import fingerprint
+from maintenance_evidence import require
+from source_config import (load_source_state, load_sources_config, read_json_payload,
+                           source_state_payload, write_json_atomic)
 from source_evidence import stored_canaries
-from source_repair import TERM_STRATEGIES, RepairDecision, decide_repair
+
+PENDING = {"pending", "integration_needed", "deferred"}
 
 
-ROOT = Path(os.environ.get("JOB_AGENT_ROOT", Path(__file__).resolve().parents[1]))
-PENDING_STATUSES = {"pending", "integration_needed", "deferred"}
+def now():
+    return datetime.now(timezone.utc).isoformat()
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--track", required=True, help="Track directory name under tracks/")
-    parser.add_argument("--today", default=date.today().isoformat(), help="Date stamp in YYYY-MM-DD format")
-    parser.add_argument("--source", help="Limit integration to a source name or id")
-    parser.add_argument("--force", action="store_true", help="Allow another attempt for a source already attempted today")
-    parser.add_argument("--dry-run", action="store_true", help="Select the next source without discovery, eval, or state mutation beyond missing entry initialization")
-    parser.add_argument(
-        "--reviewer",
-        choices=("auto", "off", "force"),
-        default="auto",
-        help="Whether to run the LLM reviewer during quality evaluation",
-    )
-    parser.add_argument("--reviewer-bin", help="Binary to invoke for the LLM reviewer")
-    parser.add_argument("--coder-bin", help="Binary to invoke for the coding integration run")
-    parser.add_argument(
-        "--timeout-seconds",
-        type=positive_timeout_seconds,
-        default=DEFAULT_TIMEOUT_SECONDS,
-        help="Network timeout in seconds for discovery and evaluation requests (default: %(default)s)",
-    )
-    parser.add_argument(
-        "--reviewer-timeout-seconds",
-        type=positive_timeout_seconds,
-        default=DEFAULT_REVIEW_TIMEOUT_SECONDS,
-        help="Timeout in seconds for the LLM reviewer subprocess (default: %(default)s)",
-    )
-    parser.add_argument("--max-attempts", type=int, default=2, help="Maximum coding integration attempts if code is needed")
-    return parser
-
-
-def resolve_repo_python() -> str:
-    venv_python = ROOT / ".venv" / "bin" / "python"
-    if venv_python.exists():
-        return str(venv_python)
-    return sys.executable
-
-
-def source_by_id(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    return {source["id"]: source for source in config["sources"]}
-
-
-def ensure_source_state_entries(config: dict[str, Any], state: dict[str, dict[str, Any]]) -> bool:
-    changed = False
-    for source in config["sources"]:
-        if source["id"] not in state:
-            state[source["id"]] = {"last_checked": None}
-            changed = True
-    return changed
-
-
-def _integration_state(state_entry: dict[str, Any]) -> dict[str, Any]:
-    integration = state_entry.setdefault("integration", {})
-    if not isinstance(integration, dict):
-        integration = {}
-        state_entry["integration"] = integration
-    return integration
-
-
-def _priority(value: Any) -> int:
+def _priority(value):
     try:
         return int(value)
     except (TypeError, ValueError):
         return 0
 
 
-def select_next_source(
-    config: dict[str, Any],
-    state: dict[str, dict[str, Any]],
-    *,
-    today: str,
-    requested_source: str | None = None,
-    force: bool = False,
-) -> tuple[dict[str, Any] | None, str]:
-    requested = requested_source.lower() if requested_source else None
-    candidates: list[tuple[int, str, dict[str, Any]]] = []
-    for source in config["sources"]:
-        state_entry = state.setdefault(source["id"], {"last_checked": None})
-        integration = _integration_state(state_entry)
-        if requested and requested not in {source["id"].lower(), source["name"].lower()}:
-            continue
-        status = str(integration.get("status", "") or "")
-        evidence = stored_canaries(integration, source["id"])
-        needs_verification = bool(evidence) and (
-            integration.get("verification") in {None, "pending", "inconclusive", "unverified"}
-            or any(c.get("availability") != "expired" and (not c.get("expires_on") or c["expires_on"] < today) for c in evidence)
+def select_sources(config, state, *, today, requested=None, force=False, changed=()):
+    """Pure queue order. Named work may include a previously successful site."""
+    sources = config["sources"]
+    if requested is not None:
+        sources = [s for s in sources if requested.casefold() in (s["id"].casefold(), s["name"].casefold())]
+        require(len(sources) == 1, "Unknown or ambiguous --source. Use a unique configured ID.")
+    candidates = []
+    for source in sources:
+        sid = source["id"]
+        info = state.get(sid, {}).get("integration", {})
+        canaries = stored_canaries(info, sid)
+        refresh = canaries and (
+            info.get("verification") in {None, "pending", "inconclusive", "unverified"}
+            or any(c["availability"] != "expired" and (not c.get("expires_on") or c["expires_on"] < today)
+                   for c in canaries)
         )
-        if not requested and status not in PENDING_STATUSES and not needs_verification:
-            continue
-        if requested and not status:
-            integration["status"] = "pending"
-            status = "pending"
-        if integration.get("last_attempted") == today and not force:
-            continue
-        candidates.append((_priority(integration.get("priority")), source["name"], source))
-
-    if not candidates:
-        return None, "no queued source is pending or eligible today"
-    candidates.sort(key=lambda item: (-item[0], item[1].lower()))
-    return candidates[0][2], "selected"
+        if sid not in changed:
+            if requested is None and info.get("status") not in PENDING and not refresh:
+                continue
+            if info.get("last_attempted") == today and not force:
+                continue
+        candidates.append(source)
+    return sorted(candidates, key=lambda s: (
+        -_priority(state.get(s["id"], {}).get("integration", {}).get("priority")), s["name"].casefold(), s["id"]
+    ))
 
 
-def eval_dir(track: str, source_name: str) -> Path:
-    return ROOT / "artifacts" / "evals" / track / source_slug(source_name)
+def queue(root, args, state):
+    config = load_sources_config(root / "tracks" / args.track / "sources.json", args.track)
+    changed = set()
+    identities = observations.configured_sources(root, args.track)
+    for source, identity in zip(config["sources"], identities, strict=True):
+        info = state.get(source["id"], {}).get("integration", {})
+        if ("provider" in info and info["provider"] != maintenance.provider_version(source["discovery_mode"])
+                or "config_fingerprint" in info and info["config_fingerprint"] != identity["config_fingerprint"]):
+            changed.add(source["id"])
+    return select_sources(config, state, today=args.today, requested=args.source, force=args.force, changed=changed)
 
 
-def discovery_artifact_path(track: str, source_name: str, today: str, suffix: str = "integration") -> Path:
-    return eval_dir(track, source_name) / f"{today}.{suffix}.discovery.json"
+def latest(parent, sid):
+    runs = maintenance._runs(parent, sid)
+    check = next((r for r in runs if r["action"] == "check"), None)
+    return check, runs
 
 
-def eval_artifact_path(track: str, source_name: str, today: str, suffix: str = "integration") -> Path:
-    return eval_dir(track, source_name) / f"{today}.{suffix}.json"
+def outstanding(parent, inputs, check, runs):
+    """Incidental checks must not consume the latest interactive decision."""
+    if not check or check["date"] != inputs["date"]:
+        return False
+    if check["status"] in {"running", "unavailable"}:
+        return True
+    if not (check.get("approval") or check.get("provider_approval")):
+        return False
+    path = parent / check["run_id"]
+    if read_json_payload(path / "inputs.json") != dict(inputs, incident=check["incident"]):
+        return False
+    claim = path / "attempt"
+    if not claim.exists():
+        return True
+    attempt = next((r for r in runs if r["run_id"] == claim.read_text()), None)
+    return (not attempt or attempt["status"] in {"running", "committing", "unavailable"}
+            or attempt.get("patch_state") == "staged" and not (parent / attempt["run_id"] / "activation").exists())
 
 
-def loop_summary_path(track: str, source_name: str, today: str) -> Path:
-    return eval_dir(track, source_name) / f"{today}.source_integration_loop.json"
+def action_args(args, item, approvals):
+    return argparse.Namespace(track=args.track, today=args.today, source_id=item["source_id"],
+                              incident=item["incident"], maintenance=item["action"],
+                              from_check=item["from_check"], approve=approvals.get(item["source_id"]),
+                              reviewer=args.reviewer, timeout_seconds=args.timeout_seconds,
+                              reviewer_timeout_seconds=args.reviewer_timeout_seconds)
 
 
-def run_discovery(
-    *,
-    track: str,
-    source_name: str,
-    today: str,
-    output: Path,
-    timeout_seconds: int,
-) -> subprocess.CompletedProcess[str]:
-    command = [
-        resolve_repo_python(),
-        str(ROOT / "scripts" / "discover_jobs.py"),
-        "--track",
-        track,
-        "--source",
-        source_name,
-        "--today",
-        today,
-        "--pretty",
-        "--timeout-seconds",
-        str(timeout_seconds),
-        "--output",
-        str(output),
-    ]
-    return subprocess.run(command, cwd=ROOT, text=True, capture_output=True, check=False)
+def generation(info):
+    return fingerprint([info.get(k) for k in ("status", "last_attempted", "attempts", "verification", "queued_at")])
 
 
-def run_eval(
-    *,
-    track: str,
-    source_name: str,
-    today: str,
-    artifact_path: Path,
-    output: Path,
-    canary_title: str,
-    canary_url: str,
-    reviewer: str,
-    reviewer_bin: str | None,
-    timeout_seconds: int,
-    reviewer_timeout_seconds: int,
-) -> subprocess.CompletedProcess[str]:
-    command = [
-        resolve_repo_python(),
-        str(ROOT / "scripts" / "eval_source_quality.py"),
-        "--track",
-        track,
-        "--source",
-        source_name,
-        "--today",
-        today,
-        "--artifact-path",
-        str(artifact_path),
-        "--output",
-        str(output),
-        "--reviewer",
-        reviewer,
-        "--timeout-seconds",
-        str(timeout_seconds),
-        "--reviewer-timeout-seconds",
-        str(reviewer_timeout_seconds),
-    ]
-    if canary_title:
-        command.extend(["--canary-title", canary_title])
-    if canary_url:
-        command.extend(["--canary-url", canary_url])
-    if reviewer_bin:
-        command.extend(["--reviewer-bin", reviewer_bin])
-    return subprocess.run(command, cwd=ROOT, text=True, stdout=subprocess.PIPE, check=False)
+def target(root, args, sid, info, approvals, action="check", run=None):
+    """Freeze local inputs only. Never copy authority into the batch request."""
+    parent = maintenance.validate_paths(root, args.track)
+    check, runs = latest(parent, sid)
+    if run:
+        require(check and check["run_id"] == run and not (parent / run / "attempt").exists(),
+                "Expected a current unused check for this site.")
+    item = dict(source_id=sid, action=action, from_check=run, incident=check["incident"] if run else None)
+    request = action_args(args, item, approvals)
+    raw, inputs = maintenance._snapshot(root, request)
+    require(inputs["source"]["id"] == sid, "Use the configured source ID.")
+    versions = [inputs["provider"]]
+    if run:
+        staged, _, diagnosis = maintenance._approved(parent, inputs, raw, request)
+        versions.append(staged["provider"])
+        if action == "repair-provider":
+            item.update(coder=diagnosis["coding"], reviewer=diagnosis["reviewer"])
+    elif outstanding(parent, inputs, check, runs):
+        return None
+    return dict(item, name=inputs["source"]["name"], snapshot=fingerprint(inputs),
+                previous=check and check["run_id"], generation=generation(info), providers=versions)
 
 
-def run_source_integration(
-    *,
-    track: str,
-    source_name: str,
-    today: str,
-    artifact_path: Path,
-    eval_output: Path,
-    summary_output: Path,
-    canary_title: str,
-    canary_url: str,
-    reviewer: str,
-    reviewer_bin: str | None,
-    coder_bin: str | None,
-    timeout_seconds: int,
-    reviewer_timeout_seconds: int,
-    max_attempts: int,
-) -> subprocess.CompletedProcess[str]:
-    command = [
-        resolve_repo_python(),
-        str(ROOT / "scripts" / "source_integration.py"),
-        "--track",
-        track,
-        "--source",
-        source_name,
-        "--today",
-        today,
-        "--artifact-path",
-        str(artifact_path),
-        "--eval-output",
-        str(eval_output),
-        "--summary-output",
-        str(summary_output),
-        "--reviewer",
-        reviewer,
-        "--timeout-seconds",
-        str(timeout_seconds),
-        "--reviewer-timeout-seconds",
-        str(reviewer_timeout_seconds),
-        "--max-attempts",
-        str(max_attempts),
-    ]
-    if canary_title:
-        command.extend(["--canary-title", canary_title])
-    if canary_url:
-        command.extend(["--canary-url", canary_url])
-    if reviewer_bin:
-        command.extend(["--reviewer-bin", reviewer_bin])
-    if coder_bin:
-        command.extend(["--coder-bin", coder_bin])
-    return subprocess.run(
-        command, cwd=ROOT, text=True, stdout=subprocess.PIPE, check=False,
-        env={**os.environ, "JOBWATCH_QUEUED_SOURCE_INTEGRATION": "1"},
-    )
+def record_result(info, summary, directory, inputs):
+    """Overlay only a fresh check. Neither staging nor approval is a live pass."""
+    diagnosis = summary.get("diagnosis", {})
+    passed = summary["status"] == "checked" and summary["evaluation_status"] == "pass"
+    if passed:
+        status = "pass"
+    elif summary.get("provider_approval"):
+        status = "integration_needed"
+    elif summary["status"] != "checked" or summary.get("execution") != "complete" or summary.get("evaluation_status") == "blocked":
+        status = "blocked"
+    else:
+        status = "deferred"
+    verification = summary["evaluation_verification"] if summary["status"] == "checked" else "inconclusive"
+    info.update(status=status, last_attempted=summary["date"], attempts=_priority(info.get("attempts")) + 1,
+                provider=inputs["provider"], verification=verification,
+                config_fingerprint=inputs["health"]["identity"]["config_fingerprint"],
+                quality_level=summary["quality_level"] if passed else "configured")
+    for key in ("next_action", "last_ticket_summary", "last_note", "last_config_tuning"):
+        info.pop(key, None)
+    if not passed:
+        info["last_note"] = summary.get("error") or diagnosis.get("note")
+        if diagnosis.get("strategy"):
+            info["next_action"] = diagnosis["strategy"]
+            info["last_ticket_summary"] = diagnosis["note"]
+    paths = info.setdefault("artifacts", {})
+    paths["last_summary"] = str(directory / "summary.json")
+    for key in ("discovery", "eval"):
+        path = directory / ("evaluation.json" if key == "eval" else "discovery.json")
+        paths.pop("last_" + key, None)
+        if path.is_file():
+            paths["last_" + key] = str(path)
 
 
-def queued_config_values(ticket: dict[str, Any], integration: dict[str, Any]) -> dict[str, Any] | None:
-    """Use only the queue's source-specific tuning inputs for this strategy."""
-    strategy = ticket.get("suggested_strategy")
-    if isinstance(strategy, str) and strategy in TERM_STRATEGIES:
-        terms = integration.get("search_terms") or integration.get("suggested_search_terms")
-        if terms:
-            return {"search_terms": terms}
-    if strategy == "config_native_filters":
-        filters = integration.get("filters") or integration.get("suggested_filters")
-        if filters:
-            return {"filters": filters}
-    return None
+class Stopped(OSError):
+    """Cancellation and budget exhaustion are never retryable verification failures."""
 
 
-def defer_for_review(decision: RepairDecision, eval_status: str, ticket: dict[str, Any] | None) -> bool:
-    return (
-        decision.kind == "review" or eval_status == "inconclusive"
-        or (decision.kind == "insufficient" and eval_status == "integration_needed" and ticket is not None)
-    )
+class Work:
+    """One live claim. The maintenance coordinator owns all consequential actions."""
+
+    def __init__(self, root, folder, request, progress, item, result, args):
+        self.root, self.folder = root, folder
+        self.request, self.progress = request, progress
+        self.item, self.result, self.args = item, result, args
+        self.state = root / "tracks" / args.track / "source_state.json"
+
+    def save(self):
+        write_json_atomic(self.folder / "progress.json", self.progress)
+
+    def checkpoint(self):
+        if (self.folder / "cancel").exists():
+            raise Stopped("Batch cancelled.")
+        if self.args.today != maintenance._local_day():
+            raise Stopped("Local day changed. Start a new check.")
+
+    def guard(self, inputs):
+        """Called under the maintenance input locks, including at a settings commit."""
+        self.checkpoint()
+        sid = self.args.source_id
+        info = load_source_state(self.state, self.args.track).get(sid, {}).get("integration", {})
+        require(info.get("batch_id") == self.folder.name and generation(info) == self.item["generation"]
+                and fingerprint(inputs) == self.item["snapshot"], "Queue claim, provider or source evidence changed.")
+        check, _ = latest(self.folder.parent.parent, sid)
+        expected = self.item["previous"]
+        if self.args.maintenance == "check" and self.result.get("run_id"):
+            expected = self.result["run_id"]
+        require((check and check["run_id"]) == expected, "Another check superseded this work.")
+
+    def link(self, summary):
+        self.result.update(run_id=summary["run_id"], started=summary["started"], status="running")
+        self.save()
+
+    def reserve(self, kind):
+        with maintenance.track_locks(self.root, self.args.track):
+            raw, inputs = maintenance._snapshot(self.root, self.args)
+            self.guard(inputs)
+            if self.args.maintenance == "repair-provider":
+                maintenance._approved(self.folder.parent.parent, inputs, raw, self.args)
+        limits = self.request["limits"]
+        used = self.progress["used"]
+        if used[kind] >= limits[kind] or (kind != "gets" and used["models"] >= limits["models"]):
+            self.result["exhausted"] = kind
+            raise Stopped("Batch budget exhausted for " + kind)
+        used[kind] += 1
+        if kind != "gets":
+            used["models"] += 1
+        self.result["reservations"].append(kind)
+        self.save()
+
+    def finish(self, summary):
+        sid = self.args.source_id
+        with maintenance.track_locks(self.root, self.args.track):
+            state = load_source_state(self.state, self.args.track)
+            info = state[sid]["integration"]
+            require(info.get("batch_id") == self.folder.name, "Queue claim changed.")
+            directory = self.folder.parent.parent / summary["run_id"]
+            require(read_json_payload(directory / "summary.json") == summary, "Maintenance summary changed.")
+            if self.args.maintenance == "check":
+                _, current = maintenance._snapshot(self.root, self.args)
+                self.guard(current)
+                if summary["status"] == "checked":
+                    sample = maintenance.evidence.read_result(directory, current, summary)
+                    require(fingerprint(sample) == summary["evidence_digest"], "Check evidence changed.")
+                record_result(info, summary, directory, current)
+            elif summary["status"] == "applied":
+                _, current = maintenance._snapshot(self.root, argparse.Namespace(**{**vars(self.args), "incident": None}))
+                require(maintenance._scope(current) == summary["proposed_scope"], "Settings changed again after apply.")
+                info.update(status="pending", verification="pending", quality_level="configured")
+                info.pop("last_attempted", None)
+            self.result["integration"] = {k: info.get(k) for k in ("status", "verification", "quality_level")}
+            self.result["hints"] = {k: info[k] for k in ("suggested_search_terms", "suggested_filters",
+                                                        "search_terms", "filters") if k in info}
+            if self.args.maintenance != "repair-provider":
+                write_json_atomic(self.state, source_state_payload(self.args.track, list(state), state))
+
+    def execute(self):
+        with maintenance.provider_work(self.root, self.item["providers"], self.checkpoint):
+            summary = maintenance.run_action(self.root, self.args, self)
+            self.result.update({key: summary[key] for key in (
+                "execution", "enumerated", "matched", "descriptions", "limitations", "evaluation_status",
+                "evaluation_verification", "reviewer_status", "patch_state", "outcome", "error", "report_failures",
+                "reviewed_descriptions") if key in summary})
+            self.result["maintenance_status"] = summary["status"]
+            self.finish(summary)
+            decision = summary.get("diagnosis", {})
+            if summary.get("activation_approval") or summary.get("provider_approval") or (
+                summary["action"] == "check" and (summary.get("approval") or decision.get("decision") == "review")
+            ):
+                self.result["status"] = "decision_pending"
+            elif "exhausted" in self.result:
+                self.result["status"] = "budget_exhausted"
+            elif "error" in summary:
+                self.result["status"] = "failed"
+            else:
+                self.result["status"] = "completed"
+            if summary.get("evaluation_status") != "pass":
+                self.result["note"] = decision.get("note")
+            if summary.get("evaluation_status") != "pass" and decision.get("provider_limitation"):
+                self.result["development_handoff"] = decision["provider_limitation"] + " See docs/contributing/adding-sources.md."
 
 
-def update_integration_state(
-    state_entry: dict[str, Any],
-    *,
-    today: str,
-    status: str,
-    discovery_path: Path | None = None,
-    eval_path: Path | None = None,
-    summary_path: Path | None = None,
-    ticket: dict[str, Any] | None = None,
-    note: str = "",
-) -> None:
-    integration = _integration_state(state_entry)
-    integration["status"] = status
-    integration["last_attempted"] = today
-    integration["attempts"] = _priority(integration.get("attempts")) + 1
-    if ticket:
-        integration["next_action"] = ticket.get("suggested_strategy")
-        integration["last_ticket_summary"] = ticket.get("summary")
-    elif status == "pass":
-        integration.pop("next_action", None)
-        integration.pop("last_ticket_summary", None)
-    if note:
-        integration["last_note"] = note
-    elif status == "pass":
-        integration.pop("last_note", None)
-    artifacts = integration.setdefault("artifacts", {})
-    if isinstance(artifacts, dict):
-        if discovery_path:
-            artifacts["last_discovery"] = str(discovery_path)
-        if eval_path:
-            artifacts["last_eval"] = str(eval_path)
-        if summary_path:
-            artifacts["last_loop_summary"] = str(summary_path)
-
-
-def write_state(
-    track: str,
-    config: dict[str, Any],
-    state: dict[str, dict[str, Any]],
-    *,
-    source_id: str | None = None,
-) -> None:
-    """Persist source state to disk, race-safely against concurrent processes.
-
-    Overlays only this process's entry for ``source_id`` on top of the current
-    on-disk state via ``mutate_source_state``, so other sources' entries are
-    preserved as-is and parallel integrate_next_source.py runs (one per source)
-    coexist without losing each other's updates. When ``source_id`` is ``None``
-    no entry is overwritten — only the auto-initialization of missing configured
-    source entries happens, which is idempotent and race-safe.
-    """
-    track_dir = ROOT / "tracks" / track
-    state_path = track_dir / "source_state.json"
-    source_ids = [source["id"] for source in config["sources"]]
-
-    def overlay(current: dict[str, dict[str, Any]]) -> None:
-        if source_id is not None and source_id in state:
-            # Long evaluations must not overwrite concurrent cadence updates,
-            # reference registration, canary reviews or unrelated metadata.
-            target = current.setdefault(source_id, {"last_checked": None})
-            integration = target.setdefault("integration", {})
-            evidence_keys = {"canary", "canaries", "canary_history", "canary_checks", "canary_title", "canary_url"}
-            old_evidence = {k: v for k, v in state[source_id].get("integration", {}).items() if k in evidence_keys}
-            new_evidence = {k: v for k, v in integration.items() if k in evidence_keys}
-            result = state[source_id].get("integration", {})
-            result_fields = {"status", "last_attempted", "attempts", "next_action", "last_ticket_summary", "last_note",
-                             "last_config_tuning", "verification", "quality_level"}
-            for key in result_fields:
-                if key in result:
-                    integration[key] = result[key]
-                else:
-                    integration.pop(key, None)
-            if "artifacts" in result:
-                integration.setdefault("artifacts", {}).update(result["artifacts"])
-            disk_config = load_sources_config(track_dir / "sources.json", track)
-            disk_source = source_by_id(disk_config).get(source_id)
-            changed_config = disk_source != source_by_id(config).get(source_id) or disk_config["track_terms"] != config["track_terms"]
-            if old_evidence != new_evidence or changed_config:
-                integration["status"] = "pending"
-                integration["verification"] = "pending"
-                integration["quality_level"] = "configured"
-                integration.pop("last_attempted", None)
-
-    mutate_source_state(state_path, track, source_ids, overlay)
-
-
-def read_eval_payload(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.read_text())
-    except (FileNotFoundError, json.JSONDecodeError) as exc:
-        raise SourceConfigError(f"Could not read eval artifact {path}: {exc}") from exc
-    if not isinstance(payload, dict):
-        raise SourceConfigError(f"{path} must contain a JSON object")
-    return payload
-
-
-def main() -> int:
-    args = build_parser().parse_args()
-    try:
-        date.fromisoformat(args.today)
-    except ValueError:
-        print("integrate_next_source.py: --today must use YYYY-MM-DD", file=sys.stderr)
-        return 2
-
-    try:
-        apply_runtime_env(load_secrets=False)
-    except RuntimeEnvError as exc:
-        print(f"integrate_next_source.py: {exc}", file=sys.stderr)
-        return 1
-
-    global ROOT
-    ROOT = Path(os.environ.get("JOB_AGENT_ROOT", Path(__file__).resolve().parents[1]))
-
-    track_dir = ROOT / "tracks" / args.track
-    state_path = track_dir / "source_state.json"
-    sources_path = track_dir / "sources.json"
-    try:
-        config = load_sources_config(sources_path, args.track)
-        state = load_source_state(state_path, args.track)
-        ensure_source_state_entries(config, state)
-        source, reason = select_next_source(
-            config,
-            state,
-            today=args.today,
-            requested_source=args.source,
-            force=args.force,
-        )
-    except SourceConfigError as exc:
-        print(f"integrate_next_source.py: {exc}", file=sys.stderr)
-        return 2
-
-    if source is None:
-        write_state(args.track, config, state)
-        print(f"No source selected: {reason}")
-        return 0
-    if args.dry_run:
-        write_state(args.track, config, state, source_id=source["id"])
-        print(f"Selected source: {source['name']} ({source['id']})")
-        return 0
-
-    state_entry = state.setdefault(source["id"], {"last_checked": None})
-    integration = _integration_state(state_entry)
-    # The evaluator loads all stored evidence itself. Do not flatten it to one
-    # title/URL, which would lose provenance, availability and review deadlines.
-    canary_title, canary_url = "", ""
-    source_name = source["name"]
-    discovery_path = discovery_artifact_path(args.track, source_name, args.today)
-    eval_path = eval_artifact_path(args.track, source_name, args.today)
-    summary_path = loop_summary_path(args.track, source_name, args.today)
-
-    discovery = run_discovery(
-        track=args.track,
-        source_name=source_name,
-        today=args.today,
-        output=discovery_path,
-        timeout_seconds=args.timeout_seconds,
-    )
-    if discovery.returncode != 0:
-        update_integration_state(
-            state_entry,
-            today=args.today,
-            status="blocked",
-            discovery_path=discovery_path,
-            note=discovery.stderr.strip() or f"discovery exited {discovery.returncode}",
-        )
-        write_state(args.track, config, state, source_id=source["id"])
-        print(f"Discovery failed for {source_name}", file=sys.stderr)
-        return 1
-
-    run_eval(
-        track=args.track,
-        source_name=source_name,
-        today=args.today,
-        artifact_path=discovery_path,
-        output=eval_path,
-        canary_title=canary_title,
-        canary_url=canary_url,
-        reviewer=args.reviewer,
-        reviewer_bin=args.reviewer_bin,
-        timeout_seconds=args.timeout_seconds,
-        reviewer_timeout_seconds=args.reviewer_timeout_seconds,
-    )
-    try:
-        eval_payload = read_eval_payload(eval_path)
-    except SourceConfigError as exc:
-        print(f"integrate_next_source.py: {exc}", file=sys.stderr)
-        return 2
-
-    status = str(eval_payload.get("final_status") or "blocked")
-    ticket = eval_payload.get("integration_ticket") if isinstance(eval_payload.get("integration_ticket"), dict) else None
-    integration["verification"] = eval_payload.get("verification", "unverified")
-    integration["quality_level"] = eval_payload.get("quality_level", "basic_support" if status == "pass" else "configured")
-    if status == "inconclusive":
-        update_integration_state(state_entry, today=args.today, status="deferred", discovery_path=discovery_path, eval_path=eval_path,
-                                 note="Independent availability or scope is inconclusive; review evidence before integration.")
-        write_state(args.track, config, state, source_id=source["id"])
-        print(f"{source_name}: inconclusive; evidence retained")
-        return 1
-    if status == "pass":
-        update_integration_state(state_entry, today=args.today, status="pass", discovery_path=discovery_path, eval_path=eval_path)
-        write_state(args.track, config, state, source_id=source["id"])
-        print(f"{source_name}: pass")
-        return 0
-
-    supported_modes = load_registry()
-    decision = decide_repair(
-        source, eval_payload, track_terms=config["track_terms"], supported_modes=supported_modes,
-        reviewed_values=queued_config_values(ticket, integration) if ticket else None,
-    )
-    if decision.kind == "config" and decision.proposed_source is not None:
-        before_tuning = source
-        source = decision.proposed_source
-        note = f"updated source configuration using {ticket['suggested_strategy']}"
-
-        # Race-safe write: lock the sources file, reload, overlay only this
-        # source's entry, then atomically replace. Without this, two parallel
-        # integrate_next_source.py runs that each apply config_tuning for
-        # different sources can clobber each other's url/discovery_mode
-        # changes when writing the full config back.
-        with file_lock(sources_path):
-            disk_config = load_sources_config(sources_path, args.track)
-            sid = source["id"]
-            disk_source = source_by_id(disk_config).get(sid)
-            if disk_source != before_tuning:
-                update_integration_state(state_entry, today=args.today, status="deferred", discovery_path=discovery_path,
-                                         eval_path=eval_path, note="Source configuration changed during evaluation; retry with current config.")
-                write_state(args.track, config, state, source_id=sid)
-                return 1
-            disk_config["sources"] = [source if item["id"] == sid else item for item in disk_config["sources"]]
-            write_json_atomic(sources_path, disk_config)
-        config["sources"] = [source if item["id"] == sid else item for item in config["sources"]]
-        render = subprocess.run(
-            [resolve_repo_python(), str(ROOT / "scripts" / "render_sources_md.py"), "--track", args.track],
-            cwd=ROOT,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        if render.returncode != 0:
-            update_integration_state(
-                state_entry,
-                today=args.today,
-                status="blocked",
-                discovery_path=discovery_path,
-                eval_path=eval_path,
-                ticket=ticket,
-                note=render.stderr.strip() or "render_sources_md.py failed after config tuning",
-            )
-            write_state(args.track, config, state, source_id=source["id"])
-            return 1
-
-        tuned_discovery_path = discovery_artifact_path(args.track, source_name, args.today, suffix="integration.tuned")
-        tuned_eval_path = eval_artifact_path(args.track, source_name, args.today, suffix="integration.tuned")
-        tuned_discovery = run_discovery(
-            track=args.track,
-            source_name=source_name,
-            today=args.today,
-            output=tuned_discovery_path,
-            timeout_seconds=args.timeout_seconds,
-        )
-        if tuned_discovery.returncode != 0:
-            update_integration_state(
-                state_entry,
-                today=args.today,
-                status="blocked",
-                discovery_path=tuned_discovery_path,
-                eval_path=eval_path,
-                ticket=ticket,
-                note=tuned_discovery.stderr.strip() or "discovery failed after config tuning",
-            )
-            write_state(args.track, config, state, source_id=source["id"])
-            return 1
-        tuned_eval = run_eval(
-            track=args.track,
-            source_name=source_name,
-            today=args.today,
-            artifact_path=tuned_discovery_path,
-            output=tuned_eval_path,
-            canary_title=canary_title,
-            canary_url=canary_url,
-            reviewer=args.reviewer,
-            reviewer_bin=args.reviewer_bin,
-            timeout_seconds=args.timeout_seconds,
-            reviewer_timeout_seconds=args.reviewer_timeout_seconds,
-        )
-        eval_path = tuned_eval_path
-        discovery_path = tuned_discovery_path
-        eval_payload = read_eval_payload(eval_path)
-        status = str(eval_payload.get("final_status") or "blocked")
-        ticket = eval_payload.get("integration_ticket") if isinstance(eval_payload.get("integration_ticket"), dict) else None
-        integration["last_config_tuning"] = note
-        integration["verification"] = eval_payload.get("verification", "unverified")
-        integration["quality_level"] = eval_payload.get("quality_level", "configured")
-        if tuned_eval.returncode == 0 and status == "pass":
-            update_integration_state(
-                state_entry,
-                today=args.today,
-                status="pass",
-                discovery_path=discovery_path,
-                eval_path=eval_path,
-                ticket=ticket,
-                note=note,
-            )
-            write_state(args.track, config, state, source_id=source["id"])
-            print(f"{source_name}: pass after config tuning")
-            return 0
-        decision = decide_repair(
-            source, eval_payload, track_terms=config["track_terms"], supported_modes=supported_modes,
-        )
-
-    if decision.kind != "provider":
-        # A queue attempt may tune configuration once before reevaluation.
-        # Further configuration suggestions belong to review.
-        state_status = "deferred" if defer_for_review(decision, status, ticket) else "blocked"
-        update_integration_state(
-            state_entry, today=args.today, status=state_status, discovery_path=discovery_path,
-            eval_path=eval_path, ticket=ticket, note=decision.note,
-        )
-        write_state(args.track, config, state, source_id=source["id"])
-        print(f"{source_name}: {state_status} ({decision.note})")
-        return 1
-
-    integration_result = run_source_integration(
-        track=args.track,
-        source_name=source_name,
-        today=args.today,
-        artifact_path=discovery_path,
-        eval_output=eval_path,
-        summary_output=summary_path,
-        canary_title=canary_title,
-        canary_url=canary_url,
-        reviewer=args.reviewer,
-        reviewer_bin=args.reviewer_bin,
-        coder_bin=args.coder_bin,
-        timeout_seconds=args.timeout_seconds,
-        reviewer_timeout_seconds=args.reviewer_timeout_seconds,
-        max_attempts=args.max_attempts,
-    )
-    loop_status = "blocked"
-    final_eval: dict[str, Any] = {}
-    if summary_path.exists():
-        try:
-            summary = json.loads(summary_path.read_text())
-            loop_status = str(summary.get("final_status") or "blocked")
-            final_eval = summary.get("final_eval") or {}
-            integration["verification"] = final_eval.get("verification", "unverified")
-            integration["quality_level"] = final_eval.get("quality_level", "configured")
-        except json.JSONDecodeError:
-            loop_status = "blocked"
-    state_status = "pass" if loop_status == "pass" else "integration_needed" if loop_status == "retry_limit" else "blocked"
-    note = f"source_integration.py final_status={loop_status}"
-    if state_status != "pass" and final_eval:
-        final_status = str(final_eval.get("final_status") or "blocked")
-        final_ticket = final_eval.get("integration_ticket")
-        final_ticket = final_ticket if isinstance(final_ticket, dict) else None
-        decision = decide_repair(
-            source, final_eval, track_terms=config["track_terms"], supported_modes=supported_modes,
-        )
-        if defer_for_review(decision, final_status, final_ticket):
-            state_status = "deferred"
-            ticket = final_ticket
-            note = decision.note
-    update_integration_state(
-        state_entry,
-        today=args.today,
-        status=state_status,
-        discovery_path=discovery_path,
-        eval_path=eval_path,
-        summary_path=summary_path,
-        ticket=ticket,
-        note=note,
-    )
-    write_state(args.track, config, state, source_id=source["id"])
-    print(f"{source_name}: {state_status}")
-    return 0 if integration_result.returncode == 0 and state_status == "pass" else 1
+def main():
+    from start_source_integration import main as launch
+    return launch(foreground=True)
 
 
 if __name__ == "__main__":

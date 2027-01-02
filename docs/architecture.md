@@ -78,11 +78,12 @@ flowchart LR
     Telegram[send_digest_telegram.py]:::script
   end
 
-  subgraph SourceHealth["Source integration loop (manual/setup-driven)"]
+  subgraph SourceHealth["Local source maintenance"]
     Integrate[source_integration.py]:::script
+    Batch[start_source_integration.py]:::script
     IntegrateNext[integrate_next_source.py]:::script
     Eval[eval_source_quality.py<br/>+ source_quality.review_source_with_llm]:::script
-    Coder[(coder agent: claude, codex, or gemini<br/>uses coding skill)]:::agent
+    Coder[(Isolated coding CLI)]:::agent
   end
 
   subgraph Artifacts["On-disk artifacts"]
@@ -98,7 +99,7 @@ flowchart LR
     SeenJobs[(tracks/&lt;track&gt;/seen_jobs.json)]:::artifact
     RankedOv[(shared/ranked_jobs/&lt;track&gt;.json<br/>tracks/&lt;track&gt;/ranked_overview.md)]:::artifact
     LogseqGraph[(LOGSEQ_GRAPH_DIR)]:::artifact
-    EvalArt[(artifacts/evals/&lt;track&gt;/&lt;source&gt;/&lt;date&gt;.json<br/>eval + embedded integration_ticket)]:::artifact
+    EvalArt[(artifacts/maintenance/)]:::artifact
   end
 
   Cron --> Sched
@@ -136,7 +137,9 @@ flowchart LR
   Telegram -.reads.-> StructDigest
 
   SetUp -.scaffolds.-> SrcState
-  SetUp -.starts background verification after first digest.-> IntegrateNext
+  SetUp -.after first digest.-> Batch
+  CurateSource -.on request.-> Batch
+  Batch --> IntegrateNext
   SetUp -.queues remaining sources.-> SrcState
   DiscoverSources -.recommends sources to.-> SetUp
   CurateSource -.reads/writes.-> SrcConfig
@@ -146,14 +149,12 @@ flowchart LR
   Coding -.edits.-> RunTrack
 
   IntegrateNext -.reads queue from.-> SrcState
-  IntegrateNext --> Eval
   IntegrateNext --> Integrate
   Integrate --> Eval
-  Eval -.reads.-> DiscArt
   Eval -.writes.-> EvalArt
   Integrate -.reads ticket from.-> EvalArt
-  Integrate --> Coder
-  Coder -.edits.-> Discover
+  Integrate -.approved repair.-> Coder
+  Coder -.private candidate.-> Integrate
   Integrate --> Discover
 ```
 
@@ -709,76 +710,69 @@ supports idempotent retries. These files commit individually, not as one databas
 transaction. Legacy singular `integration.canary` and title/URL fields load as
 review-needed evidence; they are migrated lazily when evidence is changed.
 
-## Source integration loop
+## Background source integration
 
-New sources should be integrated in layers. First choose the best existing `discovery_mode`; then tune source-specific `search_terms` and native `filters` from the user's CV and preferences; then add provider filter support; only then add dedicated provider parsing or enumeration logic. The source integration loop in `scripts/source_integration.py` automates the coding-and-reevaluation part of that process for one source.
-
-Both scaffolding and existing-track registration queue sources in `source_state.json`. The first setup digest completes before expensive verification. `start_source_integration.py` starts bounded background work through `integrate_next_source.py`; explicit maintenance can queue affected sources through `curate_sources.py queue`. The same discovery/evaluator/config-tuning path handles all sources, including those reporting complete execution. Available, in-scope canaries must be found. Inconclusive availability defers integration, and track-rule changes require preference review. This queue is never drained by scheduled track runs.
-
-`scripts/source_repair.py` is the shared boundary between an evaluator ticket and
-a source change. `propose_source_config(source, strategy, values, track_terms=...,
-supported_modes=...)` returns a detached canonical source record, returns
-`None` for a no-op, or raises `SourceConfigError` on invalid or unsupported
-values. Values use `source_url` with optional `discovery_mode`, `search_terms`
-with append or override semantics, or concrete native `filters`. Append
-preserves the source's term mode and prior terms. For mode changes, callers
-supply the current registry's mode names.
-
-`decide_repair(source, evaluation, track_terms=..., supported_modes=...,
-reviewed_values=...)` returns a `RepairDecision` with a kind, explanatory note,
-and optional proposed source. The kinds are `config`, `review`, `provider`,
-and `insufficient`. A concrete evaluator suggestion may yield a record for
-review. A configuration action requires concrete values reviewed for the current
-workflow. Only the queue supplies its queued term or filter values. Inferred
-official URLs, missing values, unsupported filters, and match-rule changes go
-to review. Provider routing requires a check that shows a defect in emitted
-postings or a specific evaluator-recognized reviewer defect supported by
-reviewable coverage. Execution failures, empty results, missing canaries and
-volume checks on their own do not establish the cause. Both functions operate on the supplied data without writing
-configuration or evidence. The caller owns scope checks, verification and writes.
-
-The queue writes an actionable proposal under its existing source lock, renders
-the source list, then rediscovers and reevaluates. It applies at most one proposal
-per attempt. If it invokes `source_integration.py` for provider work, the child
-checks each new evaluator result before launching a coder and scopes the prompt
-to the provider. The queue records the child's latest ticket if it needs review.
-Direct invocations keep their existing integration workflow.
-
-The reviewer role lives **inside each re-eval cycle**, not as a separate step between attempts. `scripts/eval_source_quality.py` runs a deterministic validator (`source_quality.validate_source_coverage`) and an LLM reviewer (`source_quality.review_source_with_llm`) over the discovery output; if defects remain, the eval emits an `integration_ticket` with a next action such as `config_terms_override`, `config_terms_append`, `config_native_filters`, `provider_filter_support`, or `dedicated_provider_logic`.
+Setup and existing-track registration put work in `source_state.json`.
+After the preview, the user can start one detached sequential coordinator.
+`start_source_integration.py` owns startup, leases, budgets and recovery.
+`integrate_next_source.py` provides the pure selector and single-site worker,
+also available synchronously. An ordinary scheduled run never starts,
+resumes or drains this queue.
 
 ```mermaid
 sequenceDiagram
-  autonumber
-  participant Dev as Developer
-  participant Integrate as source_integration.py
-  participant Eval as eval_source_quality.py<br/>(deterministic + LLM reviewer)
-  participant Disc as discover_jobs.py
-  participant Coder as Coder agent (claude/codex/gemini)<br/>uses coding skill
-
-  Dev->>Integrate: source_integration.py --track <slug> --source "<Name>" --today <date> --canary-title "..."
-  loop until pass / blocked / retry_limit
-    Integrate->>Eval: evaluate latest discovery artifact
-    Eval-->>Integrate: eval JSON + final_status (+ integration_ticket if integration_needed)
-    alt final_status == pass
-      Integrate-->>Dev: exit pass
-    else final_status == blocked
-      Integrate-->>Dev: exit blocked
-    else integration_needed and attempts < max
-      Integrate->>Coder: prompt built from integration_ticket<br/>(failure_mode, target_outcome, suggested_strategy, likely_file)
-      Coder-->>Integrate: edits in working tree
-      Integrate->>Disc: rediscover the source
-      Disc-->>Integrate: fresh discovery artifact
-    else attempts >= max
-      Integrate-->>Dev: exit retry_limit
-    end
+  participant U as User
+  participant Q as Background batch
+  participant M as Source maintenance
+  participant W as Private worker
+  U->>Q: Select sites and explicit limits
+  Q-->>U: Batch ID and logs
+  loop Frozen selection
+    Q->>M: One claimed action
+    M->>W: Scoped discovery and evaluation
+    W-->>M: Validated evidence and ticket
+    M-->>Q: Check or authorized action outcome
+    Q->>Q: Save progress and current quality
   end
+  U->>Q: Read saved status
+  U->>M: Approve settings or isolated repair
+  M-->>U: Verified settings or staged patch
+  U->>M: Separately approve exact activation
 ```
+
+An action batch can carry several explicitly approved settings changes or
+provider repairs. It calls the same handler for each. The classifier
+`source_repair.decide_repair` distinguishes configuration, preference review,
+provider defects and insufficient evidence. Queue suggestions remain hints.
+Only a fresh, approved proposal can use `propose_source_config` to verify a
+write. No model is enabled by registration or a ticket.
+
+### Batch records and coordination
+
+Each private `artifacts/maintenance/T/batches/ID/` contains the frozen
+`request.json`, atomic `progress.json` and a process-owned lease. Startup
+claims the ordered IDs under the existing track locks. The integration record
+links to the batch. A claim blocks other launches only while its batch owns
+the lease and the item is unfinished. The worker takes module leases in
+stable order outside the track locks. It rechecks ownership, scope, installed
+bytes, latest evidence and local day before work and before recording quality.
+Activation also serializes its atomic provider replacement. The queue only
+overlays integration fields. An installed provider change makes results
+recorded against previous bytes eligible for rechecking.
+
+The worker links a unique maintenance run before dispatch, reserves each
+paid call or extra reviewer read against the batch, and checks for cancellation
+through the owning process. A quality reservation covers one scoped worker.
+Status reads local evidence without starting agents or discovery. Lease loss
+exposes interrupted work. Explicit resume can reclaim only untouched items.
+See [controls, consent and recovery](source-health.md#background-site-checks).
+Historical dated evaluations and job-index entries cannot authorize actions.
 
 ### Interactive maintenance
 
 The [curation skill](../.agents/skills/existing-source-curation/SKILL.md#interactive-maintenance)
 interprets scope and consent. The [maintenance commands](source-health.md#recheck-one-site)
-in `source_integration.py` run before manual integration or coder selection.
+in `source_integration.py` serve both manual and queued work.
 They select an exact configured ID, accepting the health view's opaque ID
 when unambiguous. The site name must resolve uniquely for discovery and
 evaluation. No queue entry is required. A supplied episode must still be
@@ -878,15 +872,14 @@ selections and budgets. No coding starts after an inconclusive investigation.
 
 #### Trusted local development
 
-Manual integration and repair share the coding command, model policy,
+All provider repairs use the same coding command, model policy,
 structured handoff, `CodingLoop` watchdog, failure classification and
-postmortems. Maintenance has a separate prompt and a maximum of two CLI
+postmortems. The isolated workflow allows up to two coding CLI
 invocations, each limited to 600 seconds with a 90-second idle timeout.
 A failed focused test, failed contract or remaining eligible omission can
 lead to one retry using the previous change and verification feedback.
 Handoffs, timeouts, unauthorized paths, changing scope or inconclusive
-acquisition stop the attempt. The queue retains its own configuration,
-selection and evaluation workflow.
+acquisition stop the attempt. The queue never dispatches a coder directly.
 
 `repair_workspace.py` makes a temporary copy of development files without
 a Git directory or push remote. It supplies effective search terms, target
@@ -997,15 +990,11 @@ for publication. Neither action updates subscriptions or incident recovery.
 
 ### Source integration artifacts
 
-Manual integration loop output lands under `artifacts/evals/<track>/<source_slug>/`:
-
-- `<date>.json` — eval result with embedded `integration_ticket` (the canonical input to the next coder attempt)
-- `<date>.source_integration_loop.json` — summary of the entire loop (phases, attempts, final status)
-- `<date>.discovery.json` — fresh discovery artifact captured after a coder attempt
-- `<date>.attempt<N>.coder.stdout.jsonl` / `.stderr.log` / `.last_message.txt` — per-attempt coder logs
-- `<date>.attempt<N>.postmortem.json` — failure analysis written after a blocked attempt; fed back into the next attempt's prompt as prior context
-
-When an integration lands a working fix, push the branch from your fork and open a PR per [`CONTRIBUTING.md`](../CONTRIBUTING.md) — the loop ends at the working-tree fix; upstreaming is the standard fork-and-PR flow.
+Each maintenance run retains a request, summary and available evidence under
+`artifacts/maintenance/T/RUN/`. Provider attempts include the isolated test,
+patch, replay evidence, verification results and any failure postmortem.
+`artifacts/evals/` remains available for standalone artifact evaluation.
+For new provider development follow [adding sources](contributing/adding-sources.md).
 
 ## Where to read next
 

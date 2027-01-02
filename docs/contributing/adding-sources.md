@@ -287,37 +287,49 @@ live canary check through the existing quality workflow:
 
 ```bash
 ./.venv/bin/python scripts/discover_jobs.py --track <track> --source "<Source Name>" --today YYYY-MM-DD --pretty
-./.venv/bin/python scripts/eval_source_quality.py --track <track> --source "<Source Name>" --today YYYY-MM-DD --canary-title "<Expected Title>" --canary-url "<Official vacancy URL>"
+./.venv/bin/python scripts/eval_source_quality.py --track <track> --source "<Source Name>" --today YYYY-MM-DD --reviewer off --canary-title "<Expected Title>" --canary-url "<Official vacancy URL>"
 ```
 
-`--timeout-seconds` sets the per-request network timeout for discovery,
-rediscovery, canary checks, validation fetches, and reviewer context samples.
+`--timeout-seconds` sets the per-request network timeout for checks,
+canary checks, validation fetches, and reviewer context samples.
 It defaults to 20 seconds, down from 120 seconds. Set
 `--reviewer-timeout-seconds` independently for the reviewer subprocess, which
 defaults to 120 seconds. Both options accept positive whole seconds on
 `eval_source_quality.py`, `source_integration.py`, and the queued commands
 `start_source_integration.py` and `integrate_next_source.py`.
+### Migrating from the integration loop
 
-If the evaluator reports `integration_needed`, use the generated source integration ticket to
-make the narrowest provider fix and add a focused regression test.
+The old `source_integration.py --track T --source "Name" --today D
+--canary-title ... --max-attempts 3` command now exits 2 before doing work.
+Choose the operation you need.
 
-### When to run the full source integration loop
-
-For sources where the failure mode is unclear, where you want the loop to drive
-the fix end-to-end, or where you're bringing up multiple sources at once, run
-the orchestrator instead of editing manually:
+- To investigate the installed adapter, use the configured ID in
+  `tracks/T/sources.json`. Check the current local day. Register durable
+  examples with `update_source_canary.py` first.
+- To evaluate a saved artifact, use `eval_source_quality.py` as above with
+  `--artifact-path PATH`, optional `--output PATH`, `--canary-title`,
+  `--canary-url`, accurate `--canary-provenance` and any reviewed
+  `--min-detail-fraction`. This may still fetch official pages. Only a
+  fresh check can support approval.
+- The coder binary override, attempt and coding timeout options are
+  retired. Use the configured CLI account and model settings. An approved
+  repair allows up to two isolated coding attempts, each limited to 600
+  seconds and 90 idle seconds, four independent reviews and six extra GETs.
+  A timeout stops the attempt even after apparent progress.
+- For a new provider, registry change or unsupported repair, follow the
+  ordinary [contributor workflow](../../CONTRIBUTING.md) with the coding
+  and testing skills, synthetic fixtures, contracts and a reviewed PR.
 
 ```bash
-./.venv/bin/python scripts/source_integration.py \
-  --track <track> \
-  --source "<Source Name>" \
-  --today YYYY-MM-DD \
-  --canary-title "<Expected Title>" --canary-url "<Official vacancy URL>" \
-  --max-attempts 3
+./.venv/bin/python scripts/source_integration.py --maintenance check --track T --source-id S
+./.venv/bin/python scripts/source_integration.py --maintenance history --track T --source-id S
 ```
 
-This calls `eval_source_quality.py`, dispatches a coding agent against the
-`integration_ticket`, rediscovers, and re-evaluates — looping until `pass`,
-`blocked`, or `retry_limit`. See
-[`docs/architecture.md`](../architecture.md) (Source integration loop) for the
-sequence diagram and artifact paths.
+Check exit 0 means the investigation ran. Inspect `evaluation_status`,
+`evaluation_verification`, description evidence and `diagnosis`. Exit 1
+signals a failed operation or incomplete report, and 2 signals usage error.
+The [maintenance guide](../source-health.md#recheck-one-site) covers approving
+an exact change, staging a provider patch and separately activating it.
+See `artifacts/maintenance/T/RUN/summary.json` for current results. Old
+dated files under `artifacts/evals/` remain historical evidence only.
+Never publish private check bundles.

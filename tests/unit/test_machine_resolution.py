@@ -7,7 +7,6 @@ import subprocess
 
 import agent_provider
 import eval_source_quality
-import source_integration
 from conftest import bash_quote
 
 
@@ -37,7 +36,7 @@ def test_resolve_coder_bin_falls_back_to_codex_on_path(tmp_path, monkeypatch) ->
     monkeypatch.delenv("JOB_AGENT_PROVIDER", raising=False)
     monkeypatch.setenv("PATH", str(tmp_path))
 
-    assert source_integration.resolve_coder_bin(None) == fake_codex
+    assert agent_provider.resolve_agent_bin(role="coder") == fake_codex
 
 
 def test_resolve_agent_bin_uses_job_agent_bin_before_provider_default(tmp_path, monkeypatch) -> None:

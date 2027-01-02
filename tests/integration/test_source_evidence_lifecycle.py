@@ -10,7 +10,6 @@ import pytest
 
 import curate_sources
 import eval_source_quality
-import integrate_next_source
 import probe_career_source
 import scaffold_track
 import setup_contracts
@@ -383,26 +382,6 @@ def test_available_posting_filtered_by_track_rule_has_specific_diagnosis():
     assert result['canary_results'][0]['diagnosis'] == 'track_match_rules'
 
 
-def test_integration_state_write_preserves_concurrent_evidence_and_cadence(tmp_path, monkeypatch):
-    directory = configure(tmp_path)
-    config = json.loads((directory / 'sources.json').read_text())
-    old = load_source_state(directory / 'source_state.json', 'applied_crypto')
-    old['example_labs']['integration']['status'] = 'pass'
-    old['example_labs']['integration']['verification'] = 'independently_verified'
-    def concurrent(state):
-        state['example_labs']['last_checked'] = TODAY
-        state['example_labs']['integration']['canaries'].append(dict(canary(), id='new_evidence', url=URL + '1'))
-        state['another_source'] = {'last_checked': TODAY}
-    mutate_source_state(directory / 'source_state.json', 'applied_crypto', ['example_labs', 'another_source'], concurrent)
-    monkeypatch.setattr(integrate_next_source, 'ROOT', tmp_path)
-    integrate_next_source.write_state('applied_crypto', config, old, source_id='example_labs')
-    state = load_source_state(directory / 'source_state.json', 'applied_crypto')
-    assert state['example_labs']['last_checked'] == TODAY
-    assert len(state['example_labs']['integration']['canaries']) == 2
-    assert state['example_labs']['integration']['status'] == 'pending'
-    assert 'another_source' in state
-
-
 def test_explicit_registration_reaches_evaluator_without_overwriting_other_sources(tmp_path, monkeypatch):
     directory = configure(tmp_path)
     mutate_source_state(directory / 'source_state.json', 'applied_crypto', ['example_labs', 'unrelated'],
@@ -624,23 +603,6 @@ def test_registered_replacement_uses_its_own_evidence(tmp_path, monkeypatch, leg
     assert active['canary_history'] == archive
     assert archive[0]['availability'] == 'expired'
     assert archive[0]['url'] == URL
-
-
-def test_completed_integration_clears_stale_result_fields_but_preserves_curation_hints(tmp_path, monkeypatch):
-    directory = configure(tmp_path)
-    def queued(state):
-        state['example_labs']['integration'].update(next_action='old ticket', last_note='stale', priority=12)
-    mutate_source_state(directory / 'source_state.json', 'applied_crypto', ['example_labs'], queued)
-    snapshot = load_source_state(directory / 'source_state.json', 'applied_crypto')
-    integrate_next_source.update_integration_state(snapshot['example_labs'], today=TODAY, status='pass')
-    mutate_source_state(directory / 'source_state.json', 'applied_crypto', ['example_labs'],
-        lambda state: state['example_labs']['integration'].update(priority=30))
-    monkeypatch.setattr(integrate_next_source, 'ROOT', tmp_path)
-    integrate_next_source.write_state('applied_crypto', json.loads((directory / 'sources.json').read_text()), snapshot, source_id='example_labs')
-    integration = load_source_state(directory / 'source_state.json', 'applied_crypto')['example_labs']['integration']
-    assert integration['status'] == 'pass'
-    assert integration['priority'] == 30
-    assert 'next_action' not in integration and 'last_note' not in integration
 
 
 def test_missing_canary_already_matching_terms_escalates_past_redundant_tuning(tmp_path, monkeypatch):

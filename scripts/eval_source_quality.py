@@ -48,7 +48,7 @@ def resolve_reviewer_bin(explicit: str | None) -> Path | None:
 
 
 def main(argv: list[str] | None = None, *, maintenance: bool = False,
-         verify_present: bool = False, verify_missing: bool = False, detail_fetcher=None) -> int:
+         verify_present: bool = False, verify_missing: bool = False, detail_fetcher=None, before_review=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--track", required=True, help="Track slug, e.g. core_crypto")
     parser.add_argument("--source", required=True, help="Source name exactly as it appears in the discovery artifact")
@@ -185,7 +185,7 @@ def main(argv: list[str] | None = None, *, maintenance: bool = False,
                 reviewer_timeout_seconds=args.reviewer_timeout_seconds,
                 provider=reviewer_provider,
                 ambiguous_description_urls=deterministic["description_coverage"]["ambiguous_urls"],
-                **({"samples_only": True, "raw_text_fetcher": http.fetch_text} if maintenance else {}),
+                **({"samples_only": True, "raw_text_fetcher": http.fetch_text, "before_review": before_review} if maintenance else {}),
             )
         else:
             reviewer = {

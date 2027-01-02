@@ -85,6 +85,72 @@ for IBM”. Jobwatch applies the choice to the current issue in the selected tra
 and confirms the exact date for a snooze. A request about an older issue stays
 with that episode, even if a new problem has since appeared.
 
+## Background site checks
+
+“Check three sites in the background” starts one local worker after the
+first preview or an existing-track change. You can keep setting up delivery
+or close chat. Keep your machine running. Ask “How did those checks go?”
+to read the saved results. A scheduled run never takes over.
+
+```bash
+./.venv/bin/python scripts/start_source_integration.py --track T --limit 3 --dry-run
+./.venv/bin/python scripts/start_source_integration.py --track T --limit 3
+./.venv/bin/python scripts/start_source_integration.py --track T --status BATCH
+./.venv/bin/python scripts/start_source_integration.py --track T --cancel BATCH
+./.venv/bin/python scripts/start_source_integration.py --track T --resume BATCH
+```
+
+The default is one eligible site in priority order. Use `--all-eligible`
+or `--source ID` for a named check. `--force` permits same-day retries.
+Use the [manual check](#recheck-one-site) to deliberately replace a pending
+decision. The launcher reports `empty` if nothing can start, and exits
+nonzero on invalid input or startup failure. A running batch ID confirms
+startup only. The output includes private per-site logs under
+`logs/source-integration/T/`. Find earlier IDs in `jobs.jsonl` one level up.
+
+**Reading status.** Each item links to its maintenance run. Check the
+execution and description counts, evaluation and observed quality separately.
+A completed investigation can reveal a problem. Look for `decision_pending`,
+errors and `current` before using a result. A successful candidate remains
+private until separate activation. After a provider change, request a fresh
+batch against the installed code before claiming improved quality. No
+maintenance action confirms incident recovery.
+
+**Costs and consent.** The default check fetches pages and uses no models.
+Only after reviewing the targets, configured reviewer and cost, add
+`--reviewer force` to allow up to one sample review per selected site.
+This can send search settings, posting samples and canary evidence to the
+configured CLI. Preview these limits with `--dry-run`. A blocked reviewer
+provides no independent assurance.
+
+For each exact change approved after inspecting [the check](#recheck-one-site)
+or [provider diagnosis](#automatic-local-repair), use a separate action batch.
+Supply the matching check's `approval` for settings or `provider_approval`
+for repair. Repeat action options for different sites only.
+
+```bash
+./.venv/bin/python scripts/start_source_integration.py --track T --apply-config S CHECK DIGEST
+./.venv/bin/python scripts/start_source_integration.py --track T --repair-provider S CHECK DIGEST
+```
+
+Each repair allows two coding calls, four independent reviews and six extra
+reviewer GETs across both attempts. Ordinary acquisition has separate pacing
+and request limits. Lower the aggregate limits with `--max-model-calls N`
+and `--max-review-gets N`. Reservations count even on interruption.
+A smaller cap can leave verification inconclusive. Activation always uses
+the separate manual command and the staged patch's own approval.
+
+**Recovery.** Cancellation asks the owner to stop its workers and remaining
+items. An interrupted or uncertain write needs inspection in maintenance
+history. Compare current settings or provider bytes and report the recorded
+outcome separately. Resume only unstarted, unchanged sites on the same local
+day. Spent approvals and linked attempts stay spent. For paid or consequential
+work, inspect current status and remaining limits first, then repeat the
+remaining action options or `--reviewer force` with `--resume BATCH --confirm HASH`,
+using the displayed `confirm` value. This pins what you reviewed. It cannot
+renew permission, increase a limit or reactivate an expired check. For stale
+work or exhausted budgets, review the outcome before authorizing a new check.
+
 ## Recheck one site
 
 “Check IBM again now” starts a fresh search of that site, even when it was
