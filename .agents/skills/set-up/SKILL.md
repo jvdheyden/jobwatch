@@ -231,6 +231,22 @@ Confirm `CLAUDE.md` and `GEMINI.md` contain exactly `@AGENTS.md`, the structured
 
 ### 9. Final response
 
+If setup launched a batch, read it **once** at wrap-up. Never poll, wait
+for completion or delay delivery setup.
+
+```bash
+./.venv/bin/python scripts/start_source_integration.py --track {track_slug} --results BATCH
+```
+
+Summarize any finished checks, including failed or uncertain results,
+and say how much work is still running or queued. Distinguish basic
+support, independently checked samples, settings changes and uninstalled
+patches. Leave decisions for the user. If results are unavailable, say so.
+With a schedule, the next successful scheduled digest prepared after
+completion can include the results. Without one, explain that the user
+can ask “How did those site checks go?” in a later chat. Closing chat
+doesn't cancel the worker. It cannot reopen chat or send a separate alert.
+
 Report:
 
 - the setup id and artifact directory

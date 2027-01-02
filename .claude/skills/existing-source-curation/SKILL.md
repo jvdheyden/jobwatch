@@ -9,11 +9,31 @@ Use for job site updates and reminders, named-source requests, portfolio reviews
 
 ## Background site checks
 
-For “Check the next three sites”, “How did those checks go?”, cancellation
-or explicit resume, use [batch controls](../../../docs/source-health.md#background-site-checks)
-before gathering broad track context. Resolve T and BATCH from the conversation
-or the track's private batch records. A status question only reads saved
-results. Never restart, retry or spend quota to answer it.
+For “Check the next three sites”, “How did those checks go?”,
+“Which sites need me?”, cancellation or explicit resume, use [batch controls](../../../docs/source-health.md#background-site-checks)
+before gathering broad track context. Use the track identified in chat or
+the sole configured track, excluding `test_workflow`. Ask which track if
+ambiguous. For questions read only saved results on that track.
+
+```bash
+./.venv/bin/python scripts/start_source_integration.py --track T --results
+./.venv/bin/python scripts/start_source_integration.py --track T --results decisions
+./.venv/bin/python scripts/start_source_integration.py --track T --results BATCH
+```
+
+Use the first for the latest background batch, the second for outstanding
+and expired proposals across batches, or the exact batch from context for
+an older result. If no batch is available, say so. Clarify an ambiguous
+selection. Don't ask for an ID when the context identifies the work.
+Date each finding. A completed batch can include failed, interrupted or
+budget-limited items. Distinguish listing counts from usable descriptions,
+basic checks from independent samples, and staged patches from installed
+code. If settings or code changed, qualify the earlier result. A review
+option only invites discussion. Expired, spent, changed or superseded
+evidence cannot authorize action. Use selected-site history to explain a
+later decision and offer a fresh check when needed. Never trigger a check,
+resume, model call, reminder change, activation or publication to answer
+a question. For an explicit follow-up use the normal approval steps below.
 
 ```bash
 ./.venv/bin/python scripts/start_source_integration.py --track T --limit 3 --dry-run

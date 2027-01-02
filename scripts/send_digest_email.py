@@ -24,6 +24,7 @@ from digest_email import (
     render_digest_email,
 )
 from health.notifications import digest_notices
+from integration_delivery import Delivery
 from runtime_env import RuntimeEnvError, apply_runtime_env
 
 
@@ -114,17 +115,23 @@ def main() -> int:
     digest_path = Path(args.digest_input) if args.digest_input else digest_artifact_path(args.track, args.date, root=root)
     ranked_path = Path(args.ranked_input) if args.ranked_input else root / "shared" / "ranked_jobs" / f"{args.track}.json"
 
+    delivery = None
     try:
         digest_payload = load_json_payload(digest_path)
         ranked_payload = load_json_payload(ranked_path) if ranked_path.exists() else None
+        delivery = Delivery(root, args.track, args.date, digest_payload, "email",
+                            enabled=not (args.dry_run or args.digest_input or args.ranked_input))
         rendered = render_digest_email(
             digest_payload,
             ranked_payload,
             ranked_limit=args.ranked_limit,
             as_of=date.fromisoformat(args.date),
             health_notices=digest_notices(root, args.track, args.date, run_id, digest_payload),
+            integration_results=delivery.lines,
         )
     except DigestEmailError as exc:
+        if delivery:
+            delivery.finish(sent=False)
         print(f"send_digest_email.py: {exc}", file=sys.stderr)
         return 1
 
@@ -145,11 +152,13 @@ def main() -> int:
             recipients=config.recipients,
             cc_recipients=config.cc_recipients,
         )
-        send_email_message(config, message)
     except DigestEmailError as exc:
+        delivery.finish(sent=False)
         print(f"send_digest_email.py: {exc}", file=sys.stderr)
         return 1
 
+    send_email_message(config, message, delivery=delivery)
+    delivery.finish(sent=True)
     return 0
 
 
@@ -253,22 +262,36 @@ def build_email_message(
     return message
 
 
-def send_email_message(config: SMTPConfig, message: EmailMessage) -> None:
+def send_email_message(config: SMTPConfig, message: EmailMessage, *, delivery=None) -> None:
     if config.tls_mode == "ssl":
         smtp_class = smtplib.SMTP_SSL
     else:
         smtp_class = smtplib.SMTP
 
-    with smtp_class(config.host, config.port) as smtp:
-        if config.tls_mode == "starttls":
-            smtp.starttls(context=ssl.create_default_context())
-        if config.username and config.password:
-            smtp.login(config.username, config.password)
-        smtp.send_message(
-            message,
-            from_addr=config.sender,
-            to_addrs=list(config.recipients + config.cc_recipients),
-        )
+    dispatched = False
+    try:
+        with smtp_class(config.host, config.port) as smtp:
+            if config.tls_mode == "starttls":
+                smtp.starttls(context=ssl.create_default_context())
+            if config.username and config.password:
+                smtp.login(config.username, config.password)
+            dispatched = True
+            try:
+                refused = smtp.send_message(
+                    message,
+                    from_addr=config.sender,
+                    to_addrs=list(config.recipients + config.cc_recipients),
+                )
+            except (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPDataError):
+                dispatched = False
+                raise
+            if refused:
+                raise smtplib.SMTPException("Some digest recipients were refused.")
+    except Exception:
+        # A disconnect after DATA (even at QUIT) can mean acceptance.
+        if delivery and not dispatched:
+            delivery.finish(sent=False)
+        raise
 
 
 def _required_env(env: Mapping[str, str], name: str) -> str:

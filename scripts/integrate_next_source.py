@@ -248,6 +248,9 @@ class Work:
                                                         "search_terms", "filters") if k in info}
             if self.args.maintenance != "repair-provider":
                 write_json_atomic(self.state, source_state_payload(self.args.track, list(state), state))
+            # Bind the validated outcome outside the approval-bound run directory.
+            # Reporting can check this small record without reopening captures.
+            self.result["summary_digest"] = fingerprint([self.folder.name, self.item, summary])
 
     def execute(self):
         with maintenance.provider_work(self.root, self.item["providers"], self.checkpoint):

@@ -95,6 +95,9 @@ to read the saved results. A scheduled run never takes over.
 ```bash
 ./.venv/bin/python scripts/start_source_integration.py --track T --limit 3 --dry-run
 ./.venv/bin/python scripts/start_source_integration.py --track T --limit 3
+./.venv/bin/python scripts/start_source_integration.py --track T --results
+./.venv/bin/python scripts/start_source_integration.py --track T --results decisions
+./.venv/bin/python scripts/start_source_integration.py --track T --results BATCH
 ./.venv/bin/python scripts/start_source_integration.py --track T --status BATCH
 ./.venv/bin/python scripts/start_source_integration.py --track T --cancel BATCH
 ./.venv/bin/python scripts/start_source_integration.py --track T --resume BATCH
@@ -115,6 +118,39 @@ errors and `current` before using a result. A successful candidate remains
 private until separate activation. After a provider change, request a fresh
 batch against the installed code before claiming improved quality. No
 maintenance action confirms incident recovery.
+
+**Finding results later.** Ask “How did those checks go?” for the latest
+background batch or “Which sites need me?” for outstanding proposals across
+batches. These use `--results` and `--results decisions`. Supply a complete
+batch ID to revisit older work. Use `--status BATCH` for private operational
+details and batches created before result reporting was available.
+Reading results leaves the queue, reminders and digest notices alone.
+
+The date describes the work. A check that passed without an independent
+example provides basic support. Even an independently verified sample
+cannot establish complete coverage. A staged patch still needs separate
+approval to install. If the installed code matches a patch, check the site
+again to assess that version. A proposal from a previous day has expired.
+Newer checks, attempts or changed settings and monitoring evidence can
+also invalidate a proposal. Ask to inspect the site or authorize a fresh
+check before deciding what to do.
+
+**Scheduled results.** The next scheduled digest with a validated review
+includes batches completed by the start of Markdown rendering. Later
+finishes wait for the following scheduled digest. This works even when
+there are no new jobs. The section groups overlapping work by site and
+dates it. A finished batch can include failed checks. **Job site updates**
+still owns incident warnings and recovery notices.
+
+The daily Markdown keeps one results section through same-day rerenders.
+Logseq mirrors that page. Email and Telegram each include a summary once
+on confirmed delivery. A skipped or rejected summary can accompany a later
+scheduled delivery to the same channel. A newly added channel gets no
+backlog. With a partial send, connection loss after dispatch or interrupted
+acknowledgment, delivery may be uncertain. Jobwatch avoids sending those
+results again automatically. You can still read them locally or in chat.
+Manual runs, previews and fallback digests never take new results from
+the next scheduled report.
 
 **Costs and consent.** The default check fetches pages and uses no models.
 Only after reviewing the targets, configured reviewer and cost, add

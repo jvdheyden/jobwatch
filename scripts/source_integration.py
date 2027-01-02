@@ -733,6 +733,25 @@ def _scope(inputs: dict) -> str:
     return fingerprint([inputs[key] for key in ("source", "track_terms", "rules")])
 
 
+def read_attempt(folder, request, *, read=read_json_payload):
+    path = folder / "summary.json"
+    evidence.require(not path.is_symlink(), "Invalid summary path.")
+    summary = read(path)
+    evidence.require(summary.get("status") and all(summary[k] == v for k, v in request.items()), "Mismatched attempt.")
+    return summary
+
+
+def read_request(folder, *, read=read_json_payload, source_id=None):
+    path = folder / "request.json"
+    evidence.require(path.resolve() == path, "Unexpected linked maintenance request.")
+    request = read(path)
+    if source_id is not None and request["source_id"] != source_id:
+        return None
+    evidence.require(request["schema_version"] == 1 and request["track"] == folder.parent.name
+                     and request["run_id"] == folder.name, "Invalid maintenance request.")
+    return request
+
+
 def _runs(parent: Path, source_id: str) -> list[dict]:
     summaries = []
     # Keep start order and identity even if a later summary is damaged.
@@ -740,18 +759,11 @@ def _runs(parent: Path, source_id: str) -> list[dict]:
     for folder in parent.glob("*"):
         if not re.fullmatch("[0-9a-f]{32}", folder.name) or not folder.is_dir():
             continue
-        path = folder / "request.json"
-        evidence.require(path.resolve() == path, "Unexpected linked maintenance request.")
-        request = read_json_payload(path)
-        if request["source_id"] != source_id:
+        request = read_request(folder, source_id=source_id)
+        if request is None:
             continue
-        evidence.require(request["schema_version"] == 1 and request["track"] == parent.name
-                         and request["run_id"] == path.parent.name, "Invalid maintenance request.")
         try:
-            summary_path = path.with_name("summary.json")
-            evidence.require(not summary_path.is_symlink(), "Invalid summary path.")
-            summary = read_json_payload(summary_path)
-            evidence.require(summary.get("status") and all(summary[k] == v for k, v in request.items()), "Mismatched attempt.")
+            summary = read_attempt(folder, request)
         except _MAINTENANCE_ERRORS:
             summary = dict(request, status="unavailable")
         summaries.append(summary)

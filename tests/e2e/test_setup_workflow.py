@@ -217,6 +217,10 @@ def test_guided_setup_uses_two_bounded_workers_and_no_model_scaffolding(
                 break
             time.sleep(.05)
         assert result["items"]["local_careers"]["matched"] == 1
+        summary = subprocess.run([sys.executable, str(launcher), "--track", "applied_crypto",
+                                  "--results", batch["batch_id"]], capture_output=True, check=True, timeout=10,
+                                 env=dict(os.environ, JOB_AGENT_ROOT=str(root), JOB_AGENT_TODAY="2026-07-20"))
+        assert json.loads(summary.stdout)["items"][0]["matched"] == 1
         assert result["used"]["models"] == 0 and Path(preview["digest_markdown"]).read_text() == markdown
     finally:
         server.shutdown()

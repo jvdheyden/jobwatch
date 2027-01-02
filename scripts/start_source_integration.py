@@ -46,6 +46,8 @@ def parse(foreground):
     mode = parser.add_mutually_exclusive_group()
     for name in ("status", "cancel", "resume"):
         mode.add_argument("--" + name, metavar="BATCH")
+    mode.add_argument("--results", nargs="?", const="latest", metavar="latest|decisions|BATCH",
+                      help="Read saved background results without starting work")
     parser.add_argument("--confirm", help="Reviewed --dry-run or --status fingerprint for paid checks or approved resume")
     for action in ("apply-config", "repair-provider"):
         parser.add_argument("--" + action, nargs=3, action="append", default=[], metavar=("SOURCE_ID", "CHECK", "DIGEST"))
@@ -62,11 +64,13 @@ def parse(foreground):
     caps = [n for n in (args.max_model_calls, args.max_review_gets) if n is not None]
     if (args.limit is not None and args.limit < 1) or any(n < 0 for n in caps):
         parser.error("Use a positive site limit and nonnegative budgets.")
-    if foreground and (args.status or args.resume or args.cancel or args.limit or args.all_eligible or actions):
+    if args.results is not None and args.results not in ("latest", "decisions") and not re.fullmatch(ID, args.results):
+        parser.error("Expected latest, decisions or a complete batch ID.")
+    if foreground and (args.status or args.results or args.resume or args.cancel or args.limit or args.all_eligible or actions):
         parser.error("Use start_source_integration.py for batch controls and approved actions.")
-    if args.status or args.cancel:
+    if args.status or args.cancel or args.results:
         if selection or actions or args.dry_run or args.reviewer != "off" or caps or args.confirm:
-            parser.error("Use --track T with --status BATCH or --cancel BATCH alone.")
+            parser.error("Use --track T with --status BATCH, --results or --cancel BATCH alone.")
     if args.resume and (selection or caps or args.dry_run):
         parser.error("Resume the frozen selection and budgets.")
     if args.confirm and (args.dry_run or not args.resume and args.reviewer != "force"):
@@ -75,7 +79,7 @@ def parse(foreground):
         parser.error("Preview paid checks with --dry-run, then supply --confirm HASH for the reviewed sites and costs.")
     if actions and (selection or args.reviewer != "off"):
         parser.error("Submit approved actions separately from fresh checks.")
-    if (actions or args.resume or args.status or args.cancel) and any(
+    if (actions or args.resume or args.status or args.cancel or args.results) and any(
         flag.split("=")[0] in {"--timeout-seconds", "--reviewer-timeout-seconds"} for flag in sys.argv[1:]
     ):
         parser.error("Set request and sample reviewer timeouts when starting fresh checks.")
@@ -147,11 +151,11 @@ def prepare(root, parent, args, state, approvals):
     return items
 
 
-def load(folder, args):
-    request = read_json_payload(folder / "request.json")
-    progress = read_json_payload(folder / "progress.json")
+def load(folder, track, *, read=read_json_payload):
+    request = read(folder / "request.json")
+    progress = read(folder / "progress.json")
     require(request["schema_version"] == 1 and request["batch_id"] == folder.name
-            and request["track"] == args.track and progress["request"] == fingerprint(request)
+            and request["track"] == track and progress["request"] == fingerprint(request)
             and [i["source_id"] for i in request["items"]] == list(progress["items"]), "Inconsistent batch records.")
     charges = [kind for result in progress["items"].values() for kind in result["reservations"]]
     usage = {k: charges.count(k) for k in ("coding", "independent", "quality", "gets")}
@@ -280,7 +284,7 @@ def coordinate(root, parent, args, foreground):
             if args.resume:
                 lease = stack.enter_context((folder / "lease").open("rb"))
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                request, progress = load(folder, args)
+                request, progress = load(folder, args.track)
                 items = eligible_resume(root, args, request, progress, state, approvals)
                 (folder / "cancel").unlink(missing_ok=True)
             else:
@@ -295,7 +299,7 @@ def coordinate(root, parent, args, foreground):
                 folder.mkdir(mode=0o700, parents=True)
                 lease = stack.enter_context((folder / "lease").open("xb"))
                 fcntl.flock(lease, fcntl.LOCK_EX)
-                request = dict(plan, batch_id=folder.name)
+                request = dict(plan, batch_id=folder.name, background=not foreground)
                 progress = dict(request=fingerprint(request), used=dict.fromkeys(request["limits"], 0),
                                 items={}, started=worker.now())
                 for item in items:
@@ -355,9 +359,13 @@ def main(*, foreground=False):
     try:
         root = Path(os.environ.get("JOB_AGENT_ROOT", maintenance.REPO_ROOT)).resolve()
         parent = maintenance.validate_paths(root, args.track)
+        if args.results:
+            from integration_results import inspect_results
+            print(json.dumps(inspect_results(root, args.track, args.results)))
+            return 0
         if args.status or args.cancel:
             folder = batch_folder(parent, args.status or args.cancel)
-            request, progress = load(folder, args)
+            request, progress = load(folder, args.track)
             if args.cancel and progress["status"] == "running" and live(folder):
                 (folder / "cancel").touch()
             print(json.dumps(describe(root, folder, request, progress)))

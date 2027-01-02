@@ -774,6 +774,37 @@ exposes interrupted work. Explicit resume can reclaim only untouched items.
 See [controls, consent and recovery](source-health.md#background-site-checks).
 Historical dated evaluations and job-index entries cannot authorize actions.
 
+### Background results in chat and digests
+
+The launcher marks new requests as background or foreground. The worker
+binds its validated summary to the batch and frozen item in progress.
+`integration_results.py` checks these links, dates, source scope, installed
+provider and attempt claims. It reads size-limited requests and summaries
+without opening archived listing bodies or patch contents. Chat can compare
+the latest check to today's full snapshot. This only identifies proposals
+for review. The maintenance actions still enforce every approval and evidence
+check. Older unmarked batches remain available through private status.
+
+Only `run_scheduled_jobs.sh` marks a scheduled track. After a successful
+prepared review commit, `run_track.sh` supplies the review ID and requested
+channels to the renderers. `integration_delivery.py` selects completed
+background batches at the start of the canonical Markdown render. It
+collapses repeated sites by item time and keeps dated facts separate from
+the structured digest and the source health ledger. The health presentation
+limits named examples to matching healthy sites without incidents or
+changes. No reporting step starts work or establishes recovery.
+
+The private `artifacts/maintenance/T/reporting.json` records batch coverage,
+compact outcome codes and channel receipts under a sidecar lock. Markdown
+replacement precedes recording coverage. Rerenders preserve the daily
+section. Logseq copies the page under a journal lock. Each scheduled
+delivery uses a snapshot bound to that run, date and normalized digest.
+Senders claim pending batches for their original channel before dispatch,
+release known failures for normal scheduled retry and confirm success
+after the whole send. Partial or ambiguous sends retain an uncertain
+claim. There is no separate retry task or exactly-once transport guarantee.
+See [reading results](source-health.md#background-site-checks).
+
 ### Interactive maintenance
 
 The [curation skill](../.agents/skills/existing-source-curation/SKILL.md#interactive-maintenance)
