@@ -98,3 +98,23 @@ def test_vacancy_detail_only_term_remains_visible_without_assuming_retrieval_sco
     job = dict(url=vacancy, title="Platform Lead", matched_terms=["engineer"], description=duty)
     assert not compare(inventory, {"candidates": [job]}, enriched=True)["omissions"]
     assert not compare(inventory, {"candidates": [dict(job, description="")]})["omissions"]
+
+
+@pytest.mark.parametrize("separator", ["\n", "   ", "<br>"])
+@pytest.mark.parametrize("from_listing", [True, False])
+def test_wrapped_duty_keeps_its_match_and_provenance(separator, from_listing):
+    duty = f"Responsibilities: Maintain security{separator}controls."
+    vacancy = BOARD + "/jobs/1"
+    item = {"title": "Analyst", "url": vacancy, "duties": duty if from_listing else ""}
+    inputs = dict(INPUTS, terms=["security controls"])
+    fields = dict(FIELDS, role=duty, search=[["duties"]] if from_listing else [])
+    report = {"collection": [], "rows": {"0": fields}, "next": None}
+    expected = observations({"url": BOARD, "json": [item]}, report, inputs, {vacancy: duty})
+    posting, = expected["jobs"]
+    assert posting["terms"] == ["security controls"] and posting["role"] == duty
+    inventory = {"jobs": {vacancy: dict(posting, response="sample")}, "unread": []}
+    job = dict(title="Analyst", url=vacancy, matched_terms=["security controls"], description="Apply now")
+    assert bool(compare(inventory, {"candidates": [job]})["omissions"]) == from_listing
+    assert compare(inventory, {"candidates": [job]}, enriched=True)["omissions"]
+    job["description"] = "Responsibilities: Maintain security controls."
+    assert not compare(inventory, {"candidates": [job]}, enriched=True)["omissions"]

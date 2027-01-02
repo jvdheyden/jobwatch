@@ -106,6 +106,10 @@ def _link(page, path):
     return urljoin(page["url"], link)
 
 
+def _visible(*values):
+    return helpers.normalize_whitespace(" ".join(description_text(v) for v in values))
+
+
 def observations(page, report, inputs, context):
     """Resolve citations within each entry of the reviewer-identified collection."""
     require(isinstance(report, dict) and report.keys() == {"collection", "rows", "next"}, "Incomplete page review.")
@@ -134,22 +138,26 @@ def observations(page, report, inputs, context):
         require(type(identifier) in (str, int), "Invalid posting ID.")
         texts = [title, url] if html else [title]
         texts.extend(_text(entry, path) for path in fields["search"])
-        searchable = helpers.normalize_whitespace(" ".join(description_text(t) for t in texts))
-        terms = helpers.match_terms(searchable, inputs["terms"])
-        role = fields["role"]
-        require(isinstance(role, str) and (not role or (
-            len(role) <= 500 and description_status(role) == "usable" and
-            (role in searchable or role in description_text(context.get(url, "")))
-        )), "Unsubstantiated role evidence.")
+        # Resolve all citations to the same visible text before checking
+        # provenance or matching phrases split across lines and HTML blocks.
+        searchable = _visible(*texts)
+        quote = fields["role"]
+        require(isinstance(quote, str) and len(quote) <= 500, "Invalid role excerpt.")
+        role = _visible(quote)
+        listed_role = bool(role and role in searchable)
+        require(not quote or (description_status(role) == "usable" and
+                (listed_role or role in _visible(context.get(url, "")))), "Unsubstantiated role evidence.")
+
         # A reviewed vacancy may be the only evidence for a term. Which
         # detail fields a provider is expected to search varies by source.
+        terms = helpers.match_terms(searchable, inputs["terms"])
         detail_only = not terms
-        if role:
+        if role and not listed_role:
             terms = sorted(set(terms).union(helpers.match_terms(role, inputs["terms"])))
         if terms:
             require(is_allowed_candidate_domain(inputs["source"]["url"], url), "Unconfirmed posting domain.")
             jobs.append(dict(url=identity_url(url), title=title, posting_id=str(identifier),
-                             terms=terms, role=role, listed_role=bool(role and role in searchable),
+                             terms=terms, role=quote, listed_role=listed_role,
                              detail_only=detail_only, entry=key))
     return {"jobs": jobs, "next": _link(page, report["next"]) if report["next"] is not None else None}
 
