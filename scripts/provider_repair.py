@@ -94,14 +94,37 @@ class _ListingLinks(LinkCollector):
         super().handle_starttag(tag, attrs)
 
 
+_TITLE_KEYS = {"title", "jobtitle", "positiontitle", "postingtitle"}
+_URL_KEYS = ("url", "absoluteurl", "hostedurl", "path", "joburl", "applyurl", "positionurl")
+_NEXT_KEYS = {"next", "nexturl", "nextpage", "nextpageurl", "nextlink", "@odata.nextlink"}
+
+
+def _key(name):
+    return name.lower().replace("_", "").replace("-", "")
+
+
 def _objects(data):
     if isinstance(data, dict):
         yield data
-        data = data.values()
+        # A navigation object can itself have a URL, but it is not a job.
+        data = (value for key, value in data.items() if _key(key) not in _NEXT_KEYS)
     elif not isinstance(data, list):
         return
     for value in data:
         yield from _objects(value)
+
+
+def _record_text(data):
+    """Conservative possible matches, independent of which fields the adapter kept."""
+    if isinstance(data, str):
+        yield description_text(data)
+    elif isinstance(data, list):
+        for value in data:
+            yield from _record_text(value)
+    elif isinstance(data, dict):
+        for key, value in data.items():
+            if _key(key) not in _NEXT_KEYS:
+                yield from _record_text(value)
 
 
 def _page(call):
@@ -119,13 +142,15 @@ def _page(call):
 
     records, continuations = [], []
     for item in _objects(data):
-        for key in ("url", "absolute_url", "hostedUrl", "path", "jobUrl", "applyUrl", "positionUrl"):
-            if isinstance(item.get(key), str) and item[key]:
-                records.append((identity_url(urljoin(base, item[key])), item))
-                break
+        fields = {_key(k): v for k, v in item.items() if isinstance(v, str) and v.strip()}
+        link = next((fields[k] for k in _URL_KEYS if k in fields), None)
+        if link:
+            records.append((identity_url(urljoin(base, link)), item))
+        elif _TITLE_KEYS.intersection(fields) or ("id" in item and {"name", "text"}.intersection(fields)):
+            # An absent or renamed URL cannot remove a possible positive from verification.
+            records.append(("", item))
         for key, value in item.items():
-            name = key.lower().replace("_", "").replace("-", "")
-            if name in {"next", "nexturl", "nextpage", "nextpageurl", "nextlink", "@odata.nextlink"}:
+            if _key(key) in _NEXT_KEYS:
                 if isinstance(value, dict):
                     value = value.get("href") or value.get("url")
                 if isinstance(value, str) and value.strip():
@@ -159,7 +184,7 @@ def _listing_title(record):
     # Corroboration is deliberately narrower than what a provider may parse.
     # An arbitrary string (department, category, etc.) is not evidence of a title.
     titles = {_normalize(value) for key, value in record.items()
-              if key.lower().replace("_", "") in {"title", "jobtitle", "positiontitle", "postingtitle"}
+              if _key(key) in _TITLE_KEYS
               and isinstance(value, str) and value.strip()}
     if not titles:
         titles = {_normalize(record[k]) for k in ("name", "text")
@@ -382,12 +407,9 @@ def _verify_pages(calls, sample, inputs, targets):
 
     for url, record in records:
         title = _listing_title(record)
-        role = [description_text(value) for key, value in record.items()
-                if key.lower().replace("_", "") in {"description", "jobdescription", "descriptionhtml", "descriptionplain"}
-                and isinstance(value, str)]
-        if not match_terms(" ".join([title, *role]), inputs["terms"]):
+        if not match_terms(" ".join(_record_text(record)), inputs["terms"]):
             continue
-        require(title, "Unclear title for a matching listing.")
+        require(url and title, "Cannot establish the identity of a potentially matching listing.")
         job = jobs.get(url)
         require(job and not job.get("identity_ambiguous") and _normalize(job["title"]) == title
                 and _same_ids(record.get("id"), record.get("posting_id"), job.get("posting_id")),

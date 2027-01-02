@@ -59,7 +59,8 @@ if behavior == "schema":
 if behavior in {"page", "swallow", "half"}:
     paging = """
     while payload.get("next"):
-        payload = http.fetch_json(payload["next"], timeout_seconds)
+        next_page = payload["next"]
+        payload = http.fetch_json(next_page["url"] if isinstance(next_page, dict) else next_page, timeout_seconds)
         postings.extend(payload["data"])
 """
     if behavior == "half":
@@ -613,7 +614,13 @@ def test_repair_must_enumerate_the_next_page_and_report_interruptions(board, kin
     if kind == "nested":
         links = {"pagination": links}
     board.responses["/postings.json"] = (200, json.dumps({"data": board.jobs[:first], **links}), {})
-    board.responses["/page-two"] = (200, json.dumps({"data": board.jobs[first:]}), {})
+    if kind == "page":
+        board.responses["/page-two"] = (200, json.dumps({
+            "data": board.jobs[1:2], "next": {"url": board.url + "/page-three"},
+        }), {})
+        board.responses["/page-three"] = (200, json.dumps({"data": board.jobs[2:]}), {})
+    else:
+        board.responses["/page-two"] = (200, json.dumps({"data": board.jobs[first:]}), {})
     check = board.run("check")
     assert "/page-two" not in board.requests
     result = board.run("repair-provider", *authorize(check), code=int(kind != "page"))
@@ -627,6 +634,7 @@ def test_repair_must_enumerate_the_next_page_and_report_interruptions(board, kin
     if kind != "page":
         assert "activation_approval" not in result and result["status"] == "inconclusive"
     else:
+        assert "/page-three" in board.requests
         assert attempt["verification"]["enumerated"] == 3
         assert attempt["regression_after"]["discovery"][board.url + "/jobs/2"] is True
         board.run("activate-provider", *activate(result))
@@ -706,23 +714,37 @@ def test_later_check_invalidates_even_a_verified_patch(board):
     assert board.provider.read_bytes() == board.original
 
 
-@pytest.mark.parametrize("truncate", [False, True])
-def test_acquired_changed_schema_with_independent_job_can_be_repaired(board, truncate):
+@pytest.mark.parametrize("mapping", ["complete", "truncate", "discard_sections", "missing_url", "apply_url"])
+def test_acquired_changed_schema_with_independent_job_can_be_repaired(board, mapping):
     behavior(board, "schema")
-    if truncate:
-        board.coder.write_text(board.coder.read_text().replace(
-            '{"data": payload["results"]}', '{"data": payload["results"][:2]}'))
+    projections = {
+        "complete": 'payload["results"]',
+        "truncate": 'payload["results"][:2]',
+        "discard_sections": '[{k: row.get(k) for k in ("title", "url", "description")} for row in payload["results"]]',
+        "missing_url": '[row for row in payload["results"] if row.get("url")]',
+        "apply_url": '[dict(row, url=row.get("url") or row["apply_url"]) for row in payload["results"]]',
+    }
+    board.coder.write_text(board.coder.read_text().replace('payload["results"]', projections[mapping]))
     board.jobs[0]["description"] = DETAIL
     board.jobs[1]["title"] = "Privacy Engineer"
     board.on_request = lambda path: None
-    board.jobs.append({"title": "Team Lead", "url": board.url + "/jobs/4",
-                       "description": "Responsibilities: Lead a team of engineers."})
+    lead = {"title": "Team Lead", "url": board.url + "/jobs/4", "id": "4", "description": DETAIL,
+            "key_responsibilities": "Lead a team of engineers."}
+    if mapping == "missing_url":
+        del lead["url"]
+    elif mapping == "apply_url":
+        lead["apply_url"] = lead.pop("url")
+    board.jobs.append(lead)
     board.responses["/postings.json"] = (200, json.dumps({"results": board.jobs}), {})
     check = board.run("check")
     assert check["execution"] == "failed" and check["matched"] == 0
-    result = board.run("repair-provider", *authorize(check), code=int(truncate))
-    assert result["attempts"][0]["verification"]["matched"] == (2 if truncate else 4)
-    assert ("activation_approval" in result) == (not truncate)
+    success = mapping in {"complete", "apply_url"}
+    result = board.run("repair-provider", *authorize(check), code=int(not success))
+    verified = result["attempts"][0]["verification"]
+    assert verified["matched"] == {"truncate": 2, "discard_sections": 3, "missing_url": 3}.get(mapping, 4)
+    if mapping == "discard_sections":
+        assert verified["enumerated"] == 4
+    assert ("activation_approval" in result) == success
     assert board.provider.read_bytes() == board.original
 
 @pytest.mark.parametrize("kind", ["empty_terms", "extra_terms"])

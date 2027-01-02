@@ -932,8 +932,11 @@ tests run separately from trusted contracts and discovery.
    recognizes HTML `rel="next"` links and URL pointers in JSON, including
    nested pagination metadata. For both fresh and frozen responses, check
    the raw results against independently identifiable matches on every
-   listing page, even when the original parser emitted nothing. An unrelated
-   field cannot establish a vacancy title. Description and listing outcomes
+   listing page, even when the original parser emitted nothing. Search the
+   full captured record for possible term matches, including nested role
+   sections. A possible match without a reliable URL or title is inconclusive.
+   This conservative check can also flag a match in unrelated metadata.
+   An unrelated field cannot establish a vacancy title. Description and listing outcomes
    remain separate.
 
 The private repair summary records per-attempt evidence, the original
