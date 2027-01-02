@@ -41,7 +41,7 @@ for ref, page in data["pages"].items():
         continuation = None
         for i, link in enumerate(page["links"]):
             if link["text"] == "Next page":
-                continuation = link["href"]
+                continuation = ["links", i, "href"]
                 rows[str(i)] = None
             else:
                 rows[str(i)] = dict(title=["text"], url=["href"], id=None, search=[], role="")
@@ -49,9 +49,11 @@ for ref, page in data["pages"].items():
         body = page["json"]
         key = "data" if "data" in body else "results"
         collection = [key]
-        continuation = body.get("pagination", body).get("next")
-        if isinstance(continuation, dict):
-            continuation = continuation["url"]
+        continuation = None
+        if "pagination" in body:
+            continuation = ["pagination", "next"]
+        elif body.get("next"):
+            continuation = ["next", "url"] if isinstance(body["next"], dict) else ["next"]
         items = body[key]
         for i, row in (items.items() if isinstance(items, dict) else enumerate(items)):
             prefix = ["node"] if "node" in row else []
@@ -917,7 +919,9 @@ def review_behavior(board, code):
     "not-json", '{"outcome":"pass","confidence":1}', '{"pages":{}}',
     '{"pages":{},"pages":{}}', '{"uncertainty":"more pages may exist"}',
     '{"fetch":[{"page":"0","link":"/not-cited"}]}',
-    '{"fetch":[{"page":"0","link":"https://other.invalid/private"}]}',
+    '{"fetch":[{"page":"0","link":"title"}]}',
+    '{"fetch":[{"page":"0","link":["data",0,"title"]}]}',
+    '{"fetch":[{"page":"0","link":["data",0,"related"]}]}',
 ])
 def test_unsubstantiated_investigation_stops_before_coding(board, reply):
     board.jobs[0]["related"] = "https://other.invalid/private"
@@ -927,7 +931,8 @@ def test_unsubstantiated_investigation_stops_before_coding(board, reply):
     result = board.run("repair-provider", *authorize(check), code=1)
     assert result["outcome"] == "inconclusive" and result["attempts"] == []
     assert not board.calls.exists() and "activation_approval" not in result
-    assert "/not-cited" not in board.requests
+    assert result["investigation"]["requests"] == 0
+    assert "/not-cited" not in board.requests and "/title" not in board.requests
     assert result["investigation"]["calls"] == 1
     assert board.run("history")["attempts"][0]["investigation"] == result["investigation"]
 
@@ -949,7 +954,7 @@ def test_required_review_cannot_fall_back_to_an_unrestricted_agent(board, failur
         if failure == "denied":
             board.responses["/evidence/0"] = 429, "", {"Retry-After": "120"}
         entries = "range(7)" if failure == "requests" else "[len(data['context'])]"
-        review_behavior(board, 'print(json.dumps({"fetch":[{"page":"0","link":"/evidence/"+str(i)} for i in '
+        review_behavior(board, 'print(json.dumps({"fetch":[{"page":"0","link":["data",0,"links",i]} for i in '
                         + entries + ']}))')
     result = board.run("repair-provider", *authorize(board.run("check")), code=1)
     assert result["outcome"] == "inconclusive" and "activation_approval" not in result
@@ -967,7 +972,7 @@ def test_reviewer_can_request_and_cite_a_vacancy_without_seeing_the_candidate(bo
     review_behavior(board, '''
 url = data["board"].replace("/openings", "/jobs/1")
 if not data["context"]:
-    print(json.dumps({"fetch":[{"page":"0","link":url}]}))
+    print(json.dumps({"fetch":[{"page":"0","link":["data",0,"url"]}]}))
 else:
     assert "Build software" in data["context"][url]
     reports["0"]["rows"]["0"]["role"] = "Responsibilities: Build software to help protect customer data."
@@ -1024,3 +1029,41 @@ else:
     assert result["outcome"] == "inconclusive" and "activation_approval" not in result
     assert result["investigation"]["calls"] == 2 and len(result["attempts"]) == 1
     assert result["attempts"][0]["verification"]["execution"] == "complete"
+
+
+@pytest.mark.parametrize("discard", [True, False])
+def test_listing_duty_must_survive_frozen_replay_even_when_live_schema_changed(board, discard):
+    board.jobs[0]["description"] = DETAIL
+    board.jobs[1]["title"] = "Privacy Engineer"
+    board.jobs[2]["key_responsibilities"] = board.jobs[2].pop("description")
+    board.responses["/jobs/3"] = (200, "Apply now", {})
+    behavior(board, "schema")
+    if discard:
+        board.coder.write_text(board.coder.read_text().replace(
+            'payload["results"]', '[{k: row.get(k) for k in ("title", "url", "description")} for row in payload["results"]]'
+        ))
+
+    def serve(path):
+        row = board.jobs[2]
+        if board.calls.exists() and "key_responsibilities" in row:
+            row["description"] = row.pop("key_responsibilities")
+        board.responses["/postings.json"] = 200, json.dumps({"results": board.jobs}), {}
+
+    board.on_request = serve
+    review_behavior(board, '''
+for ref,page in data["pages"].items():
+    row = page["json"]["results"][2]
+    field = "description" if "description" in row else "key_responsibilities"
+    reports[ref]["rows"]["2"].update(search=[[field]], role=row[field])
+print(json.dumps({"pages":reports}))
+''')
+    result = board.run("repair-provider", *authorize(board.run("check")), code=int(discard))
+    first = result["attempts"][0]
+    assert not first["comparison"]["live"]["omissions"]
+    assert not first["comparison"]["raw"]["omissions"]
+    if discard:
+        missing, = first["comparison"]["replay"]["omissions"]
+        assert missing["url"] == board.url + "/jobs/3" and missing["role"] == DETAIL
+        assert first["outcome"] == "fail" and "activation_approval" not in result
+    else:
+        assert result["outcome"] == "pass" and result["patch_state"] == "staged"

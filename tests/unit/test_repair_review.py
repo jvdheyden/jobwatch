@@ -74,3 +74,27 @@ def test_match_evidence_is_resolved_inside_the_identified_entry(value):
     page = {"url": BOARD, "json": [row]}
     posting, = observations(page, report, INPUTS, {})["jobs"]
     assert posting["terms"] == ["product manager"] and posting["title"] == "Team Lead"
+
+
+@pytest.mark.parametrize("citation", [["html"], ["links", 0, "text"], "/admin"])
+def test_html_attributes_and_labels_cannot_authorize_reads(citation):
+    page = {"url": BOARD, "html": '<a href="/1" title="/admin">/admin</a>',
+            "links": [{"href": "/1", "text": "/admin"}]}
+    report = {"collection": ["links"], "rows": {"0": None}, "next": citation}
+    with pytest.raises(ValueError):
+        observations(page, report, INPUTS, {})
+
+
+def test_vacancy_detail_only_term_remains_visible_without_assuming_retrieval_scope():
+    vacancy = BOARD + "/jobs/1"
+    duty = "Responsibilities: Lead a team of engineers to improve privacy."
+    page = {"url": BOARD, "json": [dict(POSTING, title="Platform Lead")]}
+    report = {"collection": [], "rows": {"0": dict(FIELDS, role=duty)}, "next": None}
+    posting, = observations(page, report, INPUTS, {vacancy: duty})["jobs"]
+    assert posting["url"] == vacancy and posting["terms"] == ["engineer"]
+    inventory = {"jobs": {vacancy: posting}, "unread": []}
+    with pytest.raises(ValueError, match="detail match"):
+        compare(inventory, {"candidates": []}, enriched=True)
+    job = dict(url=vacancy, title="Platform Lead", matched_terms=["engineer"], description=duty)
+    assert not compare(inventory, {"candidates": [job]}, enriched=True)["omissions"]
+    assert not compare(inventory, {"candidates": [dict(job, description="")]})["omissions"]

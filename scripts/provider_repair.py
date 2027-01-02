@@ -292,6 +292,9 @@ def retain_inventory(previous, current):
         job = current["jobs"].get(url)
         require(job and _normalize(prior["title"]) == _normalize(job["title"]),
                 "Previously confirmed listing identity changed: " + url)
+        require(not prior["role"] or (_includes_role(job["role"], _normalize(prior["role"]))
+                and (not prior["listed_role"] or job["listed_role"])),
+                "Previously confirmed role evidence changed: " + url)
 
 
 def compare(inventory, sample, *, enriched=False):
@@ -303,13 +306,17 @@ def compare(inventory, sample, *, enriched=False):
     for url, posting in expected.items():
         job = observed.get(url)
         if not job:
+            require(not posting["detail_only"], "Uncertain coverage for a vacancy detail match: " + url)
             omissions.append({"url": url, "title": posting["title"], "response": posting["response"]})
             continue
         require(not job.get("identity_ambiguous") and _normalize(job["title"]) == _normalize(posting["title"])
                 and _same_ids(job.get("posting_id"), posting["posting_id"])
                 and set(job["matched_terms"]).intersection(posting["terms"]),
                 "Conflicting listing identity or search evidence for " + url)
-        if enriched and posting["role"] and not _includes_role(job.get("description"), _normalize(posting["role"])):
+        # A duty cited from the listing must survive raw replay too. Text seen
+        # only on a separate vacancy page may be supplied by common enrichment.
+        if (posting["role"] and (posting["listed_role"] or enriched)
+                and not _includes_role(job.get("description"), _normalize(posting["role"]))):
             omissions.append({"url": url, "role": posting["role"], "response": posting["response"]})
     return {"observed": {url: [j["title"], j.get("posting_id")] for url, j in observed.items()},
             "omissions": omissions, "unread": inventory["unread"]}

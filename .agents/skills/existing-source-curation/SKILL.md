@@ -184,7 +184,8 @@ the same provider. Check the saved patch against the agent's description.
 Use `outcome` (pass, fail or inconclusive), the investigation record and
 sample comparisons. Report uncertainty or unavailable review explicitly.
 A pass covers the investigated sample only. A staged patch is private and
-inactive. On failure or inconclusive evidence, leave the site enabled and offer to investigate further, wait or snooze if requested.
+inactive. On failure or inconclusive evidence, leave the site enabled and
+offer to investigate further, wait or snooze if requested.
 
 “Apply the verified fix” authorizes only the specific staged change just
 reviewed. Use its repair run ID and `activation_approval`, keeping the same

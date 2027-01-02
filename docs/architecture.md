@@ -949,7 +949,8 @@ and stops if system policy could prevent enforcement. These restrictions
 depend on the trusted local CLI. No fallback to a more permissive command.
 
 The reviewer can request the official board or cited same-origin links,
-including API, vacancy and pagination URLs. Jobwatch owns these GETs through
+including API, vacancy and pagination URLs. A citation points to an explicit
+URL value in JSON or the href of an indexed anchor. Jobwatch owns GETs through
 the shared request policy and origin store. Redirects, denied reads and
 oversized evidence stop investigation. Earlier responses, including public
 API results, are reused without resending request headers or POST bodies.
@@ -962,7 +963,12 @@ Jobwatch resolves those references within each entry, requires an accounting
 of every index or key, computes matches on cited fields and checks actual
 continuation reads. An independent GET never substitutes for provider traffic.
 It compares the resulting expected identities against fresh raw, enriched
-and frozen results. Changed responses require fresh observations. A model
+and frozen results. A duty cited in a listing must survive raw replay. Text
+available only on a separate vacancy page can arrive through enrichment.
+When a validated duty is the sole term match and the provider missed that
+vacancy, the applicability of detail matching is uncertain. Stop without
+asking the coding agent to expand retrieval scope.
+Changed responses require fresh observations. A model
 can still overlook a collection, field or continuation. The conclusion
 applies only to this sample.
 
