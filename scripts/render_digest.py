@@ -35,7 +35,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = build_parser().parse_args()
     input_path = Path(args.input_path) if args.input_path else digest_artifact_path(args.track, args.date)
-    output_path = Path(args.output_path) if args.output_path else ROOT / "tracks" / args.track / "digests" / f"{args.date}.md"
+    daily = ROOT / "tracks" / args.track / "digests" / f"{args.date}.md"
+    output_path = Path(args.output_path) if args.output_path else daily
     latest_output_path = Path(args.latest_output_path) if args.latest_output_path else digest_latest_artifact_path(args.track)
 
     try:
@@ -50,10 +51,11 @@ def main() -> int:
     notices = digest_notices(ROOT, args.track, args.date, run_id, payload)
     body = render_digest_markdown(payload) + markdown_section(notices)
     shutil.copyfile(input_path, latest_output_path)
-    if args.input_path or args.output_path or args.latest_output_path:
+    if output_path.resolve() != daily.resolve():
         output_path.write_text(body)
     else:
-        publish_markdown(ROOT, args.track, args.date, payload, output_path, body)
+        custom = args.input_path or args.output_path or args.latest_output_path
+        publish_markdown(ROOT, args.track, args.date, payload, output_path, body, allow_new=not custom)
     return 0
 
 

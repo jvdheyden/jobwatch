@@ -125,6 +125,26 @@ def test_invalid_context_no_backlog_and_skipped_requested_channel(scheduled, mon
     assert path.read_text() == "PRIVATE malformed state"
 
 
+def test_explicit_rerender_preserves_daily_results_without_collecting_more(scheduled):
+    site = scheduled
+    queue(site, "good", "later")
+    wait(site, cli(site, "--source", "good")["batch_id"])
+    assert TITLE in render(site)
+    wait(site, cli(site, "--source", "later")["batch_id"])
+    source = site.root / "artifacts/digests/example" / f"{TODAY}.json"
+    write_json_atomic(source, digest())
+    canonical = site.folder / "digests" / f"{TODAY}.md"
+    preview = site.root / "preview.md"
+    command = [sys.executable, str(site.installation / "scripts/render_digest.py"),
+               "--track", "example", "--date", TODAY]
+    for args in (["--input", str(source)], ["--output", str(canonical)], ["--latest-output", str(site.root / "copy.json")]):
+        subprocess.run([*command, *args], check=True)
+        assert "1 passed basic checks" in canonical.read_text()
+    subprocess.run([*command, "--output", str(preview)], check=True)
+    assert TITLE not in preview.read_text()
+    assert "2 passed basic checks" in render(site)
+
+
 def test_rejection_selective_retry_and_ambiguous_multipart(scheduled, monkeypatch):
     site = scheduled
     queue(site, "good")

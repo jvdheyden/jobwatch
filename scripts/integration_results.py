@@ -108,12 +108,14 @@ def _attempts(parent):
 
 
 def _check_outcome(summary):
-    if summary["status"] != "checked" or summary["execution"] == "failed":
+    if summary["status"] != "checked":
         return "failed"
     if summary.get("approval"):
         return "settings"
     if summary.get("provider_approval"):
         return "repair"
+    if summary["execution"] == "failed":
+        return "failed"
     if summary["evaluation_status"] == "pass" and summary["execution"] == "complete":
         if summary["quality_level"] == "independently_verified" and summary["evaluation_verification"] == "independently_verified":
             return "verified"
@@ -254,10 +256,14 @@ def inspect_results(root, track, selection):
         records = records[:1]
     groups = results(root, parent, records, chat=True)
     _, request, progress, status = records[0]
-    items = newest(groups.values())
     if selection == "decisions":
-        items = [row for row in items if row.get("decision") in {"review", "expired", "changed"}]
+        # Eligibility follows the latest check and its claim. A later batch
+        # that never started the action cannot consume an earlier proposal.
+        items = [row for group in groups.values() for row in group.values()
+                 if row.get("decision") in {"review", "expired", "changed"}]
         status = "decisions"
+    else:
+        items = newest(groups.values())
     for row in items:
         for key in ("time", "subscription", "configuration"):
             row.pop(key, None)

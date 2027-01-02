@@ -110,7 +110,7 @@ def _replace(path, body):
         staged.replace(path)
 
 
-def publish_markdown(root, track, day, digest, output, body):
+def publish_markdown(root, track, day, digest, output, body, *, allow_new=True):
     """A daily document survives same-day rerenders. Only scheduled commits add results."""
     written = False
     try:
@@ -119,7 +119,7 @@ def publish_markdown(root, track, day, digest, output, body):
         if (path.parent / "batches").is_dir() or path.exists():
             with file_lock(path):
                 state = _load(path)
-                scheduled = re.fullmatch(r"[a-f0-9]{32}", run)
+                scheduled = allow_new and re.fullmatch(r"[a-f0-9]{32}", run)
                 if scheduled:
                     _prepare(root, path, day, digest, state, run)
                 groups = [entry["rows"] for entry in state["batches"].values() if entry["day"] == day]

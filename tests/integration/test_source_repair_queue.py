@@ -10,7 +10,7 @@ import time
 import pytest
 
 from source_config import write_json_atomic
-from test_source_maintenance import LISTING, TODAY, read, site
+from test_source_maintenance import DETAIL, LISTING, TODAY, read, site
 from test_provider_repair import activate, board
 
 
@@ -242,6 +242,20 @@ def test_interrupted_quality_work_never_replays_and_resume_requires_authority(si
     assert site.requests.count("/slow") == 1 and "/third" not in site.requests
 
 
+def test_failed_listing_search_can_still_have_a_reviewable_repair(board):
+    board.jobs[0]["description"] = DETAIL
+    board.jobs[1]["title"] = "Privacy Engineer"
+    board.on_request = lambda path: None
+    board.responses["/postings.json"] = (200, json.dumps({"title": "Openings", "results": board.jobs}), {})
+    checked, = wait(board, cli(board, "--source", "board")["batch_id"])["items"]
+    check = read(board.runs / checked["run_id"] / "summary.json")
+    assert check["execution"] == "failed"
+    assert cli(board, "--repair-provider", "board", check["run_id"], check["provider_approval"], "--dry-run")["items"]
+    item, = cli(board, "--results", "decisions")["items"]
+    assert item["execution"] == "failed" and item["outcome"] == "repair" and item["decision"] == "review"
+    assert not board.calls.exists() and not board.review_calls.exists()
+
+
 @pytest.mark.parametrize("cap", [0, 1, 6])
 def test_background_repair_is_bounded_and_only_separate_activation_installs(board, cap):
     check_batch = cli(board, "--source", "board")
@@ -257,6 +271,9 @@ def test_background_repair_is_bounded_and_only_separate_activation_installs(boar
     assert board.provider.read_bytes() == board.original
     if cap < 6:
         assert not board.calls.exists() and not item.get("provider_matches_now")
+        # A zero cap prevented even starting the action. Only a started
+        # attempt spends the check, including a failed investigation.
+        assert cli(board, "--results", "decisions")["counts"] == ({} if cap else {"repair": 1})
         assert item["status"] in {"budget_exhausted", "failed"}
         if cap:
             assert item["outcome"] == "inconclusive" and result["used"]["independent"] == 1
