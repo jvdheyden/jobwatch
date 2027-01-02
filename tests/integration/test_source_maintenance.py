@@ -29,6 +29,7 @@ def read(path):
 class Site:
     def __init__(self, root, url):
         self.root = root
+        self.installation = REPO
         self.url = url
         self.folder = root / "tracks/example"
         self.folder.mkdir(parents=True)
@@ -80,7 +81,7 @@ class Site:
                 and not ({"maintenance", "discovery-state"} & set(p.relative_to(self.root).parts))}
 
     def command(self, action, *options, check=None, target="board"):
-        args = [sys.executable, str(REPO / "scripts/source_integration.py"), "--maintenance", action,
+        args = [sys.executable, str(self.installation / "scripts/source_integration.py"), "--maintenance", action,
                 "--track", "example", "--source-id", target, "--today", TODAY, *options]
         if check:
             args.extend(["--from-check", check["run_id"], "--approve", check["approval"]])
@@ -88,7 +89,7 @@ class Site:
 
     def run(self, action, *options, check=None, target="board", code=0):
         result = subprocess.run(self.command(action, *options, check=check, target=target), text=True,
-                                capture_output=True, timeout=30)
+                                capture_output=True, timeout=120 if action == "repair-provider" else 30)
         assert result.returncode == code, (result.stderr, result.stdout)
         return json.loads(result.stdout) if result.stdout else {}
 
@@ -101,7 +102,7 @@ class Site:
             "schema_version": 1, "track": "example", "mode": "discover", "today": stamp,
             "generated_at": f"{stamp}T12:00:00Z", "sources": [{
                 "source": "Sample Jobs", "source_id": "board", "source_url": self.url + "/openings",
-                "discovery_mode": "html", "status": status, "due_today": True, "cadence_group": "every_month",
+                "discovery_mode": self.source["discovery_mode"], "status": status, "due_today": True, "cadence_group": "every_month",
                 "enumerated_jobs": 0, "matched_jobs": 0, "candidates": [],
             }], "source_health": {"run_id": run_id, "sources": {
                 "board": {"duration_ms": 8, "config_fingerprint": identity["config_fingerprint"]},
@@ -668,3 +669,32 @@ def test_incomplete_run_initialization_never_masks_future_checks(site, monkeypat
     assert site.run("history")["attempts"] == []
     check = site.run("check")
     assert site.run("history")["attempts"][0]["run_id"] == check["run_id"]
+
+
+@pytest.mark.parametrize("mode", ["workday_api", "eightfold_api", "infineon_api"])
+def test_check_runs_decorated_adapters(site, mode, monkeypatch, tmp_path):
+    source = read(REPO / f"tests/fixtures/sources/{mode}/contract.json")["source"]
+    config = read(site.config)
+    config["sources"][0].update(url=source["url"], discovery_mode=mode)
+    write_json_atomic(site.config, config)
+    # These providers derive external endpoints from their required tenant host.
+    # Replace the physical reads below pacing, keeping the registered functions.
+    guard = (REPO / "tests/offline/sitecustomize.py").read_text()
+    (tmp_path / "sitecustomize.py").write_text(guard + """
+from email.message import Message
+from io import BytesIO
+from urllib.request import OpenerDirector
+
+def respond(self, request, *args, **kwargs):
+    response = BytesIO(b'{"data":{"positions":[],"count":0},"total":0,"jobPostings":[]}')
+    response.headers = Message()
+    return response
+
+OpenerDirector.open = respond
+""")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    result = site.run("check")
+    assert result["status"] == "checked" and result["execution"] == "complete"
+    modes = read(site.runs / result["run_id"] / "provider.json")["registrations"]
+    assert set(modes) == ({"workday_api"} if mode == "workday_api" else {"eightfold_api", "infineon_api"})
+    assert not (site.root / "agents").exists()

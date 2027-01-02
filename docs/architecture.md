@@ -806,8 +806,8 @@ canaries even when confirmed earlier that day. Both the final vacancy URL
 and structured posting URL must match the original normalized identity.
 Verification needs a single matching JobPosting with role detail. A closure
 notice can contradict retained structured data. Role text alone leaves
-availability unconfirmed. Only an explicitly requested
-check can use a model reviewer. The coordinator stops the worker process group
+availability unconfirmed. Ordinary checks use a sample reviewer only
+on explicit request. Provider repair has its own authorized review budget. The coordinator stops the worker process group
 on timeout or cancellation. The worker produces `discovery.json`,
 `evaluation.json` and `worker.log`. The coordinator validates identities,
 inputs, freshness, counts, canaries, ticket and exit status, including
@@ -833,7 +833,167 @@ approved fields on the latest raw source record. The atomic replacement of
 `sources.json` is the commit point. Rendering `sources.md` and rebuilding
 health views can fail separately. A scope change can supersede an episode.
 Maintenance never records an observation, updates cadence or seen jobs,
-launches a coder, ranks or delivers.
+ranks or delivers. Only a separate provider authorization can start coding.
+
+### Local provider repair
+
+[Interactive site maintenance](source-health.md#automatic-local-repair) separates
+permission to **attempt** a repair from permission to **activate** a particular
+verified change. The curation conversation handles informed consent. Digests
+pin versions of local evidence and code. Neither a ticket nor an agent message
+grants permission. Scheduled discovery never dispatches a repair.
+
+#### Evidence and scope
+
+The maintenance worker records the raw registered adapter output before track
+filtering and common enrichment. It observes successful HTTP calls through
+`discover.http`, preserving the ordinary pacing policy. A usable replay needs
+the complete sequence within 64 calls and 4 MiB of serialized response data.
+Request keys include method, URL, headers, body and decoding mode. Headers and
+POST bodies contribute only to the fingerprint. Browser-only navigation or
+uncaptured responses cannot establish a passing replay.
+
+`provider_repair.py` uses the evaluator and `source_repair.decide_repair`.
+A proposal requires a specific defect with an independently testable outcome.
+
+- An omitted posting needs an independent live in-scope canary matching
+  existing terms, without ambiguous rules or native filters. The check can
+  offer conditional investigation even when an acquired response failed to
+  parse. Before coding, independent observations must confirm the vacancy's
+  identity in both the approved and freshly reproduced listing samples.
+  A missing canary or failed acquisition alone cannot establish the cause.
+- A description needs demonstrated missing duties or qualifications. The
+  evaluator and corroboration use the same paced vacancy response. The final
+  URL, one current structured JobPosting, title and original Unicode span of
+  the omitted section must agree. A closure notice or conflicting posting ID
+  stops verification. Known IDs persist across the check, retries and fresh
+  probes even if later samples omit them.
+
+`repair-provider` consumes the latest same-day check's `provider_approval`
+under the same single-use claim as configuration repair. The check binds
+the source, episode, input snapshot, evidence, provider file, CLI selection
+and budget. The coordinator revalidates the original authorization and freshly
+reproduces the defect before each dispatch. The approval includes both model
+selections and budgets. No coding starts after an inconclusive investigation.
+
+#### Trusted local development
+
+Manual integration and repair share the coding command, model policy,
+structured handoff, `CodingLoop` watchdog, failure classification and
+postmortems. Maintenance has a separate prompt and a maximum of two CLI
+invocations, each limited to 600 seconds with a 90-second idle timeout.
+A failed focused test, failed contract or remaining eligible omission can
+lead to one retry using the previous change and verification feedback.
+Handoffs, timeouts, unauthorized paths, changing scope or inconclusive
+acquisition stop the attempt. The queue retains its own configuration,
+selection and evaluation workflow.
+
+`repair_workspace.py` makes a temporary copy of development files without
+a Git directory or push remote. It supplies effective search terms, target
+identities and bounded excerpts from the selected site. Track files, settings,
+private history, profile, logs and delivery secrets are excluded. Site data,
+CLI messages and generated tests are untrusted evidence. The configured
+Codex, Claude or Gemini CLI keeps its login and normal coding permissions.
+Codex uses workspace-write with the Git repository check disabled for this
+copy. Claude uses the configured tools and permission mode. Gemini honors
+the configured approval and sandbox settings, including the integration
+defaults of automatic approval and no sandbox.
+
+This assumes a trusted local developer, CLI, plugins, Python environment
+and generated code. The workspace prevents accidental edits through ordinary
+relative paths. It is **not an OS security boundary**. Local commands and
+generated Python can access resources permitted by the account, including
+credentials and network services. No container or separate API account is
+required. Review the diff before installation. Jobwatch neither configures
+a publication destination nor commits, pushes or opens a PR.
+
+#### Independent verification and activation
+
+The coordinator compares the workspace with its starting files and accepts
+only the registered provider module and a new self-contained pytest. Links,
+changed contracts and unrelated edits stop the repair. Verification uses
+separate clean copies populated from the installation snapshot. Generated
+tests run separately from trusted contracts and discovery.
+
+1. The focused regression must fail on an assertion against the original
+   implementation and pass against the proposed one with the same test cases.
+   Existing registry, transport and pacing contracts and the capability suites
+   declared for the affected modes run with the candidate module.
+2. Fresh targeted discovery checks the loaded provider path, bytes and
+   registrations, then reevaluates with current vacancy probes. Each worker
+   has the usual discovery budget capped at 1,800 seconds and a 40-request
+   evaluator budget. Verification compares both raw and enriched results.
+3. Independent replay requires every target to fail on the original raw
+   adapter and pass on the patch. Original responses take precedence.
+   Additional detail or pagination reads use the newly captured responses.
+   Replays reject missing requests, unreported interruptions and loss of
+   existing jobs, matches or usable role text. The sample must preserve
+   retrieval scope, enumeration and known positives. Each candidate must
+   report matches from the effective terms.
+
+#### Independent listing investigation
+
+A description-only repair can use deterministic evidence when acquisition
+is identical and the original and revised samples agree in all respects
+except the affected descriptions. Any missing posting or broader observed
+change requires an independent inventory, even after complete execution.
+The original evaluator and all deterministic checks retain veto power.
+
+`repair_review.py` uses the existing reviewer CLI selection and login. Each
+call starts in a fresh temporary directory. The reviewer receives terms,
+the board and complete bounded responses. The coding conversation, program,
+provider results and track files stay out of its input. Codex uses ephemeral
+read-only mode with shell and search disabled. Claude gets no tools or MCP
+servers. Gemini requires a [deny-all tool policy](https://geminicli.com/docs/reference/policy-engine/)
+and stops if system policy could prevent enforcement. These restrictions
+depend on the trusted local CLI. No fallback to a more permissive command.
+
+The reviewer can request the official board or cited same-origin links,
+including API, vacancy and pagination URLs. A citation points to an explicit
+URL value in JSON or the href of an indexed anchor. Jobwatch owns GETs through
+the shared request policy and origin store. Redirects, denied reads and
+oversized evidence stop investigation. Earlier responses, including public
+API results, are reused without resending request headers or POST bodies.
+The repair shares a ceiling of four 120-second calls (96,000 input bytes
+and 48,000 output bytes each) and six extra GETs across both coding attempts.
+
+The reviewer identifies a whole JSON collection or indexed HTML links and
+cites title, URL, ID, searchable fields, role excerpts and continuations.
+Jobwatch resolves those references within each entry, requires an accounting
+of every index or key, computes matches on cited fields and checks actual
+continuation reads. An independent GET never substitutes for provider traffic.
+It compares the resulting expected identities against fresh raw, enriched
+and frozen results. A duty cited in a listing must survive raw replay. Text
+available only on a separate vacancy page can arrive through enrichment.
+When a validated duty is the sole term match and the provider missed that
+vacancy, the applicability of detail matching is uncertain. Stop without
+asking the coding agent to expand retrieval scope.
+Changed responses require fresh observations. A model
+can still overlook a collection, field or continuation. The conclusion
+applies only to this sample.
+
+Private `review.json` holds the evidence, observations and reviewer replies.
+The coordinator records `pass`, `fail` or `inconclusive` separately from
+execution and installation. Only pass can stage. A grounded omission can
+guide a retry. Ambiguous evidence, budget exhaustion or a blocked reviewer
+ends the repair without staging.
+
+The private repair summary records per-attempt evidence, the original
+problem, unresolved targets, proposed bytes and diff, test, other configured
+sources sharing the provider, limitations and a distinct `activation_approval`.
+It can explain an unsuccessful or inconclusive attempt without any new calls.
+A staged patch leaves the installation unchanged.
+
+`activate-provider` uses the repair run ID and this second digest. Under
+the input locks and a cross-track provider lock, it checks the latest
+same-day evidence, scope, shared impact, verification dependencies,
+staged files and current original bytes. It spends a separate claim and
+atomically replaces just the provider, preserving file permissions.
+It requires no CLI or network. A subsequent discovery uses the new module.
+Other editors do not honor advisory locks, so avoid editing during the
+final replacement. History links activation to the repair and compares
+current bytes even after interruption. These private artifacts are unsuitable
+for publication. Neither action updates subscriptions or incident recovery.
 
 ### Source integration artifacts
 

@@ -123,7 +123,7 @@ By default evaluation is deterministic. Optional `--reviewer force` on
 `check` requests one additional model review using the configured Codex or
 Claude reviewer. It can send search settings, posting excerpts, URLs and
 known job examples to the model and incur charges. Use it only with informed
-permission. Verification itself always uses deterministic evaluation.
+permission. Configuration verification always uses deterministic evaluation.
 
 Only the latest check for that source today can be applied. Use its
 `run_id` and `approval` value after approving the displayed diff.
@@ -139,6 +139,69 @@ whether current settings match. Do not retry the same approval. After
 checking the settings, refresh failed reports with
 `scripts/render_sources_md.py --track T` or `scripts/source_health.py rebuild --track T`
 using the local Python environment.
+
+## Automatic local repair
+
+Ask “Can you fix this?” to review the saved diagnosis or “Try to repair the
+missing descriptions” for a targeted investigation. Jobwatch can offer a
+repair when a reader demonstrably missed an in-scope posting or omitted duties
+visible on the official vacancy. For instance, a board may have moved job
+titles into a different response field or added a second listing page.
+A low count, temporary block or missing example alone is insufficient.
+
+You decide whether to use your configured Codex, Claude or Gemini CLI. The
+agent can inspect code, run development commands and write Python and a
+regression test. Your CLI login, permissions, model choices and normal usage
+charges apply. No separate OpenAI key is required. Jobwatch can make up to
+two coding calls, repeat the site check and use up to four independent
+reviewer calls (120 seconds each) and six additional paced GET requests
+across the entire repair. The coding CLI can send source code, search terms,
+affected posting details and site samples to its provider. The reviewer
+can receive terms, public URLs and full bounded website or API responses.
+
+A missing known posting can prompt an offer to investigate. The reviewer
+must confirm it on the board before coding begins. A narrowly demonstrated
+description repair with otherwise unchanged results can be checked directly.
+Broader changes require independent review, even if discovery reports success.
+If review is required and unavailable, the repair stays inconclusive.
+
+The temporary workspace omits your track files, profile, logs and delivery
+configuration. **Use a trusted local coding setup.** The CLI and generated
+code run on your machine. The workspace does not prevent access to other
+files or services available to your account.
+
+For the CLI, start with the latest same-day check's `run_id` and
+`provider_approval`. Keep the same `--incident I` on both commands if the
+check concerned a particular episode.
+
+```bash
+./.venv/bin/python scripts/source_integration.py --maintenance repair-provider --track T --source-id S --from-check RUN --approve DIGEST
+```
+
+Ask “What did the repair agent change?” or “Did the repair work?” to review
+the result through `history`. Inspect the saved patch and regression test
+under `artifacts/maintenance/T/REPAIR/`. Jobwatch checks the original defect,
+earlier jobs and descriptions, provider contracts and a fresh sample. A
+failed or inconclusive result stays inactive. The private `review.json`, when
+present, records citations and additional reads. The `outcome` in history
+covers only the examined sample. A passing result is staged.
+Review the changes, limitations and other sites sharing the provider before
+saying “Apply the verified fix”. Use the **repair** run ID and its distinct
+`activation_approval` for this step.
+
+```bash
+./.venv/bin/python scripts/source_integration.py --maintenance activate-provider --track T --source-id S --from-repair REPAIR --approve DIGEST
+```
+
+Activation installs only the verified provider module, with no new coding
+call. All sites using it pick up the change on their next discovery. The
+test remains private with the evidence. Both approvals are single use. A
+newer check, change of day, changed inputs or conflicting edits can make
+the patch stale. An interrupted write may show `committing`. Compare
+`provider_matches_now` in history before taking further action. A match
+alone cannot tell you who installed the change. The subscription, reminders
+and settings stay in place. Scheduled checks confirm recovery. Local repair
+publishes nothing.
 
 ## Managing incidents
 

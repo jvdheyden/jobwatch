@@ -283,7 +283,8 @@ def _closure_notice(html: str) -> bool:
     ))
 
 
-def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, maintenance: bool = False) -> dict:
+def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, maintenance: bool = False,
+                               include_posting: bool = False, page: tuple | None = None) -> dict:
     """Independently inspect a vacancy. Ambiguous/dynamic/error pages stay unknown."""
     from html.parser import HTMLParser
     if maintenance:
@@ -297,7 +298,7 @@ def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, m
     if not url:
         return result
     try:
-        html, final_url, status, hints = fetch_http(url, timeout)
+        html, final_url, status, hints = page if maintenance and page is not None else fetch_http(url, timeout)
     except (OSError, ValueError, LookupError) as exc:
         result['evidence_note'] = f'Availability check failed: {exc}'[:1000]
         return result
@@ -384,6 +385,13 @@ def check_posting_availability(canary: dict, *, today: str, timeout: int = 15, m
             if not title or not posting["description"].strip() or (expected and title != expected) or _closure_notice(posting['description']):
                 result['evidence_note'] = 'The structured vacancy conflicts with the expected open posting.'
                 return result
+            # A refresh during the original check can be the only observation
+            # of the vacancy ID. Keep it even for a URL-only canary.
+            result["confirmed_posting_id"] = posting_id
+            if include_posting:
+                from discover.descriptions import description_text, original_role_excerpt
+                result["posting"] = dict(candidate, description=posting["description"],
+                                         visible_role=original_role_excerpt(description_text(html)))
         result.update(availability='live', evidence_note='Matching official JobPosting has title and role detail; no expired validity date.',
                       expires_on=(date.fromisoformat(today) + timedelta(days=14)).isoformat())
         return result
@@ -406,7 +414,8 @@ def latest_canary_check(record: dict, checks: dict | None) -> dict:
 
 
 def effective_canaries(canaries: list[dict], candidates: list[dict], *, today: str, timeout: int = 15,
-                       checks: dict | None = None, maintenance: bool = False, verify_present: bool = False) -> list[dict]:
+                       checks: dict | None = None, maintenance: bool = False, verify_present: bool = False,
+                       verify_missing: bool = False) -> list[dict]:
     """Resolve uncertain/stale evidence outside scheduled discovery; preserve stored records."""
     resolved = []
     for record in canaries:
@@ -423,7 +432,8 @@ def effective_canaries(canaries: list[dict], candidates: list[dict], *, today: s
         present = any(matches_posting(c, current) for c in candidates)
         stale = not current.get('expires_on') or current['expires_on'] < today or current.get('checked_on', '') > today
         needs_check = current.get('availability') != 'live' or stale or (not present and current.get('checked_on') != today)
-        confirm = verify_present and present and current.get("availability") == "live" and current.get("scope") == "in_scope"
+        confirm = ((verify_present and present or verify_missing and not present)
+                   and current.get("availability") == "live" and current.get("scope") == "in_scope")
         if confirm or (needs_check and not reviewed_today):
             observation = check_posting_availability(current, today=today, timeout=timeout, maintenance=maintenance)
             current.update(observation)

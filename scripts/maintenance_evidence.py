@@ -10,7 +10,7 @@ import time
 from urllib.parse import urlsplit
 
 from candidate_reviews import fingerprint
-from discover import runner
+from discover import http, runner
 from discover.core import SourceTermRule
 from discover.descriptions import description_status
 from discover.pacing import RequestPolicy, policy_context, request_budget
@@ -217,6 +217,7 @@ def verify(before: tuple[dict, dict], after: tuple[dict, dict], staged: dict) ->
 def _worker(directory: Path, runtime: Path, reviewer: str, budget: int, action: str) -> int:
     """One process shares admission, path denials and a deadline across both steps."""
     import eval_source_quality
+    import provider_repair
 
     inputs = read_json_payload(directory / "inputs.json")
     observations.validate_track(inputs["track"])
@@ -226,22 +227,49 @@ def _worker(directory: Path, runtime: Path, reviewer: str, budget: int, action: 
     policy = RequestPolicy(runtime / "origins")
     common = ["--track", inputs["track"], "--today", inputs["date"], "--source=" + inputs["source"]["name"]]
     artifact = str(directory / "discovery.json")
+
+    def discover(source, terms, timeout):
+        try:
+            provider_repair.attest(directory, source.discovery_mode)
+        except (AttributeError, KeyError, ValueError):
+            if action != "check":
+                raise
+            # Ordinary diagnosis is available even for a non-isolatable adapter.
+            return runner.discover_source(source, terms, timeout)
+        return provider_repair.record_feed(directory, source, terms, timeout)
+
     code = runner.main(
         [*common, "--output", artifact, "--discovery-budget-seconds", str(budget)],
         load_track_config_func=partial(runner.load_track_config, root=directory),
         filter_coverage_func=partial(filter_coverage_for_track, tracks_root=directory / "tracks"),
-        request_policy=policy,
+        request_policy=policy, discover_source_func=discover if action != "apply-config" else None,
     )
     if code:
         return code
     validate_discovery(directory, inputs, started)
+    # Corroborate an omission against the same response the evaluator saw.
+    # A second request can return another vacancy or a different section.
+    pages = {}
+
+    def fetch_detail(url, timeout):
+        page = http.probe_page(url, timeout)
+        body, final_url, status, _ = page
+        require(status == 200 and identity_url(final_url) == identity_url(url), "Unconfirmed vacancy page.")
+        pages[identity_url(url)] = page
+        return body
+
     token = policy_context.set(policy)
     try:
         with request_budget(10, deadline=deadline, requests=40):
-            return eval_source_quality.main(
+            code = eval_source_quality.main(
                 [*common, "--artifact-path", artifact, "--output", str(directory / "evaluation.json"),
-                 "--reviewer", reviewer], maintenance=True, verify_present=action == "apply-config",
+                 "--reviewer", reviewer], maintenance=True, verify_present=action != "check",
+                 verify_missing=action == "repair-provider",
+                 detail_fetcher=fetch_detail if (directory / "feed.json").exists() else None,
             )
+            if action != "apply-config":
+                provider_repair.confirm_roles(directory, inputs, action, pages)
+            return code
     finally:
         policy_context.reset(token)
 

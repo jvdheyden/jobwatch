@@ -321,6 +321,7 @@ def build_gemini_command(
 
 def build_reviewer_command(
     policy: AgentModelPolicy, root: Path, agent_bin: Path, *, samples_only: bool = False,
+    deny_tools: Path | None = None,
 ) -> list[str]:
     if samples_only:
         if policy.provider == "codex":
@@ -332,6 +333,14 @@ def build_reviewer_command(
         if policy.provider == "claude":
             return [str(agent_bin), "-p", "--no-session-persistence", *model_args(policy),
                     "--output-format", "text", "--tools", "", "--strict-mcp-config"]
+        if policy.provider == "gemini" and deny_tools:
+            # Gemini ignores supplemental admin policies when system policies exist.
+            # Never fall back to plan mode alone, which still permits network tools.
+            if Path("/etc/gemini-cli/policies").exists() or Path("/Library/Application Support/GeminiCli/policies").exists():
+                raise ValueError("Cannot enforce tool-free Gemini review with system policies.")
+            deny_tools.write_text('[[rule]]\ntoolName = "*"\ndecision = "deny"\npriority = 999\n')
+            return [str(agent_bin), "--skip-trust", *model_args(policy), "--output-format", "text",
+                    "--approval-mode", "default", "--extensions", "none", "--admin-policy", str(deny_tools)]
         raise ValueError("Sample-only review is unavailable for this provider.")
     if policy.provider == "codex":
         return build_codex_reviewer_command(policy, root, agent_bin)
@@ -343,14 +352,18 @@ def build_reviewer_command(
 
 
 def build_coder_command(
-    policy: AgentModelPolicy, root: Path, agent_bin: Path, last_message_path: Path
+    policy: AgentModelPolicy, root: Path, agent_bin: Path, last_message_path: Path,
+    *, env: Mapping[str, str] | None = None, gitless: bool = False,
 ) -> list[str]:
     if policy.provider == "codex":
-        return build_codex_coder_command(policy, root, agent_bin, last_message_path)
+        command = build_codex_coder_command(policy, root, agent_bin, last_message_path)
+        if gitless:
+            command.insert(-1, "--skip-git-repo-check")
+        return command
     if policy.provider == "claude":
-        return build_claude_print_command(policy, agent_bin, output_format="stream-json")
+        return build_claude_print_command(policy, agent_bin, output_format="stream-json", env=env)
     if policy.provider == "gemini":
-        return build_gemini_command(policy, agent_bin, output_format="stream-json")
+        return build_gemini_command(policy, agent_bin, output_format="stream-json", env=env)
     raise ValueError(f"unsupported agent provider: {policy.provider}")
 
 

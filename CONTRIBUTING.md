@@ -60,6 +60,14 @@ For interactive site maintenance, exercise the [maintenance CLI](docs/source-hea
 against a temporary track and local server. Demonstrate both recovery of the
 specific missing posting and refusal of a misleading pass. Preserve the
 boundary between maintenance, onboarding and scheduled health observations.
+For [local provider repair](docs/architecture.md#local-provider-repair), use
+a temporary installation, loopback site and fake coding and reviewer CLIs.
+Specify the expected jobs independently. Check missing or unsupported citations,
+unread pages and refusal when required review is unavailable. Prove that the
+raw adapter and focused test fail before the patch and pass after it. Test
+unchanged verification files, no dispatch for weak evidence, separate
+activation and preserved operational state. Keep private captures, staged
+patches and credentials out of Git.
 
 ## Docs placement
 

@@ -168,6 +168,17 @@ Jobwatch test the agreed change privately and save it only if verification
 succeeds. Ask “What happened when we last tried to fix this?” to review
 [previous attempts](docs/source-health.md#recheck-one-site) without another search.
 
+Ask “Can you fix this?” or “Try to repair the missing descriptions.” When
+Jobwatch can demonstrate a problem with the site reader, you can authorize
+your configured Codex, Claude or Gemini CLI to work on a private copy. It can
+run commands, write Python and add a regression test using your existing
+login and quota. Before you agree, Jobwatch explains the potential cost of
+up to two coding calls and four independent reviews. The reviewer can inspect
+public listing and vacancy responses through Jobwatch's paced requests.
+Jobwatch checks the change and explains which other sites could be affected. Review the [saved result](docs/source-health.md#automatic-local-repair)
+and say “Apply the verified fix” to install it locally. Scheduled checks
+never start coding and remain responsible for confirming recovery.
+
 For command-line use, see the [reminder commands](docs/source-health.md#managing-incidents).
 Use the issue ID from the report to manage its reminders.
 

@@ -191,6 +191,7 @@ def _read_probe(response) -> tuple[str, str, int, list[str]]:
 def _fetch(
     request: Request, timeout_seconds: int, *, attempts: int, ipv4: bool = False, interval: float = 0.1,
     defer_rate_limit: bool = False, json_response: bool = False, probe: bool = False,
+    follow_redirects: bool = True, redirect_log: list[str] | None = None,
 ) -> Any:
     policy = policy_context.get() or RequestPolicy()
     if budget_context.get() is None:
@@ -244,7 +245,11 @@ def _fetch(
                 scheme = urlsplit(target).scheme
                 safe_scheme = scheme == "https" or (scheme == "http" and urlsplit(url).scheme == "http")
                 can_get = request.get_method() == "GET" or exc.code in {301, 302, 303}
+                if not follow_redirects:
+                    raise
                 if safe_scheme and can_get and redirects < 5:
+                    if redirect_log is not None:
+                        redirect_log.append(target)
                     redirects += 1
                     headers = {"User-Agent": USER_AGENT}
                     if origin_key(target) == origin_key(url):
@@ -265,10 +270,11 @@ def _fetch(
             return result
 
 
-def probe_page(url: str, timeout_seconds: int) -> tuple[str, str, int, list[str]]:
+def probe_page(url: str, timeout_seconds: int, *, follow_redirects: bool = True) -> tuple[str, str, int, list[str]]:
     """Fetch a bounded vacancy sample with pacing and redirect identity."""
     try:
-        return _fetch(Request(url, headers={"User-Agent": USER_AGENT}), timeout_seconds, attempts=1, probe=True)
+        return _fetch(Request(url, headers={"User-Agent": USER_AGENT}), timeout_seconds, attempts=1, probe=True,
+                      follow_redirects=follow_redirects)
     except HTTPError as exc:
         return "", exc.geturl(), exc.code, []
     except (RequestDeferred, RouteDenied) as exc:
