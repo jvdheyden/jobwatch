@@ -343,14 +343,18 @@ def build_reviewer_command(
 
 
 def build_coder_command(
-    policy: AgentModelPolicy, root: Path, agent_bin: Path, last_message_path: Path
+    policy: AgentModelPolicy, root: Path, agent_bin: Path, last_message_path: Path,
+    *, env: Mapping[str, str] | None = None, gitless: bool = False,
 ) -> list[str]:
     if policy.provider == "codex":
-        return build_codex_coder_command(policy, root, agent_bin, last_message_path)
+        command = build_codex_coder_command(policy, root, agent_bin, last_message_path)
+        if gitless:
+            command.insert(-1, "--skip-git-repo-check")
+        return command
     if policy.provider == "claude":
-        return build_claude_print_command(policy, agent_bin, output_format="stream-json")
+        return build_claude_print_command(policy, agent_bin, output_format="stream-json", env=env)
     if policy.provider == "gemini":
-        return build_gemini_command(policy, agent_bin, output_format="stream-json")
+        return build_gemini_command(policy, agent_bin, output_format="stream-json", env=env)
     raise ValueError(f"unsupported agent provider: {policy.provider}")
 
 

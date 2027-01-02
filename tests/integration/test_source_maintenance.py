@@ -89,7 +89,7 @@ class Site:
 
     def run(self, action, *options, check=None, target="board", code=0):
         result = subprocess.run(self.command(action, *options, check=check, target=target), text=True,
-                                capture_output=True, timeout=30)
+                                capture_output=True, timeout=120 if action == "repair-provider" else 30)
         assert result.returncode == code, (result.stderr, result.stdout)
         return json.loads(result.stdout) if result.stdout else {}
 

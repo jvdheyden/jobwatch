@@ -229,8 +229,7 @@ def _worker(directory: Path, runtime: Path, reviewer: str, budget: int, action: 
     artifact = str(directory / "discovery.json")
 
     def discover(source, terms, timeout):
-        if action == "repair-provider":
-            provider_repair.attest(directory, source.discovery_mode)
+        provider_repair.attest(directory, source.discovery_mode)
         return provider_repair.record_feed(directory, source, terms, timeout)
 
     code = runner.main(

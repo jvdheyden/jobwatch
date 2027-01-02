@@ -1,40 +1,30 @@
-"""Constrained provider edits and independent maintenance verification.
-
-The model selects field extractions. Only this module produces source bytes.
-No model-supplied path, Python, test or subprocess argument is ever executed.
-"""
+"""Evidence, independent HTTP replay and atomic local provider activation."""
 
 from __future__ import annotations
 
-import ast
+from collections import Counter
+from copy import deepcopy
 from hashlib import sha256
 import json
 import os
 import re
 from pathlib import Path
+import sys
 import tempfile
 import unicodedata
 from unittest.mock import patch
+from urllib.parse import urljoin, urlsplit
 
 from candidate_reviews import file_fingerprint, fingerprint
 from discover import core, http, runner
 from discover.constants import JD_DESCRIPTION_CHAR_BUDGET
 from discover.descriptions import description_status, description_text, normalize_for_matching
-from discover.helpers import match_terms
+from discover.helpers import LinkCollector, match_terms
 from discover.registry import load_registry
 from source_config import read_json_payload, write_json_atomic
 from source_evidence import INDEPENDENT_PROVENANCES, check_posting_availability, identity_url, matches_posting
 from source_quality import is_allowed_candidate_domain, truncate_text
 from source_repair import decide_repair
-
-
-# An additive lookup on an existing job record cannot change requests, terms,
-# pagination, acceptance criteria or status. Restrict both sides of each edit.
-FIELDS = {
-    "discovery": {"title", "jobTitle", "job_title", "positionTitle", "position_title", "text"},
-    "descriptions": {"description", "jobDescription", "job_description", "descriptionHtml",
-                     "description_html", "descriptionPlain", "roleDescription", "jobDescriptionHtml"},
-}
 
 
 def require(condition, reason):
@@ -50,45 +40,91 @@ def provider_file(mode: str) -> Path:
     return path
 
 
+def _request_key(request, options):
+    # Headers and POST bodies participate in replay without persisting credentials.
+    return fingerprint([request.get_method(), request.full_url, request.header_items(),
+                        sha256(request.data or b"").hexdigest(),
+                        options.get("json_response", False), options.get("probe", False)])
+
+
 def record_feed(directory: Path, source, terms, timeout):
-    """Observe one bounded JSON listing response in the private maintenance child."""
+    """Observe bounded HTTP responses before filtering or common enrichment."""
     calls = []
+    remaining = 4 * 1024 * 1024
+    fetch = http._fetch
 
-    def observe(fetch):
-        def read(*args, **kwargs):
-            result = fetch(*args, **kwargs)
-            if not calls:
-                body = json.dumps(result, ensure_ascii=True)
-                if len(body) <= 2 * 1024 * 1024:
-                    calls.append({"method": fetch.__name__, "payload": json.loads(body)})
-                else:
-                    calls.append(None)
-            elif len(calls) == 1:
-                calls.append(None)
-            return result
-        return read
+    def observe(request, *args, **kwargs):
+        nonlocal remaining
+        key = _request_key(request, kwargs)
+        try:
+            result = fetch(request, *args, **kwargs)
+        except Exception:
+            remaining = -1  # Even a provider swallowing a denial cannot claim full acquisition.
+            raise
+        if remaining > 0:
+            body = json.dumps(result, ensure_ascii=False)
+            remaining -= len(body.encode())
+            if remaining >= 0:
+                calls.append({"key": key, "url": request.full_url,
+                              "response": json.loads(body)})
+        else:
+            remaining = -1
+        return result
 
-    with (patch.object(http, "fetch_json", observe(http.fetch_json)),
-          patch.object(http, "post_json", observe(http.post_json))):
+    with patch.object(http, "_fetch", observe):
         coverage = core.discover_source(source, terms, timeout)
-    if len(calls) == 1 and calls[0] and coverage.status == "complete":
-        write_json_atomic(directory / "feed.json", calls[0])
-    if (directory / "provider.json").exists():
-        # Snapshot before track filtering and common detail enrichment mutate coverage.
-        write_json_atomic(directory / "raw.json", runner.coverage_to_dict(coverage))
+    if calls and remaining >= 0 and len(calls) <= 64:
+        write_json_atomic(directory / "feed.json", {"calls": calls})
+    write_json_atomic(directory / "raw.json", runner.coverage_to_dict(coverage))
     return coverage
 
 
-def _records(data):
+def _records(data, base):
     if isinstance(data, list):
         for item in data:
-            yield from _records(item)
+            yield from _records(item, base)
     elif isinstance(data, dict):
-        if any(isinstance(data.get(key), str) for key in ("url", "absolute_url", "hostedUrl")):
-            yield data
+        for key in ("url", "absolute_url", "hostedUrl", "path", "jobUrl", "applyUrl"):
+            if isinstance(data.get(key), str) and data[key]:
+                yield identity_url(urljoin(base, data[key])), data
+                break
         for item in data.values():
             if isinstance(item, (list, dict)):
-                yield from _records(item)
+                yield from _records(item, base)
+
+
+def listing(feed):
+    """Read listing evidence independently of the adapter being repaired."""
+    for call in feed["calls"]:
+        data, base = call["response"], call["url"]
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except ValueError:
+                links = LinkCollector()
+                links.feed(data)
+                for link in links.links:
+                    yield identity_url(urljoin(base, link["href"])), {"title": link["text"]}
+                continue
+        yield from _records(data, base)
+
+
+def _continuation(feed):
+    visited = {call["url"] for call in feed["calls"]}
+    for call in feed["calls"]:
+        data = call["response"]
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except ValueError:
+                continue
+        if isinstance(data, dict):
+            link = data.get("next") or data.get("next_page_url")
+            if isinstance(link, str) and link.strip():
+                url = urljoin(call["url"], link)
+                if url not in visited and urlsplit(url).netloc == urlsplit(call["url"]).netloc:
+                    return url
+    return None
 
 
 def _normalize(value):
@@ -158,10 +194,8 @@ def posting_ids(directory, targets, row, result, known):
         for url, posting in read_json_payload(directory / "roles.json").items():
             if posting:
                 observe(url, posting.get("posting_id"))
-    for record in _records(read_json_payload(directory / "feed.json")["payload"]):
-        for key in ("url", "absolute_url", "hostedUrl"):
-            if isinstance(record.get(key), str):
-                observe(identity_url(record[key]), record.get("id"), record.get("posting_id"))
+    for url, record in listing(read_json_payload(directory / "feed.json")):
+        observe(url, record.get("id"), record.get("posting_id"))
     return ids
 
 
@@ -181,78 +215,46 @@ def validate_roles(directory, targets):
     return None
 
 
-def _sites(code: str, keys: dict) -> list[dict]:
-    sites = []
-    for node in ast.walk(ast.parse(code)):
-        if not hasattr(node, "lineno") or node.lineno != node.end_lineno:
-            continue
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "get" and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in {"job", "posting", "row", "source_payload", "job_opening"}
-                and not node.keywords and len(node.args) in (1, 2)
-                and all(isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in node.args)
-                and (len(node.args) == 1 or node.args[1].value in {"", "unknown"})):
-            key = node.args[0].value
-            dimension = next((name for name in keys if key in FIELDS[name]), None)
-            if not dimension:
-                continue
-            used = {key}
-            receiver = node.func.value.id
-        elif (isinstance(node, ast.Assign) and len(node.targets) == 1
-              and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "DESCRIPTION_FIELDS"
-              and isinstance(node.value, ast.Tuple) and "descriptions" in keys
-              and all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in node.value.elts)):
-            dimension, receiver = "descriptions", None
-            node = node.value
-            used = {item.value for item in node.elts}
-        else:
-            continue
-        choices = sorted(keys[dimension] - used)
-        if choices:
-            sites.append(dict(line=node.lineno, start=node.col_offset, end=node.end_col_offset,
-                              expression=ast.get_source_segment(code, node), receiver=receiver,
-                              dimension=dimension, fields=choices))
-    return sorted(sites, key=lambda site: (site["line"], site["start"]))
+def _parse_failure(row):
+    # An HTTP response was acquired but the provider could not decode its schema.
+    return (row["status"] == "failed" and not row["candidates"] and len(row["limitations"]) == 1
+            and row["limitations"][0].startswith(("ValueError:", "KeyError:", "TypeError:", "AttributeError:")))
 
 
-def proposal(directory, inputs, row, result, *, known_ids=None):
+def repair_targets(directory, inputs, row, result):
     """Return a repair plan only for observed, independently testable omissions."""
     source = inputs["source"]
     ticket = result.get("integration_ticket") or {}
     failures = set(ticket.get("failing_checks", []))
     require(result["final_status"] == "integration_needed" and result["reviewer"]["status"] != "blocked"
             and ticket["suggested_strategy"] == "dedicated_provider_logic" and not ticket["reviewer_defects"]
-            and failures and failures <= {"detail_depth", "canary_present"}
-            and row["status"] == "complete" and row["candidates"] and row["search_terms_tried"] == inputs["terms"]
-            and not row["limitations"] and not row["description_coverage"]["failure_reasons"],
-            "Need a complete, unblocked search and an isolated field extraction problem.")
+            and failures and failures <= {"detail_depth", "canary_present", "artifact_nonempty", "execution_complete"}
+            and (row["status"] == "complete" and not row["limitations"] or _parse_failure(row))
+            and row["search_terms_tried"] == inputs["terms"] and not row["description_coverage"]["failure_reasons"],
+            "Need an unblocked search and a demonstrated provider omission.")
     feed = read_json_payload(directory / "feed.json")
-    records = list(_records(feed["payload"]))
+    records = list(listing(feed))
     detail = result["deterministic"]["description_coverage"]
     require(not detail["sampled_pages_unavailable"]
             and len(detail["affected_postings"]) == len(detail["evidence"]) == detail["demonstrated_omissions"],
             "Some affected descriptions lack independent role evidence.")
     targets = []
-    keys = {}
 
     def add(dimension, item, expected):
         url = identity_url(item["url"])
-        matches = [record for record in records if any(
-            isinstance(record.get(key), str) and identity_url(record[key]) == url
-            for key in ("url", "absolute_url", "hostedUrl"))]
-        require(url and len(matches) == 1 and is_allowed_candidate_domain(source["url"], url),
-                "No unambiguous listing record for the affected vacancy.")
-        record = matches[0]
+        require(url and expected and is_allowed_candidate_domain(source["url"], url),
+                "Need an identifiable vacancy on the selected board.")
+        target = dict(dimension=dimension, url=url, posting_id=item.get("posting_id", ""),
+                      title=item["title"], expected=expected)
         if dimension == "discovery":
-            require(not record.get("title") and not any(matches_posting(j, item) for j in row["candidates"]),
-                    "Cannot attribute this omission to title extraction.")
-        fields = {key for key in FIELDS[dimension] if isinstance(record.get(key), str)
-                  and (expected == _normalize(record[key]) if dimension == "discovery"
-                       else _includes_role(record[key], expected))}
-        require(expected and fields, "The feed does not corroborate the missing field.")
-        keys.setdefault(dimension, set()).update(fields)
-        targets.append(dict(dimension=dimension, url=url, posting_id=item.get("posting_id", ""),
-                            title=item["title"], expected=expected, fields=sorted(fields)))
+            matches = [record for key, record in records if key == url]
+            if matches:
+                require(len(matches) == 1 and any(isinstance(v, str) and _normalize(v) == expected
+                        for v in matches[0].values()), "Missing or conflicting listing title.")
+            else:
+                target["continuation"] = _continuation(feed)
+                require(target["continuation"] and not _parse_failure(row), "A missing canary alone cannot establish a provider defect.")
+        targets.append(target)
 
     # The folded evaluator sample proves an omission. Only the independent
     # vacancy probe can supply the actual text to recover.
@@ -268,7 +270,6 @@ def proposal(directory, inputs, row, result, *, known_ids=None):
                 and len(expected) <= JD_DESCRIPTION_CHAR_BUDGET and description_status(expected) == "usable",
                 "Need independently observed role text within the description budget for every target.")
         add("descriptions", dict(posting, title=sample["title"]), expected)
-    roles = validate_roles(directory, targets)
     for positive, resolved in zip(ticket["canary_results"], result["canaries"], strict=True):
         require(positive["diagnosis"] != "inconclusive", "Uncertain vacancy evidence.")
         if positive["status"] == "fail":
@@ -279,70 +280,38 @@ def proposal(directory, inputs, row, result, *, known_ids=None):
             add("discovery", resolved, _normalize(positive["title"]))
     require(targets and len({t["url"] for t in targets}) == len(targets), "Missing or ambiguous repair targets.")
     decision = decide_repair(source, result, track_terms=inputs["track_terms"],
-                             corroborated_title_omission="discovery" in keys)
+                             corroborated_omission=any(t["dimension"] == "discovery" for t in targets))
     require(decision.kind == "provider", decision.note)
-    path = provider_file(source["discovery_mode"])
+    return targets
+
+
+def proposal(directory, inputs, row, result, *, known_ids=None):
+    targets = repair_targets(directory, inputs, row, result)
+    feed = read_json_payload(directory / "feed.json")
+    roles = validate_roles(directory, targets)
+    path = provider_file(inputs["source"]["discovery_mode"])
     original = path.read_bytes()
-    sites = _sites(original.decode(), keys)
-    require(all(any(s["dimension"] == t["dimension"] and set(s["fields"]).intersection(t["fields"])
-                    for s in sites) for t in targets), "No supported additive extraction edit for this provider.")
-    modes = sorted(mode for mode, adapter in load_registry().items()
-                   if adapter.discover.__code__.co_filename == str(path))
+    require(read_json_payload(directory / "provider.json") == {
+        "path": str(path), "sha256": sha256(original).hexdigest(), "registrations": registrations(path),
+    }, "Original provider changed during diagnosis.")
     return {"file": str(path.relative_to(path.parents[3])), "base": sha256(original).hexdigest(),
-            "modes": modes, "feed": fingerprint(feed), "roles": roles, "targets": targets, "sites": sites,
+            "modes": sorted(registrations(path)), "feed": fingerprint(feed), "roles": roles, "targets": targets,
             "posting_ids": posting_ids(directory, targets, row, result, known_ids or {})}
 
 
-def model_input(plan, retry):
-    # No raw response, URL, job text, track identity, credentials or paths.
-    sites = [{"lookup": ast.unparse(ast.parse(site["expression"], mode="eval")),
-              "dimension": site["dimension"], "fields": site["fields"]} for site in plan["sites"]]
-    return ("Repair missing job fields by adding JSON fallbacks to these Python extraction sites. "
-            "Return only JSON of the form {\"edits\":[{\"site\":0,\"field\":\"jobTitle\"}]}. "
-            "Use each zero-based site at most once and only its listed fields. "
-            "Cover every defect. Return a complete proposal on retry. If blocked, respond with "
-            "SOURCE_INTEGRATION_HANDOFF: followed by a JSON object with reason and next_edit.\n"
-            + json.dumps({"sites": sites, "defects": [
-                {"dimension": t["dimension"], "fields": t["fields"]} for t in plan["targets"]
-            ], "previous": retry}))
-
-
-def candidate(original: bytes, plan: dict, response: dict) -> bytes:
-    require(sha256(original).hexdigest() == plan["base"], "Provider changed since diagnosis.")
-    require(isinstance(response, dict) and set(response) == {"edits"} and isinstance(response["edits"], list)
-            and 0 < len(response["edits"]) <= len(plan["sites"]), "Expected only supported field edits.")
-    lines = original.splitlines(keepends=True)
-    changes = {}
-    for edit in response["edits"]:
-        require(isinstance(edit, dict) and set(edit) == {"site", "field"} and type(edit["site"]) is int
-                and 0 <= edit["site"] < len(plan["sites"]) and edit["site"] not in changes,
-                "Invalid or repeated edit site.")
-        site = plan["sites"][edit["site"]]
-        key = edit["field"]
-        require(key in site["fields"] and key in FIELDS[site["dimension"]], "Unapproved extraction field.")
-        old, receiver = site["expression"], site["receiver"]
-        if receiver:
-            lookup = f'{receiver}.get("{key}")'
-            fallback = f'({lookup} if isinstance({lookup}, str) else None)'
-            call = ast.parse(old, mode="eval").body
-            primary = f'{receiver}.get("{call.args[0].value}")'
-            default = f" or {call.args[1].value!r}" if len(call.args) > 1 else ""
-            new = f'({primary} or {fallback}{default})'
-        else:
-            # Keep original role fields ahead of additions under the character
-            # budget. Only trailing benefits are lower priority than role text.
-            fields = list(ast.literal_eval(old))
-            fields.insert(len(fields) - 1 if fields[-1:] == ["benefits"] else len(fields), key)
-            new = "(" + ", ".join(json.dumps(field) for field in fields) + ")"
-        changes[edit["site"]] = new.encode()
-    for index in sorted(changes, reverse=True):
-        site = plan["sites"][index]
-        line, start, end = site["line"] - 1, site["start"], site["end"]
-        require(lines[line][start:end] == site["expression"].encode(), "Source location changed.")
-        lines[line] = lines[line][:start] + changes[index] + lines[line][end:]
-    result = b"".join(lines)
-    compile(result, plan["file"], "exec")
-    return result
+def verify_listing(directory, targets):
+    """Check recovery against the actual responses, including any previously skipped page."""
+    feed = read_json_payload(directory / "feed.json")
+    records = list(listing(feed))
+    for target in targets:
+        if target["dimension"] != "discovery":
+            continue
+        if target.get("continuation"):
+            require(target["continuation"] in {c["url"] for c in feed["calls"]}
+                    and not _continuation(feed), "Pagination still incomplete.")
+        matches = [record for url, record in records if url == target["url"]]
+        require(len(matches) == 1 and any(isinstance(v, str) and _normalize(v) == target["expected"]
+                                         for v in matches[0].values()), "Unconfirmed listing identity.")
 
 
 def target_results(jobs, targets):
@@ -371,6 +340,7 @@ def retain_jobs(original, row):
         job = by_url.get(identity_url(previous["url"]))
         require(job and not job.get("identity_ambiguous") and not previous.get("identity_ambiguous")
                 and matches_posting(job, previous) and job["title"] == previous["title"]
+                and set(previous["matched_terms"]) <= set(job["matched_terms"])
                 and (not previous.get("posting_id") or job.get("posting_id") == previous["posting_id"]),
                 "A previous vacancy was lost or changed.")
         if description_status(previous.get("description")) == "usable":
@@ -379,12 +349,14 @@ def retain_jobs(original, row):
                     "Previously usable role text was lost.")
 
 
-def validate_sample(before, after, inputs):
+def validate_sample(before, after, inputs, *, reproducing=False):
     """Require the same retrieval scope and all previously known positives."""
     original, old = before
     row, result = after
-    require(row["status"] == "complete" and row["candidates"] and row["search_terms_tried"] == inputs["terms"]
-            and not row["limitations"] and not row["description_coverage"]["failure_reasons"]
+    require((row["status"] == "complete" and not row["limitations"]
+             or reproducing and _parse_failure(original) and _parse_failure(row))
+            and (row["candidates"] or reproducing) and row["search_terms_tried"] == inputs["terms"]
+            and not row["description_coverage"]["failure_reasons"]
             and row["enumerated_jobs"] >= original["enumerated_jobs"]
             and len(row["candidates"]) >= len(original["candidates"]), "Incomplete, blocked or smaller sample.")
     retain_jobs(original, row)
@@ -411,41 +383,76 @@ def activate(path, original, proposed):
             handle.flush()
             os.fchmod(handle.fileno(), path.stat().st_mode & 0o777)
             os.fsync(handle.fileno())
+            # Timestamp-based .pyc validation only checks integer seconds and size.
+            stamp = int(path.stat().st_mtime)
+            if len(original) == len(proposed) and stamp == int(temp.stat().st_mtime):
+                os.utime(temp, (stamp + 1, stamp + 1))
             require(path.resolve() == path and path.read_bytes() == original, "Conflicting local provider edit.")
             os.replace(temp, path)
         finally:
             temp.unlink(missing_ok=True)
 
 
+def registrations(path):
+    return {mode: {"requires": list(adapter.requires), "emits_candidates": adapter.emits_candidates,
+                   "options": {k: v.__name__ for k, v in (adapter.options_schema or {}).items()}}
+            for mode, adapter in load_registry().items() if adapter.discover.__code__.co_filename == str(path)}
+
+
 def attest(directory, mode):
     path = provider_file(mode)
-    write_json_atomic(directory / "provider.json", {"path": str(path), "sha256": file_fingerprint(path)})
+    write_json_atomic(directory / "provider.json", {
+        "path": str(path), "sha256": file_fingerprint(path), "registrations": registrations(path),
+    })
 
 
-def replay(directory: Path):
-    """Run the actual registered adapter on a frozen listing, without enrichment."""
-    from discover.track_filters import filter_coverage_for_track
+def replay(directory: Path, extra: Path | None):
+    """Replay the original calls, supplementing only genuinely new requests."""
+    from discover.pacing import RequestDeferred
 
     inputs = read_json_payload(directory / "inputs.json")
-    feed = read_json_payload(directory / "feed.json")
     source, = runner.load_track_config(inputs["track"], directory)[0]
-    calls = []
+    original = read_json_payload(directory / "feed.json")["calls"]
+    calls = read_json_payload(extra / "feed.json")["calls"] if extra else original
+    expected = Counter(c["key"] for c in calls)
+    require(expected >= Counter(c["key"] for c in original), "A baseline request was lost.")
+    replies = {}
+    for batch in (calls, original):
+        seen = Counter()
+        for call in batch:
+            key = call["key"]
+            replies[key, seen[key]] = call["response"]
+            seen[key] += 1
 
-    def fixture(*args, **kwargs):
-        require(not calls, "Regression requested an unexpected second response.")
-        calls.append(True)
-        return feed["payload"]
+    def run(interrupt=None):
+        used = Counter()
 
-    require(feed["method"] in {"fetch_json", "post_json"}, "Unsupported regression transport.")
-    with (patch.object(http, feed["method"], fixture),
-          patch.object(http, "_fetch", side_effect=ValueError("Unexpected regression request."))):
-        coverage = load_registry()[source.discovery_mode].discover(source, inputs["terms"], 10)
-    require(calls and coverage.status == "complete" and coverage.search_terms_tried == inputs["terms"],
-            "Regression could not reproduce provider execution.")
-    filtered = filter_coverage_for_track(inputs["track"], coverage, rules=inputs["rules"])
+        def fixture(request, *args, **kwargs):
+            key = _request_key(request, kwargs)
+            occurrence = key, used[key]
+            used[key] += 1
+            if occurrence == interrupt:
+                raise RequestDeferred("Verification interrupted a page request.")
+            return deepcopy(replies[occurrence])
+
+        with patch.object(http, "_fetch", fixture):
+            result = core.discover_source(source, inputs["terms"].copy(), 10)
+        return used, result
+
+    used, coverage = run()
+    sample = runner.coverage_to_dict(coverage)
+    require(used == expected and coverage.search_terms_tried == inputs["terms"]
+            and (coverage.status == "complete" and not coverage.limitations
+                 or not extra and _parse_failure(sample)), "Incomplete or inconsistent replay.")
+    if extra:
+        # Include reads introduced by the repair, beyond the standard fixture contracts.
+        for key in replies:
+            _, interrupted = run(key)
+            require(interrupted.status in {"partial", "failed"},
+                    "Provider concealed an interrupted request.")
     print(json.dumps({"provider": file_fingerprint(provider_file(source.discovery_mode)),
-                      "sample": runner.coverage_to_dict(filtered)}))
+                      "sample": sample}))
 
 
 if __name__ == "__main__":
-    replay(Path.cwd())
+    replay(Path.cwd(), Path(sys.argv[1]) if len(sys.argv) > 1 else None)

@@ -61,10 +61,11 @@ against a temporary track and local server. Demonstrate both recovery of the
 specific missing posting and refusal of a misleading pass. Preserve the
 boundary between maintenance, onboarding and scheduled health observations.
 For [local provider repair](docs/architecture.md#local-provider-repair), use
-a temporary installation and replace the fixed model transport there. Prove
-that the raw adapter fails the regression before the patch and passes after
-it. Verify zero dispatch for weak evidence and isolation from operational
-state. Keep private captures, proposed patches and credentials out of Git.
+a temporary installation, loopback site and fake coding CLI. Prove that the
+raw adapter and focused test fail before the patch and pass after it. Test
+unchanged verification files, no dispatch for weak evidence, separate
+activation and preserved operational state. Keep private captures, staged
+patches and credentials out of Git.
 
 ## Docs placement
 

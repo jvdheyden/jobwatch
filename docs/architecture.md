@@ -837,88 +837,115 @@ ranks or delivers. Only a separate provider authorization can start coding.
 
 ### Local provider repair
 
-The curation conversation supplies informed consent. A check can identify
-one provider plan through `provider_repair.py` and `decide_repair`.
-The original evaluator strategy must support provider work. In addition
-to a demonstrated omission with role text from the official vacancy, a
-missing independent posting can qualify when its matching title appears
-in the actual listing under a corroborated alternate field. This extra
-input to the decision is private to maintenance. Rules, native filters or
-a title outside the current terms prevent automatic title repair. The
-first implementation handles one bounded JSON listing response (up to
-2 MiB serialized). Broader parser changes and pagination remain unsupported.
+[Interactive site maintenance](source-health.md#automatic-local-repair) separates
+permission to **attempt** a repair from permission to **activate** a particular
+verified change. The curation conversation handles informed consent. Digests
+pin versions of local evidence and code. Neither a ticket nor an agent message
+grants permission. Scheduled discovery never dispatches a repair.
 
-The check has distinct `provider_approvals.stage` and
-`provider_approvals.activate` digests over action, scope, model policy,
-budget, module bytes, possible edits, targets and the original evidence.
-Both use the same exclusive claim as configuration repair. The coordinator
-requires the track in the installation being changed. Every dispatch
-revalidates the latest local-day claim, episode, input snapshot, eligibility
-and fresh evidence, including same-day missing and present canaries.
+#### Evidence and scope
 
-The manual and maintenance paths share `CodingLoop` for bounded launches,
-activity monitoring, structured handoffs, failure classification and
-postmortems. Maintenance has at most two calls of 600 seconds with a
-90-second idle limit. Only independently measured partial progress with
-a still-eligible remaining defect permits another attempt. Each attempt
-has one fresh reproduction and at most one fresh patched verification.
-Both use the maintenance worker with its discovery deadline (at most
-1,800 seconds per run), normal request policy, enrichment limits and
-40-request evaluator budget. No model reviewer participates in repair.
-Offline replay has a 30-second limit per run and provider contracts 120 seconds.
+The maintenance worker records the raw registered adapter output before track
+filtering and common enrichment. It observes successful HTTP calls through
+`discover.http`, preserving the ordinary pacing policy. A usable replay needs
+the complete sequence within 64 calls and 4 MiB of serialized response data.
+Request keys include method, URL, headers, body and decoding mode. Headers and
+POST bodies contribute only to the fingerprint. Browser-only navigation or
+uncaptured responses cannot establish a passing replay.
 
-The trusted computing base includes the local installation, Python, tests
-and fixed HTTPS transport. The coding model has **no local process or
-tools**. Existing general coding CLIs have filesystem, command or network
-capabilities unsuitable for this role. With Codex policy, a fixed
-`repair_model.py` client runs under isolated Python with site imports off,
-empty environment and a private empty working directory. It uses the
-OpenAI Responses endpoint without redirects or tools. Only that client
-receives the API key from the coordinator over stdin. The request to the
-model contains selected extraction expressions, permitted field names and
-bounded retry feedback. There is no executable override or CLI fallback.
-The API account must have access to the selected model. Other providers or
-missing credentials stop locally.
+`provider_repair.py` uses the evaluator and `source_repair.decide_repair`.
+A proposal requires a specific defect with an independently testable outcome.
 
-The model selects field additions at numbered syntax sites. The parent
-regenerates one module from existing lookups and an allowlist of title or
-description keys corroborated against the feed. It accepts no free-form Python,
-paths or tests. A private regression replays the captured response through
-the registered adapter before enrichment. Each target must fail on the
-original and pass on the patch. A fresh copy of the scripts and tests
-without bytecode caches runs registry extraction and pacing contracts for
-the modes sharing the module. Discovery records the registered callable's
-source path and digest. Verification checks raw and enriched results,
-official role excerpts, posting identities, full terms, enumeration and
-independent canaries. The vacancy probe requires one current structured
-JobPosting with matching URL, title and omitted role text. The check, fresh
-reproduction and patched verification all use the same paced probe.
-Each attempt inherits the posting IDs learned for each vacancy URL in the
-original check (including a refresh of an older canary) and all later
-samples. A missing ID cannot erase a known ID.
-The feed, registered provider, canaries and structured vacancy must agree
-where IDs are available. For a missing description, the evaluator and
-structured vacancy check inspect the same paced response. Verification
-maps the exact section selected by the classifier back to the original
-Unicode text and compares it with the structured posting, feed and
-recovered body. An ambiguous section stops the repair.
-Both frozen and fresh samples must retain the previous usable role text.
-Each attempt records outstanding targets separately, including when its
-overall sample is inconclusive. An unresolved list of `null` means a new
-candidate could not be assessed.
+- An omitted posting needs an independent live in-scope canary matching
+  existing terms, without ambiguous rules or native filters. The listing must
+  contain its URL and title, or show an unvisited same-origin continuation.
+  A captured listing can establish a parser failure even when no candidates
+  were emitted. A missed canary or failed acquisition alone cannot.
+- A description needs demonstrated missing duties or qualifications. The
+  evaluator and corroboration use the same paced vacancy response. The final
+  URL, one current structured JobPosting, title and original Unicode span of
+  the omitted section must agree. A closure notice or conflicting posting ID
+  stops verification. Known IDs persist across the check, retries and fresh
+  probes even if later samples omit them.
 
-A verified diff stays private for `stage`. For `activate`, under a
-cross-track provider lock and the input locks, the parent rechecks evidence
-and module bytes. One same-directory atomic replacement changes only that
-module. A scheduled process sees the old or the new file. Ordinary editors
-do not participate in advisory locking, so avoid editing during the final
-replacement. The original, proposed diffs and per-attempt evidence remain
-private. `summary.json` includes the parent check, authorized scope,
-attempts, regression, contract and live results, unresolved jobs,
-`patch_state` and outcome. History compares current bytes with the candidate
-even after interruption. These are private local records containing source
-data. They carry no publication permission and are unsuitable for sharing
-without separate sanitization and review.
+`repair-provider` consumes the latest same-day check's `provider_approval`
+under the same single-use claim as configuration repair. The check binds
+the source, episode, input snapshot, evidence, provider file, CLI selection
+and budget. The coordinator revalidates the original authorization and freshly
+reproduces the defect before each dispatch. No reviewer runs during repair.
+
+#### Trusted local development
+
+Manual integration and repair share the coding command, model policy,
+structured handoff, `CodingLoop` watchdog, failure classification and
+postmortems. Maintenance has a separate prompt and a maximum of two CLI
+invocations, each limited to 600 seconds with a 90-second idle timeout.
+A failed focused test, failed contract or remaining eligible omission can
+lead to one retry using the previous change and verification feedback.
+Handoffs, timeouts, unauthorized paths, changing scope or inconclusive
+acquisition stop the attempt. The queue retains its own configuration,
+selection and evaluation workflow.
+
+`repair_workspace.py` makes a temporary copy of development files without
+a Git directory or push remote. It supplies effective search terms, target
+identities and bounded excerpts from the selected site. Track files, settings,
+private history, profile, logs and delivery secrets are excluded. Site data,
+CLI messages and generated tests are untrusted evidence. The configured
+Codex, Claude or Gemini CLI keeps its login and normal coding permissions.
+Codex uses workspace-write with the Git repository check disabled for this
+copy. Claude uses the configured tools and permission mode. Gemini honors
+the configured approval and sandbox settings, including the integration
+defaults of automatic approval and no sandbox.
+
+This assumes a trusted local developer, CLI, plugins, Python environment
+and generated code. The workspace prevents accidental edits through ordinary
+relative paths. It is **not an OS security boundary**. Local commands and
+generated Python can access resources permitted by the account, including
+credentials and network services. No container or separate API account is
+required. Review the diff before installation. Jobwatch neither configures
+a publication destination nor commits, pushes or opens a PR.
+
+#### Independent verification and activation
+
+The coordinator compares the workspace with its starting files and accepts
+only the registered provider module and a new self-contained pytest. Links,
+changed contracts and unrelated edits stop the repair. Verification uses
+separate clean copies populated from the installation snapshot. Generated
+tests run separately from trusted contracts and discovery.
+
+1. The focused regression must fail on an assertion against the original
+   implementation and pass against the proposed one with the same test cases.
+   Existing registry, transport and pacing contracts and the capability suites
+   declared for the affected modes run with the candidate module.
+2. Fresh targeted discovery checks the loaded provider path, bytes and
+   registrations, then reevaluates with current vacancy probes. Each worker
+   has the usual discovery budget capped at 1,800 seconds and a 40-request
+   evaluator budget. Verification compares both raw and enriched results.
+3. Independent replay requires every target to fail on the original raw
+   adapter and pass on the patch. Original responses take precedence.
+   Additional detail or pagination reads use the newly captured responses.
+   Replays reject missing requests, unreported interruptions and loss of
+   existing jobs, matches or usable role text. The sample must preserve
+   retrieval scope, enumeration and known positives. An explicit skipped
+   continuation must be fetched and the vacancy found. Description and
+   listing outcomes remain separate.
+
+The private repair summary records per-attempt evidence, the original
+problem, unresolved targets, proposed bytes and diff, test, other configured
+sources sharing the provider, limitations and a distinct `activation_approval`.
+It can explain an unsuccessful or inconclusive attempt without any new calls.
+A staged patch leaves the installation unchanged.
+
+`activate-provider` uses the repair run ID and this second digest. Under
+the input locks and a cross-track provider lock, it checks the latest
+same-day evidence, scope, shared impact, verification dependencies,
+staged files and current original bytes. It spends a separate claim and
+atomically replaces just the provider, preserving file permissions.
+It requires no CLI or network. A subsequent discovery uses the new module.
+Other editors do not honor advisory locks, so avoid editing during the
+final replacement. History links activation to the repair and compares
+current bytes even after interruption. These private artifacts are unsuitable
+for publication. Neither action updates subscriptions or incident recovery.
 
 ### Source integration artifacts
 
