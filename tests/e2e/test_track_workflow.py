@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import threading
+import time
 
 import pytest
 
@@ -15,6 +16,13 @@ from health.observations import backfill, configured_sources, read_observations
 def workflow(tmp_path, repo_root, run_cmd):
     board = {'jobs': [1, 2], 'later_jobs': [], 'status': 200, 'descriptions': {}}
     class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            message = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            board.setdefault("messages", []).append(message["text"])
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": board["accept"]}).encode())
+
         def do_GET(self):
             if self.path == '/empty':
                 body, status = '<main>No open roles</main>', 200
@@ -34,6 +42,7 @@ def workflow(tmp_path, repo_root, run_cmd):
         def log_message(self, *args):
             pass
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    board["base"] = f"http://127.0.0.1:{server.server_port}"
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     root = tmp_path / 'repo with spaces'
@@ -591,3 +600,78 @@ def test_persistent_source_failure_is_visible_even_without_a_review_queue(workfl
         digest = (root / f"tracks/demo/digests/{day}.md").read_text()
         assert ("⚠️ Local Careers" in digest and "Reminder" in digest) == bool(expected)
         assert (root / f"graph/pages/Demo Job Digest {day}.md").read_text() == digest
+
+
+def test_scheduled_results_survive_closed_chat_and_partial_delivery(workflow, repo_root, run_cmd):
+    root, board, manual = workflow
+    env = os.environ | dict(
+        JOB_AGENT_ROOT=str(root), JOB_AGENT_PROVIDER="codex", JOB_AGENT_BIN=str(repo_root / "tests/e2e/fake_codex.sh"),
+        JOB_AGENT_TODAY="2030-01-15", JOB_AGENT_SCHEDULE_TIME="09:00", JOB_AGENT_CAFFEINATED="1",
+        LOGSEQ_GRAPH_DIR=str(root / "graph"), JOB_AGENT_SMTP_TLS="none", JOB_AGENT_SMTP_HOST="fake",
+        JOB_AGENT_SMTP_FROM="from@example.org", JOB_AGENT_SMTP_TO="to@example.org",
+        JOB_AGENT_TELEGRAM_BOT_TOKEN_CMD="printf fixture", JOB_AGENT_TELEGRAM_CHAT_ID="demo",
+        JOB_AGENT_TELEGRAM_API_BASE=board["base"],
+    )
+    launcher = [str(root / ".venv/bin/python"), str(root / "scripts/start_source_integration.py"), "--track", "demo"]
+    launched = run_cmd(*launcher, "--source", "local", env=env, cwd=root)
+    assert launched.returncode == 0, launched.stderr
+    batch = json.loads(launched.stdout)["batch_id"]
+    store = root / "artifacts/maintenance/demo"
+    progress = store / "batches" / batch / "progress.json"
+    for _ in range(200):
+        if json.loads(progress.read_text())["status"] == "completed":
+            break
+        time.sleep(.05)
+    original = progress.read_bytes()
+    board["jobs"] = []
+    day = "2030-01-16"
+    title = "Job site integration results"
+    local = root / f"tracks/demo/digests/{day}.md"
+    result, log = manual(day)
+    assert result.returncode == 0, log
+    assert title not in local.read_text() and not (store / "reporting.json").exists()
+    structured = root / f"artifacts/digests/demo/{day}.json"
+    saved = structured.read_bytes()
+    (root / "scripts/smtplib.py").write_text("""
+import json
+class SMTP:
+    def __init__(self, host, port):
+        assert host == "fake"
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        pass
+    def send_message(self, message, **kwargs):
+        with open("emails", "a") as out:
+            print(json.dumps([p.get_content() for p in message.walk() if not p.is_multipart()]), file=out)
+        return {}
+""")
+    (root / ".schedule.local").write_text("daily 08:00 track demo --delivery logseq --delivery email --delivery telegram\n")
+
+    def scheduled(stamp):
+        env.update(JOB_AGENT_TODAY=stamp, JOB_AGENT_SCHEDULE_DATE=stamp, JOB_AGENT_JOURNAL_DATE=stamp.replace("-", "_"))
+        return run_cmd("bash", str(root / "scripts/run_scheduled_jobs.sh"), env=env, cwd=root)
+
+    board["accept"] = False
+    assert scheduled(day).returncode != 0
+    assert structured.read_bytes() == saved and title.encode() not in saved
+    assert local.read_text().count(title) == 1 and "2030-01-15" in local.read_text()
+    assert (root / f"graph/pages/Demo Job Digest {day}.md").read_bytes() == local.read_bytes()
+    text, html = json.loads((root / "emails").read_text().splitlines()[0])
+    for body in (text, html, board["messages"][0]):
+        assert body.count(title) == 1 and "1 passed basic checks only" in body
+    result, log = manual(day)
+    assert result.returncode == 0, log
+    assert local.read_text().count(title) == 1
+    assert (root / "graph/journals/2030_01_16.md").read_text().count("Demo Job Digest") == 1
+    board["accept"] = True
+    assert scheduled("2030-01-17").returncode == 0
+    assert title not in (root / "tracks/demo/digests/2030-01-17.md").read_text()
+    assert board["messages"][-1].count(title) == 1
+    assert title not in (root / "emails").read_text().splitlines()[-1]
+    assert scheduled("2030-01-18").returncode == 0
+    assert title not in board["messages"][-1]
+    assert title not in (root / "emails").read_text().splitlines()[-1]
+    report = run_cmd(*launcher, "--results", env=env, cwd=root)
+    assert json.loads(report.stdout)["counts"] == {"basic": 1}
+    assert progress.read_bytes() == original and not (root / "agent-invocations.txt").exists()

@@ -187,6 +187,13 @@ that obsolete invocations fail without touching state. Keep the first preview
 and ordinary scheduled runs independent. Offline results cannot establish
 live CLI permissions or model quality.
 
+For result reporting, run `tests/integration/test_integration_results.py`
+and `tests/e2e/test_track_workflow.py` alongside the batch and health
+delivery suites. Use temporary tracks and recording transports. Include
+next-day results, no new jobs, overlapping work, partial delivery, a lost
+acknowledgment and an unchanged same-day digest. Inspect the structured
+digest and operational state separately from subscriber output.
+
 ## Workflow and agent assurance
 
 Integration tests exercise persistent state across complete, failed, partial and

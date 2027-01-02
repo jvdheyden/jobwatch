@@ -78,6 +78,14 @@ def test_mixed_batch_keeps_history_and_installed_quality_separate(site, monkeypa
     assert read(site.state)["sources"]["board"]["last_checked"] == TODAY
     before, calls = site.state_files(), list(site.requests)
     assert result == cli(site, "--status", batch["batch_id"])
+    report = cli(site, "--results")
+    assert report["batch_id"] == batch["batch_id"] and report["other_queued"] == 1
+    assert report["counts"] == {"settings": 1, "basic": 1, "failed": 1}
+    assert report["items"][1]["descriptions"]["usable"] == 1
+    assert report["items"][1]["enumerated"] == 2
+    assert cli(site, "--results", "decisions")["items"] == [report["items"][0]]
+    assert report["items"][0]["decision"] == "review"
+    assert all(marker not in json.dumps(report) for marker in ["noise", "http", "systems", "approved", "logs/"])
     assert site.state_files() == before and calls == site.requests
     assert all((site.root / row["log_path"]).is_file() for row in result["items"])
     assert cli(site, "--source", "board", "--force")["status"] == "empty"
@@ -86,6 +94,12 @@ def test_mixed_batch_keeps_history_and_installed_quality_separate(site, monkeypa
     assert check["diagnosis"]["diff"]["search_terms"]["after"]["terms"] == ["systems", "Privacy"]
     assert cli(site, "--source", "good")["status"] == "empty"
     assert cli(site, "--source", "good", "--force", foreground=True)["results"]["good"]["matched"] == 1
+    assert cli(site, "--results")["batch_id"] == batch["batch_id"]
+    monkeypatch.setenv("JOB_AGENT_TODAY", "2026-02-05")
+    old = cli(site, "--results", batch["batch_id"])
+    assert old["counts"] == report["counts"]
+    assert old["items"][0]["decision"] == "expired"
+    assert old["items"][1]["decision"] == "superseded"
 
 
 @pytest.mark.parametrize("effective", [True, False])
@@ -101,6 +115,7 @@ def test_apply_requires_exact_current_approval_and_private_verification(site, ef
     item, = wait(site, batch["batch_id"])["items"]
     assert item["maintenance_status"] == ("applied" if effective else "failed"), item
     assert item["proposed_settings_active"] is effective
+    assert cli(site, "--results")["counts"] == {("applied" if effective else "failed_action"): 1}
     if effective:
         assert read(site.config)["sources"][0]["search_terms"]["terms"] == ["systems", "Privacy"]
         assert info(site)["quality_level"] == "configured"
@@ -131,6 +146,7 @@ def test_simultaneous_starts_claim_once_and_preserve_unrelated_state(site):
         assert entered.wait(5)
         batch = next(r["batch_id"] for r in results if "batch_id" in r)
         assert cli(site, "--status", batch)["items"][0]["status"] == "running"
+        assert cli(site, "--results", batch)["counts"] == {"running": 1}
         state = read(site.state)
         state["sources"]["unrelated"] = {"last_checked": TODAY}
         state["sources"]["good"]["last_checked"] = TODAY
@@ -208,6 +224,8 @@ def test_interrupted_quality_work_never_replays_and_resume_requires_authority(si
             if saved["status"] != "running":
                 break
         assert saved["status"] == ("interrupted" if kill else "cancelled")
+        report = cli(site, "--results")
+        assert report["status"] == saved["status"] and report["counts"]["queued"] == 2
         assert saved["remaining"] == ["second", "third"] and saved["used"]["models"] == 1
     finally:
         release.set()
@@ -219,6 +237,7 @@ def test_interrupted_quality_work_never_replays_and_resume_requires_authority(si
     final = wait(site, batch)
     assert final["used"]["quality"] == 2
     assert [i["status"] for i in final["items"]] == ["interrupted", "completed", "budget_exhausted"]
+    assert cli(site, "--results")["status"] == "completed"
     assert len((site.root / "agents").read_text().splitlines()) == 1
     assert site.requests.count("/slow") == 1 and "/third" not in site.requests
 
@@ -248,10 +267,15 @@ def test_background_repair_is_bounded_and_only_separate_activation_installs(boar
     assert cli(board, "--source", "board", "--force")["status"] == "empty"
     staged = board.run("history")["attempts"][0]
     assert staged["outcome"] == "pass"
+    report = cli(board, "--results", "decisions")
+    assert report["counts"] == {"staged": 1}
+    assert report["items"][0]["provider_matches_now"] is False
     board.run("activate-provider", *activate(staged))
     board.run("activate-provider", *activate(staged), code=1)
     installed, = cli(board, "--status", batch["batch_id"])["items"]
     assert installed["provider_matches_now"] and not installed["current"]
+    assert cli(board, "--results")["counts"] == {"installed": 1}
+    assert not cli(board, "--results", "decisions")["items"]
     assert len(board.calls.read_text().splitlines()) == result["used"]["coding"] == 1
     again = cli(board, "--source", "board")
     assert wait(board, again["batch_id"])["items"][0]["matched"] == 3

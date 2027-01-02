@@ -10,6 +10,7 @@ from datetime import date
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 from urllib import error, request
@@ -17,6 +18,7 @@ from urllib import error, request
 from digest_email import DEFAULT_RANKED_LIMIT, DigestEmailError, load_json_payload, render_digest_email
 from digest_json import digest_artifact_path
 from health.notifications import digest_notices
+from integration_delivery import Delivery
 from runtime_env import RuntimeEnvError, apply_runtime_env
 
 
@@ -26,6 +28,10 @@ TELEGRAM_MESSAGE_LIMIT = 3900
 
 class DigestTelegramError(ValueError):
     """Raised when Telegram digest delivery fails."""
+
+
+class MessageRejected(DigestTelegramError):
+    """The API explicitly declined this part."""
 
 
 @dataclass(frozen=True)
@@ -64,18 +70,24 @@ def main() -> int:
     digest_path = Path(args.digest_input) if args.digest_input else digest_artifact_path(args.track, args.date, root=root)
     ranked_path = Path(args.ranked_input) if args.ranked_input else root / "shared" / "ranked_jobs" / f"{args.track}.json"
 
+    delivery = None
     try:
         digest_payload = load_json_payload(digest_path)
         ranked_payload = load_json_payload(ranked_path) if ranked_path.exists() else None
+        delivery = Delivery(root, args.track, args.date, digest_payload, "telegram",
+                            enabled=not (args.dry_run or args.digest_input or args.ranked_input))
         rendered = render_digest_email(
             digest_payload,
             ranked_payload,
             ranked_limit=args.ranked_limit,
             as_of=date.fromisoformat(args.date),
             health_notices=digest_notices(root, args.track, args.date, run_id, digest_payload),
+            integration_results=delivery.lines,
         )
         messages = render_telegram_messages(rendered.subject, rendered.body)
     except (DigestEmailError, DigestTelegramError) as exc:
+        if delivery:
+            delivery.finish(sent=False)
         print(f"send_digest_telegram.py: {exc}", file=sys.stderr)
         return 1
 
@@ -87,13 +99,17 @@ def main() -> int:
             print(message)
         return 0
 
+    config = None
     try:
         config = load_telegram_config(os.environ)
-        send_telegram_messages(config, messages)
+        send_telegram_messages(config, messages, delivery=delivery)
     except DigestTelegramError as exc:
+        if config is None:
+            delivery.finish(sent=False)
         print(f"send_digest_telegram.py: {exc}", file=sys.stderr)
         return 1
 
+    delivery.finish(sent=True)
     return 0
 
 
@@ -166,9 +182,14 @@ def split_telegram_text(text: str, *, limit: int) -> list[str]:
     return [chunk for chunk in chunks if chunk]
 
 
-def send_telegram_messages(config: TelegramConfig, messages: Sequence[str]) -> None:
-    for message in messages:
-        send_telegram_message(config, message)
+def send_telegram_messages(config: TelegramConfig, messages: Sequence[str], *, delivery=None) -> None:
+    for index, message in enumerate(messages):
+        try:
+            send_telegram_message(config, message)
+        except MessageRejected:
+            if delivery and index == 0:
+                delivery.finish(sent=False)
+            raise
 
 
 def send_telegram_message(config: TelegramConfig, text: str) -> None:
@@ -192,9 +213,11 @@ def send_telegram_message(config: TelegramConfig, text: str) -> None:
     except error.HTTPError as exc:
         detail = _telegram_error_detail(exc.read())
         suffix = f": {detail}" if detail else ""
-        raise DigestTelegramError(f"Telegram API returned HTTP {exc.code}{suffix}") from exc
+        failure = MessageRejected if 400 <= exc.code < 500 else DigestTelegramError
+        raise failure(f"Telegram API returned HTTP {exc.code}{suffix}") from exc
     except error.URLError as exc:
-        raise DigestTelegramError(f"Telegram API request failed: {exc.reason}") from exc
+        failure = MessageRejected if isinstance(exc.reason, (ConnectionRefusedError, socket.gaierror)) else DigestTelegramError
+        raise failure(f"Telegram API request failed: {exc.reason}") from exc
 
     try:
         decoded = json.loads(response_body.decode("utf-8"))
@@ -204,7 +227,8 @@ def send_telegram_message(config: TelegramConfig, text: str) -> None:
     if not isinstance(decoded, dict) or decoded.get("ok") is not True:
         detail = decoded.get("description") if isinstance(decoded, dict) else None
         suffix = f": {detail}" if detail else ""
-        raise DigestTelegramError(f"Telegram API rejected the message{suffix}")
+        failure = MessageRejected if isinstance(decoded, dict) and decoded.get("ok") is False else DigestTelegramError
+        raise failure(f"Telegram API rejected the message{suffix}")
 
 
 def _secret_from_command(*, command: str, env_var_name: str) -> str:

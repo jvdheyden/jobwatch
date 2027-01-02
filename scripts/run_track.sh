@@ -491,7 +491,8 @@ log "Starting $TRACK daily run"
 log "Discovery phase started"
 
 # Never reuse a previous attempt's health evidence, including on live fallback.
-unset JOBWATCH_HEALTH_RUN_ID
+SCHEDULED_TRACK="${JOBWATCH_SCHEDULED_TRACK:-}"
+unset JOBWATCH_HEALTH_RUN_ID JOBWATCH_SCHEDULED_TRACK JOBWATCH_RESULT_RUN_ID JOBWATCH_RESULT_CHANNELS
 HEALTH_ID="$("$PYTHON_BIN" -c 'from uuid import uuid4; print(uuid4().hex)' 2>/dev/null)" || HEALTH_ID=""
 JOBWATCH_HEALTH_RUN_ID="$HEALTH_ID" \
 "$PYTHON_BIN" "$ROOT/scripts/discover_jobs.py" \
@@ -740,6 +741,10 @@ if [[ -n "$REVIEW_RUN_ID" ]]; then
   RECEIPT_FINGERPRINT="$("$PYTHON_BIN" "$ROOT/scripts/candidate_reviews.py" --root "$ROOT" --track "$TRACK" --date "$TODAY" \
     commit --run-id "$REVIEW_RUN_ID" --fingerprint "$REVIEW_FINGERPRINT" --receipt-fingerprint "$PREPARED_DISCOVERY_ID")"
   log "Validated candidate review receipt and recorded acknowledgments"
+  if [[ "$SCHEDULED_TRACK" == "$TRACK" ]]; then
+    export JOBWATCH_RESULT_RUN_ID="$REVIEW_RUN_ID"
+    export JOBWATCH_RESULT_CHANNELS="${DELIVERY_TARGETS[*]:-}"
+  fi
   if [[ -n "$HEALTH_ID" && "$HEALTH_ID" == "$PREPARED_DISCOVERY_ID" ]]; then
     export JOBWATCH_HEALTH_RUN_ID="$HEALTH_ID"
     source_health finalize --review-id "$REVIEW_RUN_ID" --fingerprint "$REVIEW_FINGERPRINT" \

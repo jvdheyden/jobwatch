@@ -101,7 +101,12 @@ can test regression but cannot certify independent coverage.
    even when discovery reports complete execution. Model review is off by
    default. Never treat a queue hint or ticket as permission for changes.
    Use [interactive maintenance](../.agents/skills/existing-source-curation/SKILL.md#interactive-maintenance)
-   for each decision. Keep scheduled runs independent.
+   for each decision. At setup wrap-up read `--results BATCH` once without
+   waiting. The next valid scheduled digest after completion can summarize
+   the work. With or without scheduling, answer “How did those checks go?”
+   with `start_source_integration.py --track T --results`. Use
+   `--results decisions` for current and expired proposals. These reads
+   never consume a digest notice. Scheduled reporting only uses saved facts.
 5. Report **configured**, **basic support**, or **independently verified sample**.
    A live, in-scope missing canary warrants investigation. A found example
    establishes only sampled coverage. Report description gaps separately,

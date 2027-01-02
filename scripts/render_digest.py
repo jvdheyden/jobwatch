@@ -19,6 +19,7 @@ from digest_json import (
     render_digest_markdown,
 )
 from health.notifications import digest_notices, markdown_section
+from integration_delivery import publish_markdown
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -47,8 +48,12 @@ def main() -> int:
     latest_output_path.parent.mkdir(parents=True, exist_ok=True)
     run_id = "" if args.input_path else os.environ.get("JOBWATCH_HEALTH_RUN_ID", "")
     notices = digest_notices(ROOT, args.track, args.date, run_id, payload)
-    output_path.write_text(render_digest_markdown(payload) + markdown_section(notices))
+    body = render_digest_markdown(payload) + markdown_section(notices)
     shutil.copyfile(input_path, latest_output_path)
+    if args.input_path or args.output_path or args.latest_output_path:
+        output_path.write_text(body)
+    else:
+        publish_markdown(ROOT, args.track, args.date, payload, output_path, body)
     return 0
 
 

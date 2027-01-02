@@ -83,15 +83,20 @@ if [[ ! -f "$DIGEST" ]]; then
   exit 0
 fi
 
-{
-  cat "$DIGEST"
-} > "$PAGE_FILE"
+# Serialize the daily copy and link check even for overlapping manual runs.
+python3 - "$DIGEST" "$PAGE_FILE" "$JOURNAL_FILE" "$PAGE_NAME" <<'PY'
+import fcntl
+from pathlib import Path
+import sys
 
-if ! grep -Fqx -- "- New [[${PAGE_NAME}]]" "$JOURNAL_FILE" 2>/dev/null; then
-  {
-    if [[ -s "$JOURNAL_FILE" ]]; then
-      echo
-    fi
-    echo "- New [[${PAGE_NAME}]]"
-  } >> "$JOURNAL_FILE"
-fi
+_, digest, page, journal, name = sys.argv
+link = f"- New [[{name}]]".encode()
+with open(journal, "a+b") as handle:
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    Path(page).write_bytes(Path(digest).read_bytes())
+    handle.seek(0)
+    existing = handle.read()
+    if link not in existing.splitlines():
+        handle.write((b"\n" if existing else b"") + link + b"\n")
+        handle.flush()
+PY

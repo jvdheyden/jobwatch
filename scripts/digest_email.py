@@ -18,6 +18,7 @@ from digest_json import (
     track_display_name,
 )
 from health import wording
+from integration_results import TITLE as RESULTS_TITLE
 
 
 # None means "show every ranked job" (no cap). Callers may still pass an
@@ -96,6 +97,7 @@ def render_digest_email(
     as_of: date | None = None,
     recent_days: int = RECENT_CUTOFF_DAYS,
     health_notices: tuple[str, ...] = (),
+    integration_results: tuple[str, ...] = (),
 ) -> RenderedDigestEmail:
     if ranked_limit is not None and ranked_limit < 1:
         raise DigestEmailError("ranked_limit must be at least 1")
@@ -135,6 +137,9 @@ def render_digest_email(
         if tip := wording.guidance(health_notices):
             lines.extend([tip, ""])
 
+    if integration_results:
+        lines.extend([RESULTS_TITLE, *integration_results, ""])
+
     lines.extend(["New jobs"])
     if new_roles:
         for index, role in enumerate(new_roles, start=1):
@@ -163,6 +168,7 @@ def render_digest_email(
         ranked_limit=ranked_limit,
         status_counts=status_counts,
         health_notices=health_notices,
+        integration_results=integration_results,
     )
 
     return RenderedDigestEmail(
@@ -549,6 +555,7 @@ def _render_html_email(
     ranked_limit: int | None,
     status_counts: dict[str, int],
     health_notices: tuple[str, ...],
+    integration_results: tuple[str, ...],
 ) -> str:
     date_str = as_of.isoformat() if as_of else date.today().isoformat()
 
@@ -587,13 +594,15 @@ def _render_html_email(
   <ul style="margin:0;padding-left:0;">{items}</ul>
 </div>"""
 
-    if health_notices:
-        items = "".join(f'<li style="margin-bottom:8px;">{_h(notice)}</li>' for notice in health_notices)
-        tip = wording.guidance(health_notices)
+    for heading, notices in ((wording.UPDATES_TITLE, health_notices), (RESULTS_TITLE, integration_results)):
+        if not notices:
+            continue
+        items = "".join(f'<li style="margin-bottom:8px;">{_h(notice)}</li>' for notice in notices)
+        tip = wording.guidance(notices) if heading == wording.UPDATES_TITLE else ""
         tip_html = f'<p style="font-size:13px;line-height:1.55;color:#475569;">{_h(tip)}</p>' if tip else ""
         actions_html += f"""
 <div style="margin-top:24px;">
-  <h2 style="margin:0 0 10px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:#9ca3af;">{wording.UPDATES_TITLE}</h2>
+  <h2 style="margin:0 0 10px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:#9ca3af;">{heading}</h2>
   <ul style="margin:0;padding-left:0;list-style:none;font-size:14px;line-height:1.6;color:#374151;">{items}</ul>
   {tip_html}
 </div>"""

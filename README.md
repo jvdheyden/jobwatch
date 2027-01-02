@@ -207,8 +207,16 @@ next three sites while we set up delivery.” Jobwatch returns a batch ID and
 log paths. You can close the conversation and ask how the checks went later.
 The local computer must stay on. Scheduled runs never start or resume this work.
 
+Setup checks progress once before wrapping up. When a batch finishes,
+look for **Job site integration results** in the next scheduled digest,
+even on a day with no new jobs. If you skip scheduling, ask “How did
+those site checks go?” or “Which sites need me?” in a new chat. You
+don't need the batch ID. There is no separate completion message.
+
 ```bash
 ./.venv/bin/python scripts/start_source_integration.py --track T --limit 3
+./.venv/bin/python scripts/start_source_integration.py --track T --results
+./.venv/bin/python scripts/start_source_integration.py --track T --results decisions
 ./.venv/bin/python scripts/start_source_integration.py --track T --status BATCH
 ```
 
