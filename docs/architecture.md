@@ -928,10 +928,13 @@ tests run separately from trusted contracts and discovery.
    existing jobs, matches or usable role text. The sample must preserve
    retrieval scope, enumeration and known positives. Each candidate must
    report matches from the effective terms. An explicit same-origin next
-   page must be read even when the target is on the first page. Both raw
-   and replayed results must include independently identifiable title
-   matches on newly read listing pages. An unrelated field cannot establish
-   a vacancy title. Description and listing outcomes remain separate.
+   page must be read even when the target is on the first page. Jobwatch
+   recognizes HTML `rel="next"` links and URL pointers in JSON, including
+   nested pagination metadata. For both fresh and frozen responses, check
+   the raw results against independently identifiable matches on every
+   listing page, even when the original parser emitted nothing. An unrelated
+   field cannot establish a vacancy title. Description and listing outcomes
+   remain separate.
 
 The private repair summary records per-attempt evidence, the original
 problem, unresolved targets, proposed bytes and diff, test, other configured

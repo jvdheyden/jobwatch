@@ -80,55 +80,73 @@ def record_feed(directory: Path, source, terms, timeout):
     return coverage
 
 
-def _records(data, base):
-    if isinstance(data, list):
-        for item in data:
-            yield from _records(item, base)
-    elif isinstance(data, dict):
-        for key in ("url", "absolute_url", "hostedUrl", "path", "jobUrl", "applyUrl"):
-            if isinstance(data.get(key), str) and data[key]:
-                yield identity_url(urljoin(base, data[key])), data
+class _ListingLinks(LinkCollector):
+    def __init__(self):
+        super().__init__()
+        self.continuations = []
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if tag in {"a", "link"} and "next" in (attributes.get("rel") or "").lower().split():
+            if attributes.get("href"):
+                self.continuations.append(attributes["href"])
+            return
+        super().handle_starttag(tag, attrs)
+
+
+def _objects(data):
+    if isinstance(data, dict):
+        yield data
+        data = data.values()
+    elif not isinstance(data, list):
+        return
+    for value in data:
+        yield from _objects(value)
+
+
+def _page(call):
+    """Extract independent posting and navigation evidence from the same response."""
+    data, base = call["response"], call["url"]
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            links = _ListingLinks()
+            links.feed(data)
+            records = [(identity_url(urljoin(base, item["href"])), {"title": item["text"]})
+                       for item in links.links if item["text"]]
+            return records, links.continuations
+
+    records, continuations = [], []
+    for item in _objects(data):
+        for key in ("url", "absolute_url", "hostedUrl", "path", "jobUrl", "applyUrl", "positionUrl"):
+            if isinstance(item.get(key), str) and item[key]:
+                records.append((identity_url(urljoin(base, item[key])), item))
                 break
-        for item in data.values():
-            if isinstance(item, (list, dict)):
-                yield from _records(item, base)
+        for key, value in item.items():
+            name = key.lower().replace("_", "").replace("-", "")
+            if name in {"next", "nexturl", "nextpage", "nextpageurl", "nextlink", "@odata.nextlink"}:
+                if isinstance(value, dict):
+                    value = value.get("href") or value.get("url")
+                if isinstance(value, str) and value.strip():
+                    continuations.append(value)
+    return records, continuations
 
 
 def listing(feed):
-    """Read listing evidence independently of the adapter being repaired."""
     for call in feed["calls"]:
-        data, base = call["response"], call["url"]
-        if isinstance(data, str):
-            try:
-                data = json.loads(data)
-            except ValueError:
-                links = LinkCollector()
-                links.feed(data)
-                for link in links.links:
-                    yield identity_url(urljoin(base, link["href"])), {"title": link["text"]}
-                continue
-        yield from _records(data, base)
+        yield from _page(call)[0]
 
 
-def _continuation(feed, visited=None):
-    if visited is None:
-        visited = {call["url"] for call in feed["calls"]}
-    for call in feed["calls"]:
-        data = call["response"]
-        if isinstance(data, str):
-            try:
-                data = json.loads(data)
-            except ValueError:
-                continue
-        if isinstance(data, dict):
-            links = data.get("links")
-            link = data.get("next") or data.get("next_page_url") or data.get("nextPageUrl")
-            if not link and isinstance(links, dict):
-                link = links.get("next")
-            if isinstance(link, str) and link.strip():
-                url = urljoin(call["url"], link)
-                if url not in visited and urlsplit(url)[:2] == urlsplit(call["url"])[:2]:
-                    return url
+def _continuation(feed):
+    # A pointer back to a page already read cannot establish completion.
+    subsequent = set()
+    for call in reversed(feed["calls"]):
+        for link in _page(call)[1]:
+            url = urljoin(call["url"], link)
+            if url not in subsequent and urlsplit(url)[:2] == urlsplit(call["url"])[:2]:
+                return url
+        subsequent.add(call["url"])
     return None
 
 
@@ -317,40 +335,63 @@ def proposal(directory, inputs, row, result, *, known_ids=None):
             "posting_ids": posting_ids(directory, targets, row, result, known_ids or {})}
 
 
+def _indexed(calls):
+    seen = Counter()
+    for call in calls:
+        key = call["key"]
+        yield (key, seen[key]), call
+        seen[key] += 1
+
+
+def _replay_calls(original, fresh):
+    """Use exactly the same request occurrences for replay and independent expectations."""
+    calls = dict(_indexed(fresh))
+    prior = dict(_indexed(original))
+    require(calls.keys() >= prior.keys(), "A baseline request was lost.")
+    calls.update(prior)
+    return calls
+
+
 def verify_listing(baseline, directory, inputs, targets, raw, frozen):
-    """Check page coverage independently of where the named vacancy was recovered."""
-    original = read_json_payload(baseline / "feed.json")
-    feed = read_json_payload(directory / "feed.json")
-    visited = {call["url"] for call in feed["calls"]}
-    require(not _continuation(original, visited) and not _continuation(feed, visited),
-            "Pagination still incomplete.")
-    records = list(listing(feed))
+    original = read_json_payload(baseline / "feed.json")["calls"]
+    fresh = read_json_payload(directory / "feed.json")["calls"]
+    replayed = list(_replay_calls(original, fresh).values())
+    prior = dict(_indexed(original))
+    details = {t["url"] for t in targets if t["dimension"] == "descriptions"}
+    for index, call in _indexed(fresh):
+        if index not in prior and identity_url(call["url"]) not in details:
+            page, _ = _page(call)
+            require(page and all(_listing_title(record) for _, record in page),
+                    "No independent listing evidence for the additional page.")
+    for calls, sample in ((fresh, raw), (replayed, frozen)):
+        _verify_pages(calls, sample, inputs, targets)
+
+
+def _verify_pages(calls, sample, inputs, targets):
+    """A provider can omit jobs even on a previously read page or a rejected response."""
+    details = {t["url"] for t in targets if t["dimension"] == "descriptions"}
+    pages = [call for call in calls if identity_url(call["url"]) not in details]
+    require(not _continuation({"calls": pages}), "Pagination still incomplete.")
+    jobs = {identity_url(job["url"]): job for job in sample["candidates"]}
+    records = list(listing({"calls": pages}))
     for target in targets:
         if target["dimension"] == "discovery":
             matches = [record for url, record in records if url == target["url"]]
             require(len(matches) == 1 and _listing_title(matches[0]) == target["expected"],
                     "Unconfirmed listing identity.")
 
-    # A recovered page has no previous candidates to compare against. Establish
-    # positive matches from the actual response, before track filtering.
-    previous = {call["key"] for call in original["calls"]}
-    details = {t["url"] for t in targets if t["dimension"] == "descriptions"}
-    for call in feed["calls"]:
-        if call["key"] in previous or identity_url(call["url"]) in details:
+    for url, record in records:
+        title = _listing_title(record)
+        role = [description_text(value) for key, value in record.items()
+                if key.lower().replace("_", "") in {"description", "jobdescription", "descriptionhtml", "descriptionplain"}
+                and isinstance(value, str)]
+        if not match_terms(" ".join([title, *role]), inputs["terms"]):
             continue
-        page = list(listing({"calls": [call]}))
-        require(page, "No independent listing evidence for the additional page.")
-        for url, record in page:
-            title = _listing_title(record)
-            require(title, "Unclear title on the additional page.")
-            if not match_terms(title, inputs["terms"]):
-                continue
-            for sample in (raw, frozen):
-                jobs = [job for job in sample["candidates"] if identity_url(job["url"]) == url]
-                require(len(jobs) == 1 and not jobs[0].get("identity_ambiguous")
-                        and _normalize(jobs[0]["title"]) == title
-                        and _same_ids(record.get("id"), record.get("posting_id"), jobs[0].get("posting_id")),
-                        "Missing or conflicting matching job on the additional page: " + url)
+        require(title, "Unclear title for a matching listing.")
+        job = jobs.get(url)
+        require(job and not job.get("identity_ambiguous") and _normalize(job["title"]) == title
+                and _same_ids(record.get("id"), record.get("posting_id"), job.get("posting_id")),
+                "Missing or conflicting matching job on a listing page: " + url)
 
 
 def validate_matches(sample, terms):
@@ -460,14 +501,7 @@ def replay(directory: Path, extra: Path | None):
     original = read_json_payload(directory / "feed.json")["calls"]
     calls = read_json_payload(extra / "feed.json")["calls"] if extra else original
     expected = Counter(c["key"] for c in calls)
-    require(expected >= Counter(c["key"] for c in original), "A baseline request was lost.")
-    replies = {}
-    for batch in (calls, original):
-        seen = Counter()
-        for call in batch:
-            key = call["key"]
-            replies[key, seen[key]] = call["response"]
-            seen[key] += 1
+    replies = _replay_calls(original, calls)
 
     def run(interrupt=None):
         used = Counter()
@@ -478,7 +512,7 @@ def replay(directory: Path, extra: Path | None):
             used[key] += 1
             if occurrence == interrupt:
                 raise RequestDeferred("Verification interrupted a page request.")
-            return deepcopy(replies[occurrence])
+            return deepcopy(replies[occurrence]["response"])
 
         with patch.object(http, "_fetch", fixture):
             result = core.discover_source(source, inputs["terms"].copy(), 10)

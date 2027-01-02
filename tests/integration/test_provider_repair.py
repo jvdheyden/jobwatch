@@ -601,22 +601,23 @@ def test_configured_cli_and_permissions_without_an_api_key(board, monkeypatch, p
     assert result["patch_state"] == "staged"
 
 
-@pytest.mark.parametrize("kind", ["page", "swallow", "half", "title"])
+@pytest.mark.parametrize("kind", ["page", "swallow", "half", "title", "nested"])
 def test_repair_must_enumerate_the_next_page_and_report_interruptions(board, kind):
-    behavior(board, kind)
+    behavior(board, "title" if kind == "nested" else kind)
     board.jobs[0]["description"] = DETAIL
-    first = 2 if kind == "title" else 1
-    if kind != "title":
+    first = 2 if kind in {"title", "nested"} else 1
+    if first == 1:
         board.jobs[1]["title"] = "Privacy Engineer"
     board.on_request = lambda path: None
-    board.responses["/postings.json"] = (200, json.dumps({
-        "data": board.jobs[:first], "next": board.url + "/page-two",
-    }), {})
+    links = {"next": board.url + "/page-two"}
+    if kind == "nested":
+        links = {"pagination": links}
+    board.responses["/postings.json"] = (200, json.dumps({"data": board.jobs[:first], **links}), {})
     board.responses["/page-two"] = (200, json.dumps({"data": board.jobs[first:]}), {})
     check = board.run("check")
     assert "/page-two" not in board.requests
     result = board.run("repair-provider", *authorize(check), code=int(kind != "page"))
-    assert ("/page-two" in board.requests) == (kind != "title")
+    assert ("/page-two" in board.requests) == (first == 1)
     attempt = result["attempts"][0]
     assert attempt["regression"] == "passed" and attempt["contracts"] == "passed"
     assert attempt["regression_before"]["discovery"][board.url + "/jobs/2"] is False
@@ -705,17 +706,24 @@ def test_later_check_invalidates_even_a_verified_patch(board):
     assert board.provider.read_bytes() == board.original
 
 
-def test_acquired_changed_schema_with_independent_job_can_be_repaired(board):
+@pytest.mark.parametrize("truncate", [False, True])
+def test_acquired_changed_schema_with_independent_job_can_be_repaired(board, truncate):
     behavior(board, "schema")
+    if truncate:
+        board.coder.write_text(board.coder.read_text().replace(
+            '{"data": payload["results"]}', '{"data": payload["results"][:2]}'))
     board.jobs[0]["description"] = DETAIL
     board.jobs[1]["title"] = "Privacy Engineer"
     board.on_request = lambda path: None
+    board.jobs.append({"title": "Team Lead", "url": board.url + "/jobs/4",
+                       "description": "Responsibilities: Lead a team of engineers."})
     board.responses["/postings.json"] = (200, json.dumps({"results": board.jobs}), {})
     check = board.run("check")
     assert check["execution"] == "failed" and check["matched"] == 0
-    result = board.run("repair-provider", *authorize(check))
-    assert result["attempts"][0]["verification"]["matched"] == 3
-    assert result["patch_state"] == "staged"
+    result = board.run("repair-provider", *authorize(check), code=int(truncate))
+    assert result["attempts"][0]["verification"]["matched"] == (2 if truncate else 4)
+    assert ("activation_approval" in result) == (not truncate)
+    assert board.provider.read_bytes() == board.original
 
 @pytest.mark.parametrize("kind", ["empty_terms", "extra_terms"])
 def test_admitting_an_unmatched_job_prevents_activation(board, kind):
@@ -731,3 +739,39 @@ def test_a_matching_category_cannot_corroborate_a_different_title(board):
     board.jobs[1].update(jobTitle="Privacy Officer", category="Privacy Engineer")
     assert "provider_approval" not in board.run("check")
     assert not board.calls.exists()
+
+
+@pytest.mark.parametrize("next_page", [False, True])
+def test_html_filter_fix_cannot_hide_a_next_link(board, next_page):
+    config = read(board.config)
+    config["sources"][0]["discovery_mode"] = "html"
+    write_json_atomic(board.config, config)
+    state = read(board.state)
+    link = "/jobs/privacy-engineer"
+    state["sources"]["board"]["integration"]["canaries"][0].update(url=board.url + link, evidence_url=board.url + link)
+    write_json_atomic(board.state, state)
+    board.listing = '<a href="/jobs/systems-engineer">Systems Engineer</a><a href="/jobs/privacy-engineer">Privacy Engineer</a>'
+    if next_page:
+        board.listing += '<a rel="next" href="/openings?page=2">Next page</a>'
+    board.responses["/openings?page=2"] = (200, '<a href="/jobs/test-engineer">Test Engineer</a>', {})
+    posting = {"@type": "JobPosting", "title": "Privacy Engineer", "description": DETAIL, "url": board.url + link}
+    board.responses[link] = (200, DETAIL + f'<script type="application/ld+json">{json.dumps(posting)}</script>', {})
+    board.coder.write_text('''#!/usr/bin/env python3
+from pathlib import Path
+provider = Path("scripts/discover/sources/generic_html.py")
+provider.write_text(provider.read_text().replace('"/privacy",', '"/privacy-policy",'))
+Path("tests/test_provider_regression.py").write_text("""
+from discover import http
+from discover.core import SourceConfig, discover_source
+
+def test_missing_job(monkeypatch):
+    site = SourceConfig("Example", "https://example.test", "html", None, "every_run")
+    monkeypatch.setattr(http, "fetch_text", lambda url, timeout: '<a href="/jobs/privacy-engineer">Privacy Engineer</a>')
+    result = discover_source(site, ["engineer"], 5)
+    assert [job.title for job in result.candidates] == ["Privacy Engineer"]
+""")
+''')
+    result = board.run("repair-provider", *authorize(board.run("check")), code=int(next_page))
+    assert result["attempts"][0]["verification"]["matched"] == 2
+    assert ("activation_approval" in result) == (not next_page)
+    assert "/openings?page=2" not in board.requests
