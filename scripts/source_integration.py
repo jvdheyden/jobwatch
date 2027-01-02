@@ -1548,6 +1548,16 @@ def _pytest(files, step, name, args, *, red=False):
     with tempfile.TemporaryDirectory() as temp:
         stage = Path(temp).resolve()
         workspace.populate(stage, files)
+        if red:
+            (stage / "conftest.py").write_text("""
+import pytest
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_makereport(item, call):
+    if call.when == "call" and call.excinfo and isinstance(call.excinfo.value, AssertionError):
+        item.user_properties.append(("assertion_failure", "yes"))
+""")
         command = [resolve_repo_python(), "-m", "pytest", "-q", "--junitxml=result.xml", *args]
         code, output = _run_worker(command, stage, 120, clean=True)
         (step / f"{name}.log").write_bytes(output + (stage / "worker.log").read_bytes())
@@ -1559,9 +1569,10 @@ def _pytest(files, step, name, args, *, red=False):
             raise ValueError(f"Invalid {name} test report.") from exc
         evidence.require(cases and not any(c.find("error") is not None or c.find("skipped") is not None for c in cases),
                          f"Missing, skipped or invalid {name} tests.")
-        failures = [c.find("failure") for c in cases if c.find("failure") is not None]
+        failures = [c for c in cases if c.find("failure") is not None]
         if red:
-            evidence.require(failures and all("assert" in f.get("message", "").lower() for f in failures),
+            prop = "./properties/property[@name='assertion_failure']"
+            evidence.require(failures and all(case.find(prop) is not None for case in failures),
                              "The regression must fail on an assertion against the original provider.")
         else:
             evidence.require(not failures, f"Failed {name} tests.")
@@ -1576,9 +1587,12 @@ def _tests(files, edits, step, plan, record):
     evidence.require(red == green, "Regression test selection changed.")
     record.update(regression="passed", contracts="running")
     patched = {**files, plan["file"]: edits[plan["file"]]}
-    suites = ["tests/contract/test_source_contract.py", "tests/contract/test_provider_pacing.py"]
-    _pytest(patched, step, "contracts", [*suites, "-k", " or ".join(plan["modes"])])
-    _pytest(patched, step, "capabilities", workspace.capabilities(files, plan["modes"]))
+    suites = {"tests/contract/test_source_contract.py", "tests/contract/test_provider_pacing.py"}
+    capabilities = workspace.capabilities(files, plan["modes"])
+    # Mode names select registry cases. File stems select the entire declared
+    # capability and transport suites, including cases with no mode in their name.
+    selection = [*plan["modes"], *(Path(path).stem for path in capabilities)]
+    _pytest(patched, step, "contracts", [*sorted(suites.union(capabilities)), "-k", " or ".join(selection)])
     record["contracts"] = "passed"
 
 
@@ -1737,6 +1751,8 @@ def _repair_provider(root, args, directory, summary, inputs, before):
             result = record["verification"]
             verification = step / "verified"
             repair.validate_sample(fresh, after, inputs)
+            for sample in (raw, patched, after[0]):
+                repair.validate_matches(sample, inputs["terms"])
             repair.retain_jobs(frozen, patched)
             repair.retain_jobs(frozen, raw)
             record["retention"] = "passed"
@@ -1749,7 +1765,7 @@ def _repair_provider(root, args, directory, summary, inputs, before):
                 retryable = repair.repair_targets(verification, inputs, *after) == remaining
                 raise ValueError("The provider did not recover all affected jobs and role text.")
             evidence.require(after[1]["final_status"] == "pass", "Other quality problems remain.")
-            repair.verify_listing(verification, plan["targets"])
+            repair.verify_listing(baseline, verification, inputs, plan["targets"], raw, patched)
             authorized()
             evidence.require(_evidence_digest(baseline) == baseline_digest
                              and evidence.read_result(verification, inputs, result) == after

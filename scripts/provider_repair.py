@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from copy import deepcopy
 from hashlib import sha256
+import inspect
 import json
 import os
 import re
@@ -33,7 +34,7 @@ def require(condition, reason):
 
 
 def provider_file(mode: str) -> Path:
-    function = load_registry()[mode].discover
+    function = inspect.unwrap(load_registry()[mode].discover)
     path = Path(function.__code__.co_filename)
     require(path.parent == Path(__file__).parent / "discover/sources" and path.resolve() == path
             and path.is_file() and path.suffix == ".py", "Cannot isolate this provider module.")
@@ -109,8 +110,9 @@ def listing(feed):
         yield from _records(data, base)
 
 
-def _continuation(feed):
-    visited = {call["url"] for call in feed["calls"]}
+def _continuation(feed, visited=None):
+    if visited is None:
+        visited = {call["url"] for call in feed["calls"]}
     for call in feed["calls"]:
         data = call["response"]
         if isinstance(data, str):
@@ -119,10 +121,13 @@ def _continuation(feed):
             except ValueError:
                 continue
         if isinstance(data, dict):
-            link = data.get("next") or data.get("next_page_url")
+            links = data.get("links")
+            link = data.get("next") or data.get("next_page_url") or data.get("nextPageUrl")
+            if not link and isinstance(links, dict):
+                link = links.get("next")
             if isinstance(link, str) and link.strip():
                 url = urljoin(call["url"], link)
-                if url not in visited and urlsplit(url).netloc == urlsplit(call["url"]).netloc:
+                if url not in visited and urlsplit(url)[:2] == urlsplit(call["url"])[:2]:
                     return url
     return None
 
@@ -130,6 +135,19 @@ def _continuation(feed):
 def _normalize(value):
     # The classifier's ASCII folding is unsuitable for establishing identity.
     return unicodedata.normalize("NFC", " ".join(description_text(value).casefold().split()))
+
+
+def _listing_title(record):
+    # Corroboration is deliberately narrower than what a provider may parse.
+    # An arbitrary string (department, category, etc.) is not evidence of a title.
+    titles = {_normalize(value) for key, value in record.items()
+              if key.lower().replace("_", "") in {"title", "jobtitle", "positiontitle", "postingtitle"}
+              and isinstance(value, str) and value.strip()}
+    if not titles:
+        titles = {_normalize(record[k]) for k in ("name", "text")
+                  if isinstance(record.get(k), str) and record[k].strip()}
+    require(len(titles) <= 1, "Conflicting listing titles.")
+    return next(iter(titles), "")
 
 
 def _includes_role(value, expected):
@@ -249,8 +267,8 @@ def repair_targets(directory, inputs, row, result):
         if dimension == "discovery":
             matches = [record for key, record in records if key == url]
             if matches:
-                require(len(matches) == 1 and any(isinstance(v, str) and _normalize(v) == expected
-                        for v in matches[0].values()), "Missing or conflicting listing title.")
+                require(len(matches) == 1 and _listing_title(matches[0]) == expected,
+                        "Missing or conflicting listing title.")
             else:
                 target["continuation"] = _continuation(feed)
                 require(target["continuation"] and not _parse_failure(row), "A missing canary alone cannot establish a provider defect.")
@@ -299,19 +317,46 @@ def proposal(directory, inputs, row, result, *, known_ids=None):
             "posting_ids": posting_ids(directory, targets, row, result, known_ids or {})}
 
 
-def verify_listing(directory, targets):
-    """Check recovery against the actual responses, including any previously skipped page."""
+def verify_listing(baseline, directory, inputs, targets, raw, frozen):
+    """Check page coverage independently of where the named vacancy was recovered."""
+    original = read_json_payload(baseline / "feed.json")
     feed = read_json_payload(directory / "feed.json")
+    visited = {call["url"] for call in feed["calls"]}
+    require(not _continuation(original, visited) and not _continuation(feed, visited),
+            "Pagination still incomplete.")
     records = list(listing(feed))
     for target in targets:
-        if target["dimension"] != "discovery":
+        if target["dimension"] == "discovery":
+            matches = [record for url, record in records if url == target["url"]]
+            require(len(matches) == 1 and _listing_title(matches[0]) == target["expected"],
+                    "Unconfirmed listing identity.")
+
+    # A recovered page has no previous candidates to compare against. Establish
+    # positive matches from the actual response, before track filtering.
+    previous = {call["key"] for call in original["calls"]}
+    details = {t["url"] for t in targets if t["dimension"] == "descriptions"}
+    for call in feed["calls"]:
+        if call["key"] in previous or identity_url(call["url"]) in details:
             continue
-        if target.get("continuation"):
-            require(target["continuation"] in {c["url"] for c in feed["calls"]}
-                    and not _continuation(feed), "Pagination still incomplete.")
-        matches = [record for url, record in records if url == target["url"]]
-        require(len(matches) == 1 and any(isinstance(v, str) and _normalize(v) == target["expected"]
-                                         for v in matches[0].values()), "Unconfirmed listing identity.")
+        page = list(listing({"calls": [call]}))
+        require(page, "No independent listing evidence for the additional page.")
+        for url, record in page:
+            title = _listing_title(record)
+            require(title, "Unclear title on the additional page.")
+            if not match_terms(title, inputs["terms"]):
+                continue
+            for sample in (raw, frozen):
+                jobs = [job for job in sample["candidates"] if identity_url(job["url"]) == url]
+                require(len(jobs) == 1 and not jobs[0].get("identity_ambiguous")
+                        and _normalize(jobs[0]["title"]) == title
+                        and _same_ids(record.get("id"), record.get("posting_id"), jobs[0].get("posting_id")),
+                        "Missing or conflicting matching job on the additional page: " + url)
+
+
+def validate_matches(sample, terms):
+    for job in sample["candidates"]:
+        require(job["matched_terms"] and set(job["matched_terms"]) <= set(terms),
+                "A candidate has missing or unconfigured search-term matches.")
 
 
 def target_results(jobs, targets):
@@ -396,7 +441,7 @@ def activate(path, original, proposed):
 def registrations(path):
     return {mode: {"requires": list(adapter.requires), "emits_candidates": adapter.emits_candidates,
                    "options": {k: v.__name__ for k, v in (adapter.options_schema or {}).items()}}
-            for mode, adapter in load_registry().items() if adapter.discover.__code__.co_filename == str(path)}
+            for mode, adapter in load_registry().items() if inspect.unwrap(adapter.discover).__code__.co_filename == str(path)}
 
 
 def attest(directory, mode):

@@ -229,7 +229,13 @@ def _worker(directory: Path, runtime: Path, reviewer: str, budget: int, action: 
     artifact = str(directory / "discovery.json")
 
     def discover(source, terms, timeout):
-        provider_repair.attest(directory, source.discovery_mode)
+        try:
+            provider_repair.attest(directory, source.discovery_mode)
+        except (AttributeError, KeyError, ValueError):
+            if action != "check":
+                raise
+            # Ordinary diagnosis is available even for a non-isolatable adapter.
+            return runner.discover_source(source, terms, timeout)
         return provider_repair.record_feed(directory, source, terms, timeout)
 
     code = runner.main(

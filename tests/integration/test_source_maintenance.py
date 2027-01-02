@@ -669,3 +669,32 @@ def test_incomplete_run_initialization_never_masks_future_checks(site, monkeypat
     assert site.run("history")["attempts"] == []
     check = site.run("check")
     assert site.run("history")["attempts"][0]["run_id"] == check["run_id"]
+
+
+@pytest.mark.parametrize("mode", ["workday_api", "eightfold_api", "infineon_api"])
+def test_check_runs_decorated_adapters(site, mode, monkeypatch, tmp_path):
+    source = read(REPO / f"tests/fixtures/sources/{mode}/contract.json")["source"]
+    config = read(site.config)
+    config["sources"][0].update(url=source["url"], discovery_mode=mode)
+    write_json_atomic(site.config, config)
+    # These providers derive external endpoints from their required tenant host.
+    # Replace the physical reads below pacing, keeping the registered functions.
+    guard = (REPO / "tests/offline/sitecustomize.py").read_text()
+    (tmp_path / "sitecustomize.py").write_text(guard + """
+from email.message import Message
+from io import BytesIO
+from urllib.request import OpenerDirector
+
+def respond(self, request, *args, **kwargs):
+    response = BytesIO(b'{"data":{"positions":[],"count":0},"total":0,"jobPostings":[]}')
+    response.headers = Message()
+    return response
+
+OpenerDirector.open = respond
+""")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    result = site.run("check")
+    assert result["status"] == "checked" and result["execution"] == "complete"
+    modes = read(site.runs / result["run_id"] / "provider.json")["registrations"]
+    assert set(modes) == ({"workday_api"} if mode == "workday_api" else {"eightfold_api", "infineon_api"})
+    assert not (site.root / "agents").exists()

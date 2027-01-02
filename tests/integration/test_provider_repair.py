@@ -56,12 +56,14 @@ if behavior not in ("improve", "repeat") or behavior == "improve" and "Prior can
     source = source.replace('posting.get("title")', '(posting.get("title") or posting.get("jobTitle"))')
 if behavior == "schema":
     source = source.replace("    # An empty", '    if isinstance(payload, dict) and "results" in payload:\n        payload = {"data": payload["results"]}\n    # An empty')
-if behavior in {"page", "swallow"}:
+if behavior in {"page", "swallow", "half"}:
     paging = """
     while payload.get("next"):
         payload = http.fetch_json(payload["next"], timeout_seconds)
         postings.extend(payload["data"])
 """
+    if behavior == "half":
+        paging = paging.replace('extend(payload["data"])', 'extend(payload["data"][:1])')
     if behavior == "swallow":
         paging = paging.replace('        payload =', '        try:\n            payload =').replace(
             '        postings.extend', '        except Exception:\n            break\n        postings.extend')
@@ -69,6 +71,10 @@ if behavior in {"page", "swallow"}:
     source = source.replace("    while payload", "    pages = 1\n    while payload")
     source = source.replace('        postings.extend', '        pages += 1\n        postings.extend')
     source = source.replace("listing_pages_scanned=1", "listing_pages_scanned=pages")
+if behavior in {"empty_terms", "extra_terms"}:
+    source = source.replace("if not matched_terms:", 'if not matched_terms and not posting.get("jobTitle"):')
+    if behavior == "extra_terms":
+        source = source.replace("matched_terms=matched_terms,", 'matched_terms=matched_terms or ["arbitrary"],')
 if behavior == "drop":
     source = source.replace('for posting in postings:', 'for posting in postings:\n        if posting.get("title") == "Test Engineer": continue')
 if behavior == "displace":
@@ -89,7 +95,7 @@ def test_missing_job(monkeypatch):
     result = discover_source(site, ["engineer"], 5)
     assert result.candidates[0].description == "Responsibilities: Build software."
 """
-if behavior in {"page", "swallow"}:
+if behavior in {"page", "swallow", "half"}:
     test = test.replace('first = {"data":[item]}', 'first = {"data":[], "next":"https://example.test/2"}')
     test = test.replace('timeout: first', 'timeout: {"data":[item]} if url.endswith("/2") else first')
     test = test.replace('assert result.candidates[0].description == "Responsibilities: Build software."',
@@ -100,6 +106,9 @@ if behavior == "schema":
 if behavior == "title":
     test = test.replace('"title":', '"jobTitle":').replace('assert result.candidates[0].description == "Responsibilities: Build software."',
                                                           'assert [job.title for job in result.candidates] == ["Software Engineer"]')
+if behavior == "exception":
+    test = test.replace('assert result.candidates[0].description == "Responsibilities: Build software."',
+                        'if not result.candidates[0].description: raise ValueError("assert result changed")')
 if behavior == "always" or behavior == "red_retry" and "Prior candidate" not in prompt:
     test = "def test_says_yes(): assert True"
 if behavior == "repeat" and "Prior candidate" in prompt:
@@ -592,27 +601,29 @@ def test_configured_cli_and_permissions_without_an_api_key(board, monkeypatch, p
     assert result["patch_state"] == "staged"
 
 
-@pytest.mark.parametrize("kind", ["page", "swallow"])
+@pytest.mark.parametrize("kind", ["page", "swallow", "half", "title"])
 def test_repair_must_enumerate_the_next_page_and_report_interruptions(board, kind):
     behavior(board, kind)
     board.jobs[0]["description"] = DETAIL
-    board.jobs[1]["title"] = "Privacy Engineer"
+    first = 2 if kind == "title" else 1
+    if kind != "title":
+        board.jobs[1]["title"] = "Privacy Engineer"
     board.on_request = lambda path: None
     board.responses["/postings.json"] = (200, json.dumps({
-        "data": [board.jobs[0]], "next": board.url + "/page-two",
+        "data": board.jobs[:first], "next": board.url + "/page-two",
     }), {})
-    board.responses["/page-two"] = (200, json.dumps({"data": board.jobs[1:]}), {})
+    board.responses["/page-two"] = (200, json.dumps({"data": board.jobs[first:]}), {})
     check = board.run("check")
     assert "/page-two" not in board.requests
-    result = board.run("repair-provider", *authorize(check), code=int(kind == "swallow"))
-    assert "/page-two" in board.requests
+    result = board.run("repair-provider", *authorize(check), code=int(kind != "page"))
+    assert ("/page-two" in board.requests) == (kind != "title")
     attempt = result["attempts"][0]
     assert attempt["regression"] == "passed" and attempt["contracts"] == "passed"
     assert attempt["regression_before"]["discovery"][board.url + "/jobs/2"] is False
     assert attempt["raw_live"]["discovery"][board.url + "/jobs/2"] is True
     assert attempt["verification"]["execution"] == "complete"
     assert board.provider.read_bytes() == board.original
-    if kind == "swallow":
+    if kind != "page":
         assert "activation_approval" not in result and result["status"] == "inconclusive"
     else:
         assert attempt["verification"]["enumerated"] == 3
@@ -631,16 +642,16 @@ def test_positive_raw_evidence_can_repair_silently_empty_extraction(board):
     assert result["patch_state"] == "staged"
 
 
-@pytest.mark.parametrize("kind", ["always", "red_retry"])
-def test_an_always_passing_test_cannot_verify_a_repair(board, kind):
+@pytest.mark.parametrize("kind", ["always", "red_retry", "exception"])
+def test_regression_requires_an_assertion_failure_before_the_fix(board, kind):
     behavior(board, kind)
-    result = board.run("repair-provider", *authorize(board.run("check")), code=int(kind == "always"))
+    result = board.run("repair-provider", *authorize(board.run("check")), code=int(kind != "red_retry"))
     first, last = result["attempts"]
     assert first["regression"] == "failed" and not first.get("rediscovery_invoked")
     assert Path(first["coding_postmortem_path"]).is_file()
     assert len(board.calls.read_text().splitlines()) == 2
     assert ("activation_approval" in result) == (kind == "red_retry")
-    assert result["status"] == ("exhausted" if kind == "always" else "successful")
+    assert result["status"] == ("successful" if kind == "red_retry" else "exhausted")
     assert board.provider.read_bytes() == board.original
 
 
@@ -705,3 +716,18 @@ def test_acquired_changed_schema_with_independent_job_can_be_repaired(board):
     result = board.run("repair-provider", *authorize(check))
     assert result["attempts"][0]["verification"]["matched"] == 3
     assert result["patch_state"] == "staged"
+
+@pytest.mark.parametrize("kind", ["empty_terms", "extra_terms"])
+def test_admitting_an_unmatched_job_prevents_activation(board, kind):
+    behavior(board, kind)
+    board.jobs.append({"jobTitle": "Plant Manager", "url": board.url + "/jobs/4", "description": DETAIL})
+    result = board.run("repair-provider", *authorize(board.run("check")), code=1)
+    attempt = result["attempts"][0]
+    assert attempt["verification"]["matched"] == 4 and attempt["contracts"] == "passed"
+    assert result["status"] == "inconclusive" and "activation_approval" not in result
+
+
+def test_a_matching_category_cannot_corroborate_a_different_title(board):
+    board.jobs[1].update(jobTitle="Privacy Officer", category="Privacy Engineer")
+    assert "provider_approval" not in board.run("check")
+    assert not board.calls.exists()

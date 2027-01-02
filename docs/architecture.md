@@ -926,9 +926,12 @@ tests run separately from trusted contracts and discovery.
    Additional detail or pagination reads use the newly captured responses.
    Replays reject missing requests, unreported interruptions and loss of
    existing jobs, matches or usable role text. The sample must preserve
-   retrieval scope, enumeration and known positives. An explicit skipped
-   continuation must be fetched and the vacancy found. Description and
-   listing outcomes remain separate.
+   retrieval scope, enumeration and known positives. Each candidate must
+   report matches from the effective terms. An explicit same-origin next
+   page must be read even when the target is on the first page. Both raw
+   and replayed results must include independently identifiable title
+   matches on newly read listing pages. An unrelated field cannot establish
+   a vacancy title. Description and listing outcomes remain separate.
 
 The private repair summary records per-attempt evidence, the original
 problem, unresolved targets, proposed bytes and diff, test, other configured
