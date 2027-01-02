@@ -728,8 +728,12 @@ def test_acquired_changed_schema_with_independent_job_can_be_repaired(board, map
     board.jobs[0]["description"] = DETAIL
     board.jobs[1]["title"] = "Privacy Engineer"
     board.on_request = lambda path: None
+    config = read(board.config)
+    config["sources"][0]["search_terms"]["terms"].append("product manager")
+    write_json_atomic(board.config, config)
+    board.jobs[0]["job"] = {"department": {"id": "10", "name": "Engineering"}}
     lead = {"title": "Team Lead", "url": board.url + "/jobs/4", "id": "4", "description": DETAIL,
-            "key_responsibilities": "Lead a team of engineers."}
+            "key_responsibilities": "Work with the product\n    manager on data tooling."}
     if mapping == "missing_url":
         del lead["url"]
     elif mapping == "apply_url":
@@ -763,8 +767,8 @@ def test_a_matching_category_cannot_corroborate_a_different_title(board):
     assert not board.calls.exists()
 
 
-@pytest.mark.parametrize("next_page", [False, True])
-def test_html_filter_fix_cannot_hide_a_next_link(board, next_page):
+@pytest.mark.parametrize("paging", ["single", "ignore", "titles", "all"])
+def test_html_filter_fix_requires_every_matching_link(board, paging):
     config = read(board.config)
     config["sources"][0]["discovery_mode"] = "html"
     write_json_atomic(board.config, config)
@@ -773,15 +777,34 @@ def test_html_filter_fix_cannot_hide_a_next_link(board, next_page):
     state["sources"]["board"]["integration"]["canaries"][0].update(url=board.url + link, evidence_url=board.url + link)
     write_json_atomic(board.state, state)
     board.listing = '<a href="/jobs/systems-engineer">Systems Engineer</a><a href="/jobs/privacy-engineer">Privacy Engineer</a>'
-    if next_page:
+    if paging != "single":
         board.listing += '<a rel="next" href="/openings?page=2">Next page</a>'
-    board.responses["/openings?page=2"] = (200, '<a href="/jobs/test-engineer">Test Engineer</a>', {})
+    board.responses["/openings?page=2"] = (200, (
+        '<a href="/jobs/test-engineer">Test Engineer</a>'
+        '<a href="/jobs/engineering-director">Director of Technology</a>'
+    ), {})
     posting = {"@type": "JobPosting", "title": "Privacy Engineer", "description": DETAIL, "url": board.url + link}
     board.responses[link] = (200, DETAIL + f'<script type="application/ld+json">{json.dumps(posting)}</script>', {})
     board.coder.write_text('''#!/usr/bin/env python3
 from pathlib import Path
 provider = Path("scripts/discover/sources/generic_html.py")
-provider.write_text(provider.read_text().replace('"/privacy",', '"/privacy-policy",'))
+source = provider.read_text().replace('"/privacy",', '"/privacy-policy",')
+if PAGING in ("titles", "all"):
+    extra = """
+    pages = 1
+    next_page = re.search(r'<a rel="next" href="([^"]+)"', html)
+    if next_page:
+        later = helpers.LinkCollector()
+        later.feed(http.fetch_text(urljoin(source.url, next_page.group(1)), timeout_seconds))
+        parser.links.extend(later.links)
+        pages += 1
+    source_location = urlparse(source.url)
+"""
+    if PAGING == "titles":
+        extra = extra.replace("extend(later.links)", 'extend(i for i in later.links if helpers.match_terms(i["text"], terms))')
+    prefix, rest = source.split("    source_location = urlparse(source.url)", 1)
+    source = prefix + extra + rest.replace("listing_pages_scanned=1", "listing_pages_scanned=pages", 1)
+provider.write_text(source)
 Path("tests/test_provider_regression.py").write_text("""
 from discover import http
 from discover.core import SourceConfig, discover_source
@@ -792,8 +815,9 @@ def test_missing_job(monkeypatch):
     result = discover_source(site, ["engineer"], 5)
     assert [job.title for job in result.candidates] == ["Privacy Engineer"]
 """)
-''')
-    result = board.run("repair-provider", *authorize(board.run("check")), code=int(next_page))
-    assert result["attempts"][0]["verification"]["matched"] == 2
-    assert ("activation_approval" in result) == (not next_page)
-    assert "/openings?page=2" not in board.requests
+'''.replace("PAGING", repr(paging)))
+    success = paging in {"single", "all"}
+    result = board.run("repair-provider", *authorize(board.run("check")), code=int(not success))
+    assert result["attempts"][0]["verification"]["matched"] == {"titles": 3, "all": 4}.get(paging, 2)
+    assert ("activation_approval" in result) == success
+    assert ("/openings?page=2" in board.requests) == (paging in {"titles", "all"})

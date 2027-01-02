@@ -34,3 +34,35 @@ def test_official_excerpt_includes_characters_lost_by_classifier_folding(heading
     page = f"Über uns. {duty}. Requirements: Experience in Python."
     assert original_role_excerpt(page) == duty
     assert not original_role_excerpt(page + " " + page)
+
+
+@pytest.mark.parametrize("response", [
+    {"title": "Openings", "url": "/openings", "results": [
+        {"title": "Product\nManager", "url": "/23", "job": {"department": {"id": "5", "name": "Engineering"}}}
+    ]},
+    {"data": [{"title": "Lead", "url": "/23", "duties": "<p>Work with the product<br>manager</p>"}]},
+    {"data": [{"title": "Lead", "url": "/23", "team": {"role": "manager", "unit": "Product"}}]},
+    '<a href="/23?utm_source=engineer">Lead</a>',
+])
+@pytest.mark.parametrize("phase", ["fresh", "frozen"])
+def test_verify_matches_use_the_respective_response(tmp_path, phase, response):
+    from source_config import write_json_atomic
+
+    base = "https://example.test"
+    inputs = {"terms": ["engineer", "product manager"]}
+    jobs = {"candidates": [{"title": "Product Manager" if isinstance(response, dict) and "results" in response
+                            else "Lead", "url": base + "/23"}]}
+    samples = {"fresh": {"candidates": []}, "frozen": {"candidates": []}}
+    for name in samples:
+        write_json_atomic(tmp_path / name / "feed.json", {"calls": [{
+            "key": "catalog", "url": base + "/openings", "response": response if name == phase else {"data": []},
+        }]})
+
+    def verify():
+        provider_repair.verify_listing(tmp_path / "frozen", tmp_path / "fresh", inputs, [],
+                                       samples["fresh"], samples["frozen"])
+
+    with pytest.raises(ValueError, match="Missing or conflicting matching job"):
+        verify()
+    samples[phase] = jobs
+    verify()

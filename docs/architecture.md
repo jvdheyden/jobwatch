@@ -933,11 +933,13 @@ tests run separately from trusted contracts and discovery.
    nested pagination metadata. For both fresh and frozen responses, check
    the raw results against independently identifiable matches on every
    listing page, even when the original parser emitted nothing. Search the
-   full captured record for possible term matches, including nested role
-   sections. A possible match without a reliable URL or title is inconclusive.
-   This conservative check can also flag a match in unrelated metadata.
-   An unrelated field cannot establish a vacancy title. Description and listing outcomes
-   remain separate.
+   full captured record for possible term matches, keeping nested metadata
+   with the posting. Search normalized raw and visible text, including
+   wrapped phrases, and the resolved URL of an HTML link before removing
+   tracking parameters. A possible match without a reliable URL or title
+   is inconclusive. Treating all words of a phrase in one record as a
+   possible match can flag unrelated metadata. An unrelated field cannot
+   establish a vacancy title. Description and listing outcomes remain separate.
 
 The private repair summary records per-attempt evidence, the original
 problem, unresolved targets, proposed bytes and diff, test, other configured

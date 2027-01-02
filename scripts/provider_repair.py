@@ -17,7 +17,7 @@ from unittest.mock import patch
 from urllib.parse import urljoin, urlsplit
 
 from candidate_reviews import file_fingerprint, fingerprint
-from discover import core, http, runner
+from discover import core, helpers, http, runner
 from discover.constants import JD_DESCRIPTION_CHAR_BUDGET
 from discover.descriptions import description_status, description_text, normalize_for_matching
 from discover.helpers import LinkCollector, match_terms
@@ -103,21 +103,52 @@ def _key(name):
     return name.lower().replace("_", "").replace("-", "")
 
 
-def _objects(data):
-    if isinstance(data, dict):
-        yield data
-        # A navigation object can itself have a URL, but it is not a job.
-        data = (value for key, value in data.items() if _key(key) not in _NEXT_KEYS)
-    elif not isinstance(data, list):
-        return
-    for value in data:
-        yield from _objects(value)
+def _json_page(data, base):
+    """Collect navigation anywhere, but assign nested job fields to their enclosing row."""
+    records, continuations = [], []
+
+    def visit(value, *, in_row=False, entry=False):
+        if isinstance(value, list):
+            for item in value:
+                visit(item, in_row=in_row, entry=True)
+            return
+        if not isinstance(value, dict):
+            return
+        fields = {_key(k): v for k, v in value.items() if isinstance(v, str) and v.strip()}
+        link = next((fields[k] for k in _URL_KEYS if k in fields), None)
+        titled = bool(_TITLE_KEYS.intersection(fields))
+        named = bool({"name", "text"}.intersection(fields))
+        # A department under a job belongs to that job. A titled envelope
+        # can itself contain a list of distinct vacancy rows.
+        if in_row:
+            row = entry and (titled or bool(link and named))
+        else:
+            row = bool(link or titled or ("id" in value and named))
+        before = len(records)
+        for key, child in value.items():
+            if _key(key) in _NEXT_KEYS:
+                if isinstance(child, dict):
+                    child = child.get("href") or child.get("url")
+                if isinstance(child, str) and child.strip():
+                    continuations.append(child)
+            elif isinstance(child, (dict, list)):
+                visit(child, in_row=in_row or row)
+        if row and len(records) == before:
+            # A missing URL remains an unresolved record, never a silent omission.
+            records.append((identity_url(urljoin(base, link)) if link else "", value))
+
+    visit(data)
+    return records, continuations
 
 
 def _record_text(data):
     """Conservative possible matches, independent of which fields the adapter kept."""
     if isinstance(data, str):
-        yield description_text(data)
+        yield data
+        if "<" in data or "&" in data:
+            yield helpers.visible_text_from_html(data)
+    elif isinstance(data, (int, float)):
+        yield str(data)
     elif isinstance(data, list):
         for value in data:
             yield from _record_text(value)
@@ -125,6 +156,19 @@ def _record_text(data):
         for key, value in data.items():
             if _key(key) not in _NEXT_KEYS:
                 yield from _record_text(value)
+
+
+def _possible_match(record, terms):
+    # A provider may combine fields in a different order than the JSON. If the
+    # tokens of a phrase occur in one row, treat its omission as uncertain.
+    text = helpers.normalize_whitespace(" ".join(_record_text(record)))
+    if match_terms(text, terms):
+        return True
+    for term in terms:
+        words = term.split()
+        if len(words) > 1 and len(match_terms(text, words)) == len(words):
+            return True
+    return False
 
 
 def _page(call):
@@ -136,26 +180,15 @@ def _page(call):
         except ValueError:
             links = _ListingLinks()
             links.feed(data)
-            records = [(identity_url(urljoin(base, item["href"])), {"title": item["text"]})
-                       for item in links.links if item["text"]]
+            records = []
+            for item in links.links:
+                if item["text"]:
+                    url = helpers.normalize_url_without_fragment(urljoin(base, item["href"]))
+                    # Search the actual resolved URL. Identity normalization may
+                    # discard query text the registered provider searches.
+                    records.append((identity_url(url), {"title": item["text"], "url": url}))
             return records, links.continuations
-
-    records, continuations = [], []
-    for item in _objects(data):
-        fields = {_key(k): v for k, v in item.items() if isinstance(v, str) and v.strip()}
-        link = next((fields[k] for k in _URL_KEYS if k in fields), None)
-        if link:
-            records.append((identity_url(urljoin(base, link)), item))
-        elif _TITLE_KEYS.intersection(fields) or ("id" in item and {"name", "text"}.intersection(fields)):
-            # An absent or renamed URL cannot remove a possible positive from verification.
-            records.append(("", item))
-        for key, value in item.items():
-            if _key(key) in _NEXT_KEYS:
-                if isinstance(value, dict):
-                    value = value.get("href") or value.get("url")
-                if isinstance(value, str) and value.strip():
-                    continuations.append(value)
-    return records, continuations
+    return _json_page(data, base)
 
 
 def listing(feed):
@@ -407,7 +440,7 @@ def _verify_pages(calls, sample, inputs, targets):
 
     for url, record in records:
         title = _listing_title(record)
-        if not match_terms(" ".join(_record_text(record)), inputs["terms"]):
+        if not _possible_match(record, inputs["terms"]):
             continue
         require(url and title, "Cannot establish the identity of a potentially matching listing.")
         job = jobs.get(url)
