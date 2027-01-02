@@ -123,7 +123,7 @@ By default evaluation is deterministic. Optional `--reviewer force` on
 `check` requests one additional model review using the configured Codex or
 Claude reviewer. It can send search settings, posting excerpts, URLs and
 known job examples to the model and incur charges. Use it only with informed
-permission. Verification itself always uses deterministic evaluation.
+permission. Configuration verification always uses deterministic evaluation.
 
 Only the latest check for that source today can be applied. Use its
 `run_id` and `approval` value after approving the displayed diff.
@@ -153,8 +153,18 @@ You decide whether to use your configured Codex, Claude or Gemini CLI. The
 agent can inspect code, run development commands and write Python and a
 regression test. Your CLI login, permissions, model choices and normal usage
 charges apply. No separate OpenAI key is required. Jobwatch can make up to
-two coding calls and repeat the site check. The CLI can send source code,
-search terms, affected posting details and site samples to its provider.
+two coding calls, repeat the site check and use up to four independent
+reviewer calls (120 seconds each) and six additional paced GET requests
+across the entire repair. The coding CLI can send source code, search terms,
+affected posting details and site samples to its provider. The reviewer
+can receive terms, public URLs and full bounded website or API responses.
+
+A missing known posting can prompt an offer to investigate. The reviewer
+must confirm it on the board before coding begins. A narrowly demonstrated
+description repair with otherwise unchanged results can be checked directly.
+Broader changes require independent review, even if discovery reports success.
+If review is required and unavailable, the repair stays inconclusive.
+
 The temporary workspace omits your track files, profile, logs and delivery
 configuration. **Use a trusted local coding setup.** The CLI and generated
 code run on your machine. The workspace does not prevent access to other
@@ -172,7 +182,9 @@ Ask “What did the repair agent change?” or “Did the repair work?” to rev
 the result through `history`. Inspect the saved patch and regression test
 under `artifacts/maintenance/T/REPAIR/`. Jobwatch checks the original defect,
 earlier jobs and descriptions, provider contracts and a fresh sample. A
-failed or inconclusive result stays inactive. A successful result is staged.
+failed or inconclusive result stays inactive. The private `review.json`, when
+present, records citations and additional reads. The `outcome` in history
+covers only the examined sample. A passing result is staged.
 Review the changes, limitations and other sites sharing the provider before
 saying “Apply the verified fix”. Use the **repair** run ID and its distinct
 `activation_approval` for this step.

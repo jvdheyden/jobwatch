@@ -806,8 +806,8 @@ canaries even when confirmed earlier that day. Both the final vacancy URL
 and structured posting URL must match the original normalized identity.
 Verification needs a single matching JobPosting with role detail. A closure
 notice can contradict retained structured data. Role text alone leaves
-availability unconfirmed. Only an explicitly requested
-check can use a model reviewer. The coordinator stops the worker process group
+availability unconfirmed. Ordinary checks use a sample reviewer only
+on explicit request. Provider repair has its own authorized review budget. The coordinator stops the worker process group
 on timeout or cancellation. The worker produces `discovery.json`,
 `evaluation.json` and `worker.log`. The coordinator validates identities,
 inputs, freshness, counts, canaries, ticket and exit status, including
@@ -857,10 +857,11 @@ uncaptured responses cannot establish a passing replay.
 A proposal requires a specific defect with an independently testable outcome.
 
 - An omitted posting needs an independent live in-scope canary matching
-  existing terms, without ambiguous rules or native filters. The listing must
-  contain its URL and title, or show an unvisited same-origin continuation.
-  A captured listing can establish a parser failure even when no candidates
-  were emitted. A missed canary or failed acquisition alone cannot.
+  existing terms, without ambiguous rules or native filters. The check can
+  offer conditional investigation even when an acquired response failed to
+  parse. Before coding, independent observations must confirm the vacancy's
+  identity in both the approved and freshly reproduced listing samples.
+  A missing canary or failed acquisition alone cannot establish the cause.
 - A description needs demonstrated missing duties or qualifications. The
   evaluator and corroboration use the same paced vacancy response. The final
   URL, one current structured JobPosting, title and original Unicode span of
@@ -872,7 +873,8 @@ A proposal requires a specific defect with an independently testable outcome.
 under the same single-use claim as configuration repair. The check binds
 the source, episode, input snapshot, evidence, provider file, CLI selection
 and budget. The coordinator revalidates the original authorization and freshly
-reproduces the defect before each dispatch. No reviewer runs during repair.
+reproduces the defect before each dispatch. The approval includes both model
+selections and budgets. No coding starts after an inconclusive investigation.
 
 #### Trusted local development
 
@@ -927,19 +929,48 @@ tests run separately from trusted contracts and discovery.
    Replays reject missing requests, unreported interruptions and loss of
    existing jobs, matches or usable role text. The sample must preserve
    retrieval scope, enumeration and known positives. Each candidate must
-   report matches from the effective terms. An explicit same-origin next
-   page must be read even when the target is on the first page. Jobwatch
-   recognizes HTML `rel="next"` links and URL pointers in JSON, including
-   nested pagination metadata. For both fresh and frozen responses, check
-   the raw results against independently identifiable matches on every
-   listing page, even when the original parser emitted nothing. Search the
-   full captured record for possible term matches, keeping nested metadata
-   with the posting. Search normalized raw and visible text, including
-   wrapped phrases, and the resolved URL of an HTML link before removing
-   tracking parameters. A possible match without a reliable URL or title
-   is inconclusive. Treating all words of a phrase in one record as a
-   possible match can flag unrelated metadata. An unrelated field cannot
-   establish a vacancy title. Description and listing outcomes remain separate.
+   report matches from the effective terms.
+
+#### Independent listing investigation
+
+A description-only repair can use deterministic evidence when acquisition
+is identical and the original and revised samples agree in all respects
+except the affected descriptions. Any missing posting or broader observed
+change requires an independent inventory, even after complete execution.
+The original evaluator and all deterministic checks retain veto power.
+
+`repair_review.py` uses the existing reviewer CLI selection and login. Each
+call starts in a fresh temporary directory. The reviewer receives terms,
+the board and complete bounded responses. The coding conversation, program,
+provider results and track files stay out of its input. Codex uses ephemeral
+read-only mode with shell and search disabled. Claude gets no tools or MCP
+servers. Gemini requires a [deny-all tool policy](https://geminicli.com/docs/reference/policy-engine/)
+and stops if system policy could prevent enforcement. These restrictions
+depend on the trusted local CLI. No fallback to a more permissive command.
+
+The reviewer can request the official board or cited same-origin links,
+including API, vacancy and pagination URLs. Jobwatch owns these GETs through
+the shared request policy and origin store. Redirects, denied reads and
+oversized evidence stop investigation. Earlier responses, including public
+API results, are reused without resending request headers or POST bodies.
+The repair shares a ceiling of four 120-second calls (96,000 input bytes
+and 48,000 output bytes each) and six extra GETs across both coding attempts.
+
+The reviewer identifies a whole JSON collection or indexed HTML links and
+cites title, URL, ID, searchable fields, role excerpts and continuations.
+Jobwatch resolves those references within each entry, requires an accounting
+of every index or key, computes matches on cited fields and checks actual
+continuation reads. An independent GET never substitutes for provider traffic.
+It compares the resulting expected identities against fresh raw, enriched
+and frozen results. Changed responses require fresh observations. A model
+can still overlook a collection, field or continuation. The conclusion
+applies only to this sample.
+
+Private `review.json` holds the evidence, observations and reviewer replies.
+The coordinator records `pass`, `fail` or `inconclusive` separately from
+execution and installation. Only pass can stage. A grounded omission can
+guide a retry. Ambiguous evidence, budget exhaustion or a blocked reviewer
+ends the repair without staging.
 
 The private repair summary records per-attempt evidence, the original
 problem, unresolved targets, proposed bytes and diff, test, other configured

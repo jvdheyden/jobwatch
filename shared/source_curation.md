@@ -9,7 +9,8 @@ For a requested recheck or a specific approved fix on an existing site, follow
 [interactive maintenance](../.agents/skills/existing-source-curation/SKILL.md#interactive-maintenance).
 Use the source ID and preserve the episode being discussed. This path works
 even after successful integration. It never needs a queue entry. A local
-provider repair needs permission to use the configured coding CLI. Installing
+provider repair needs informed permission for coding and bounded independent
+review through the configured CLI. Describe both budgets before starting. Installing
 the verified patch needs a separate decision after review. Read previous
 outcomes through history without launching another check.
 

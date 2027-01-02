@@ -172,8 +172,10 @@ Ask “Can you fix this?” or “Try to repair the missing descriptions.” Whe
 Jobwatch can demonstrate a problem with the site reader, you can authorize
 your configured Codex, Claude or Gemini CLI to work on a private copy. It can
 run commands, write Python and add a regression test using your existing
-login and quota. Jobwatch independently checks the change and explains which
-other sites could be affected. Review the [saved result](docs/source-health.md#automatic-local-repair)
+login and quota. Before you agree, Jobwatch explains the potential cost of
+up to two coding calls and four independent reviews. The reviewer can inspect
+public listing and vacancy responses through Jobwatch's paced requests.
+Jobwatch checks the change and explains which other sites could be affected. Review the [saved result](docs/source-health.md#automatic-local-repair)
 and say “Apply the verified fix” to install it locally. Scheduled checks
 never start coding and remain responsible for confirming recovery.
 

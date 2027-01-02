@@ -23,6 +23,7 @@ from xml.etree import ElementTree
 
 import maintenance_evidence as evidence
 import provider_repair as repair
+import repair_review
 import repair_workspace as workspace
 from agent_provider import build_coder_command, resolve_agent_bin, resolve_agent_provider, resolve_model_policy
 from candidate_reviews import file_fingerprint, fingerprint
@@ -1312,7 +1313,7 @@ def _cancel_worker(signum, frame):
     raise KeyboardInterrupt("Maintenance cancelled.")
 
 
-def _run_worker(command, directory, budget, *, clean=False):
+def _run_worker(command, directory, budget, *, clean=False, prompt=None, reviewer_env=None):
     # The worker may have a browser or paid reviewer below it. A timeout
     # must also stop those descendants when their Python watchdog exits.
     env = {**os.environ, "JOB_AGENT_ROOT": str(directory)}
@@ -1325,11 +1326,12 @@ def _run_worker(command, directory, budget, *, clean=False):
                                   for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)):
             env["PYTHONPATH"] = str(REPO_ROOT / "tests/offline")
     with (directory / "worker.log").open("a") as log, subprocess.Popen(
-        command, cwd=directory, env=env, stdout=subprocess.PIPE, stderr=log, start_new_session=True,
+        command, cwd=directory, env=reviewer_env or env, stdin=subprocess.PIPE if prompt else None,
+        stdout=subprocess.PIPE, stderr=log, start_new_session=True,
     ) as worker:
         previous = signal.signal(signal.SIGTERM, _cancel_worker)
         try:
-            stdout, _ = worker.communicate(timeout=budget)
+            stdout, _ = worker.communicate(input=prompt, timeout=budget)
             return worker.returncode, stdout
         finally:
             _stop_group(worker)
@@ -1390,13 +1392,18 @@ def _diagnose(directory: Path, inputs: dict, row: dict, result: dict) -> dict:
     if ticket and ticket["suggested_strategy"] == "dedicated_provider_logic" and (directory / "feed.json").is_file():
         try:
             plan = repair.proposal(directory, inputs, row, result)
-            policy = _coder_policy(resolve_runtime_env(load_secrets=False))
+            env = resolve_runtime_env(load_secrets=False)
+            policy = _coder_policy(env)
+            reviewer = repair_review.policy(env)
         except _MAINTENANCE_ERRORS as exc:
             diagnosis["provider_limitation"] = str(exc)
         else:
-            diagnosis.update(decision="provider", provider_plan=plan, coding=policy,
-                             note="The provider missed independently evidenced postings or role text.",
-                             impact="Local coding uses CLI quota. Activation affects all sites sharing this provider.")
+            investigate = any(t["dimension"] == "discovery" for t in plan["targets"])
+            diagnosis.update(decision="investigate" if investigate else "provider", provider_plan=plan,
+                             coding=policy, reviewer=reviewer,
+                             note=("A missing posting needs independent listing confirmation before coding."
+                                   if investigate else "Confirmed missing role text on the official vacancy."),
+                             impact="Coding and independent review use CLI quota. Activation affects shared sites.")
         return diagnosis
     proposed = decision.proposed_source
     if not proposed:
@@ -1678,6 +1685,36 @@ def _activation_digest(directory, summary):
     return fingerprint(["activate-provider", directory.name, fields, _evidence_digest(directory)])
 
 
+def _assess_listings(review, step, record, targets, known_ids, baseline_calls, before, after, frozen, raw, patched):
+    """Apply the independent inventory to both response sets, keeping evidence out of the model prompt."""
+    inputs = review.inputs
+    live_calls, replay_calls = repair.samples(step / "baseline", step / "verified")
+    narrow = (baseline_calls == live_calls and all(
+        repair.description_only(targets, old, new)
+        for old, new in ((before, after), (frozen, raw), (frozen, patched))))
+    record["method"] = "description_only" if narrow else "independent_review"
+    if narrow:
+        return
+    evidence.require(not inputs["rules"] and not inputs["source"]["filters"],
+                     "Listing verification requires unambiguous retrieval settings.")
+    live = review.expected(live_calls)
+    replay = review.expected(replay_calls)
+    for inventory in (live, replay):
+        repair.corroborate(inventory, targets, known_ids)
+        if "baseline_listing" in record["baseline"] and not inventory["unread"]:
+            repair.retain_inventory(record["baseline"]["baseline_listing"], inventory)
+    record["expected"] = {"live": live, "replay": replay}
+    record["comparison"] = {
+        "live": repair.compare(live, after, enriched=True),
+        "raw": repair.compare(live, raw),
+        "replay": repair.compare(replay, patched),
+    }
+    for finding in record["comparison"].values():
+        record["unresolved"].extend(finding["unread"])
+        record["unresolved"].extend(item["url"] for item in finding["omissions"])
+    record["unresolved"] = sorted(set(record["unresolved"]))
+
+
 def _repair_provider(root, args, directory, summary, inputs, before):
     diagnosis = summary["diagnosis"]
     plan, policy = diagnosis["provider_plan"], diagnosis["coding"]
@@ -1690,7 +1727,10 @@ def _repair_provider(root, args, directory, summary, inputs, before):
                    other_sources=_shared_sources(root, inputs, plan["modes"]))
     loop = CodingLoop(policy["attempts"], policy["timeout"], policy["idle"], isolated=True)
     previous = None
-    known_ids = plan["posting_ids"]
+    known_ids = plan["posting_ids"].copy()
+    summary.update(outcome="inconclusive", investigation={"calls": 0, "requests": 0})
+    review = repair_review.Investigation(directory, root, inputs, diagnosis["reviewer"],
+                                         resolve_runtime_env(load_secrets=False), _run_worker, summary["investigation"])
 
     def save():
         write_json_atomic(directory / "summary.json", summary)
@@ -1706,14 +1746,14 @@ def _repair_provider(root, args, directory, summary, inputs, before):
         authorized()
         step = directory / f"attempt-{loop.used + 1}"
         step.mkdir()
-        summary.update(phase="reproducing")
+        summary.update(phase="reproducing", outcome="inconclusive")
         save()
         baseline = step / "baseline"
         run, fresh = _reproduce(baseline, inputs, root, REPO_ROOT, plan, plan["base"])
         repair.validate_sample(before, fresh, inputs, reproducing=True)
         current = repair.proposal(baseline, inputs, *fresh, known_ids=known_ids)
         known_ids = current["posting_ids"]
-        run["posting_ids"] = known_ids
+        run["posting_ids"] = known_ids.copy()
         evidence.require(current == dict(plan, feed=current["feed"], posting_ids=known_ids),
                          "Provider defect or repair strategy changed.")
         frozen, red = _regression(REPO_ROOT, baseline, plan, plan["base"])
@@ -1725,7 +1765,28 @@ def _repair_provider(root, args, directory, summary, inputs, before):
                          and repair.validate_roles(baseline, plan["targets"]) == run["roles"]
                          and fingerprint(read_json_payload(baseline / "feed.json")) == current["feed"],
                          "Reproduction evidence changed.")
+        baseline_calls = read_json_payload(baseline / "feed.json")["calls"]
+        evidence.require(read_json_payload(baseline / "raw.json") == frozen, "Unstable original replay.")
+        if previous:
+            evidence.require(previous["feed"] == current["feed"], "Evidence changed before retry.")
+        investigate = diagnosis["decision"] == "investigate"
+        evidence.require(policy["binary"] and os.access(policy["binary"], os.X_OK), "The coding CLI is unavailable.")
+        if investigate:
+            approved_calls = read_json_payload(directory.parent / args.from_check / "feed.json")["calls"]
+            for name, calls in (("approved", approved_calls), ("baseline", baseline_calls)):
+                expected = review.expected(calls, investigate=True)
+                repair.corroborate(expected, plan["targets"], known_ids)
+                run[name + "_listing"] = expected
+            repair.retain_inventory(run["approved_listing"], run["baseline_listing"])
+            run["posting_ids"] = known_ids.copy()
+        decision = decide_repair(inputs["source"], fresh[1], track_terms=inputs["track_terms"],
+                                 corroborated_omission=investigate)
+        evidence.require(decision.kind == "provider", decision.note)
+        authorized()
+        review.validate_saved()
+        evidence.require(_evidence_digest(baseline) == baseline_digest, "Baseline evidence changed.")
         record = {"directory": step.name, "baseline": run, "regression_before": red,
+                  "outcome": "inconclusive",
                   "coding_provider": policy["provider"], "coding_model": policy["model"]}
         summary["attempts"].append(record)
         summary.update(phase="coding", status="running")
@@ -1750,23 +1811,29 @@ def _repair_provider(root, args, directory, summary, inputs, before):
             after, raw, patched = _verify_candidate(files, step, inputs, root, plan, proposed, record, save)
             result = record["verification"]
             verification = step / "verified"
+            verification_digest = _evidence_digest(verification)
             repair.validate_sample(fresh, after, inputs)
             for sample in (raw, patched, after[0]):
                 repair.validate_matches(sample, inputs["terms"])
             repair.retain_jobs(frozen, patched)
             repair.retain_jobs(frozen, raw)
             record["retention"] = "passed"
+            known_ids = repair.posting_ids(verification, plan["targets"], patched, after[1], known_ids)
             known_ids = repair.posting_ids(verification, plan["targets"], raw, after[1], known_ids)
             known_ids = repair.posting_ids(verification, plan["targets"], *after, known_ids)
-            result["posting_ids"] = known_ids
             record["sample"] = "passed"
-            if record["unresolved"]:
-                remaining = [t for t in plan["targets"] if t["url"] in record["unresolved"]]
-                retryable = repair.repair_targets(verification, inputs, *after) == remaining
-                raise ValueError("The provider did not recover all affected jobs and role text.")
-            evidence.require(after[1]["final_status"] == "pass", "Other quality problems remain.")
-            repair.verify_listing(baseline, verification, inputs, plan["targets"], raw, patched)
+            result["posting_ids"] = known_ids
+            remaining = [t for t in plan["targets"] if t["url"] in record["unresolved"]]
+            if remaining:
+                evidence.require(repair.repair_targets(verification, inputs, *after) == remaining,
+                                 "Unresolved targets or repair strategy changed.")
+            else:
+                evidence.require(after[1]["final_status"] == "pass", "Other quality problems remain.")
+            _assess_listings(review, step, record, plan["targets"], known_ids, baseline_calls,
+                             fresh[0], after[0], frozen, raw, patched)
             authorized()
+            review.validate_saved()
+            evidence.require(_evidence_digest(verification) == verification_digest, "Verification evidence changed.")
             evidence.require(_evidence_digest(baseline) == baseline_digest
                              and evidence.read_result(verification, inputs, result) == after
                              and read_json_payload(verification / "raw.json") == raw
@@ -1776,7 +1843,11 @@ def _repair_provider(root, args, directory, summary, inputs, before):
                              and (step / "regression.py").read_bytes() == edits[workspace.REGRESSION]
                              and workspace.dependencies(workspace.development_files(root), plan["modes"]) == summary["dependencies"],
                              "Repair evidence or installation changed.")
-            summary.update(status="successful", verification="passed", patch_state="staged", phase="finished",
+            if record["unresolved"]:
+                retryable = True
+                raise ValueError("Verification found missing postings, pages or role text.")
+            record["outcome"] = "pass"
+            summary.update(status="successful", verification="passed", outcome="pass", patch_state="staged", phase="finished",
                            patch=f"{step.name}/candidate.patch", candidate=f"{step.name}/candidate.py",
                            regression=f"{step.name}/regression.py",
                            changes=record.get("coding_last_message_excerpt", ""), unresolved=[],
@@ -1785,6 +1856,8 @@ def _repair_provider(root, args, directory, summary, inputs, before):
             return
         except (*_MAINTENANCE_ERRORS, KeyboardInterrupt) as exc:
             record["error"] = str(exc) or type(exc).__name__
+            if isinstance(exc, repair.Regression) or retryable and isinstance(exc, ValueError):
+                record["outcome"] = summary["outcome"] = "fail"
             if summary["phase"] == "verifying":
                 summary.update(status="inconclusive", unresolved=record.get("unresolved"))
             for key in ("regression", "contracts"):
@@ -1798,7 +1871,10 @@ def _repair_provider(root, args, directory, summary, inputs, before):
                 else:
                     feedback = [log.read_text(errors="replace")[-2000:] for log in step.glob("*.log")
                                 if log.name != "stderr.log"]
-                    previous = dict(edits=edits, unresolved=summary["unresolved"], feedback=feedback)
+                    comparisons = record.get("comparison", {}).values()
+                    feedback.extend({"omissions": c["omissions"], "unread": c["unread"]} for c in comparisons)
+                    previous = dict(edits=edits, unresolved=summary["unresolved"], feedback=feedback,
+                                    feed=current["feed"])
                     summary["status"] = "running"
                     continue
             raise
@@ -1814,6 +1890,7 @@ def _activate_provider(root, args, parent):
             staged = next((r for r in _runs(parent, inputs["source"]["id"]) if r["run_id"] == folder.name), None)
             evidence.require(staged and staged["action"] == "repair-provider" and staged["status"] == "successful"
                              and staged["patch_state"] == "staged" and staged["verification"] == "passed"
+                             and staged.get("outcome") == "pass"
                              and staged["incident"] == args.incident and staged["activation_approval"] == args.approve
                              and _activation_digest(folder, staged) == args.approve,
                              "Expected an unchanged verified repair and its activation approval.")

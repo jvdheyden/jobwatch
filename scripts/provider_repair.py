@@ -14,18 +14,20 @@ import sys
 import tempfile
 import unicodedata
 from unittest.mock import patch
-from urllib.parse import urljoin, urlsplit
 
 from candidate_reviews import file_fingerprint, fingerprint
-from discover import core, helpers, http, runner
+from discover import core, http, runner
 from discover.constants import JD_DESCRIPTION_CHAR_BUDGET
 from discover.descriptions import description_status, description_text, normalize_for_matching
-from discover.helpers import LinkCollector, match_terms
+from discover.helpers import match_terms
 from discover.registry import load_registry
 from source_config import read_json_payload, write_json_atomic
 from source_evidence import INDEPENDENT_PROVENANCES, check_posting_availability, identity_url, matches_posting
 from source_quality import is_allowed_candidate_domain, truncate_text
-from source_repair import decide_repair
+
+
+class Regression(ValueError):
+    """The candidate demonstrably violates a required comparison."""
 
 
 def require(condition, reason):
@@ -53,12 +55,13 @@ def record_feed(directory: Path, source, terms, timeout):
     calls = []
     remaining = 4 * 1024 * 1024
     fetch = http._fetch
+    redirects = []
 
     def observe(request, *args, **kwargs):
         nonlocal remaining
         key = _request_key(request, kwargs)
         try:
-            result = fetch(request, *args, **kwargs)
+            result = fetch(request, *args, redirect_log=redirects, **kwargs)
         except Exception:
             remaining = -1  # Even a provider swallowing a denial cannot claim full acquisition.
             raise
@@ -66,7 +69,7 @@ def record_feed(directory: Path, source, terms, timeout):
             body = json.dumps(result, ensure_ascii=False)
             remaining -= len(body.encode())
             if remaining >= 0:
-                calls.append({"key": key, "url": request.full_url,
+                calls.append({"key": key, "url": request.full_url, "method": request.get_method(),
                               "response": json.loads(body)})
         else:
             remaining = -1
@@ -74,156 +77,15 @@ def record_feed(directory: Path, source, terms, timeout):
 
     with patch.object(http, "_fetch", observe):
         coverage = core.discover_source(source, terms, timeout)
-    if calls and remaining >= 0 and len(calls) <= 64:
+    if calls and not redirects and remaining >= 0 and len(calls) <= 64:
         write_json_atomic(directory / "feed.json", {"calls": calls})
     write_json_atomic(directory / "raw.json", runner.coverage_to_dict(coverage))
     return coverage
 
 
-class _ListingLinks(LinkCollector):
-    def __init__(self):
-        super().__init__()
-        self.continuations = []
-
-    def handle_starttag(self, tag, attrs):
-        attributes = dict(attrs)
-        if tag in {"a", "link"} and "next" in (attributes.get("rel") or "").lower().split():
-            if attributes.get("href"):
-                self.continuations.append(attributes["href"])
-            return
-        super().handle_starttag(tag, attrs)
-
-
-_TITLE_KEYS = {"title", "jobtitle", "positiontitle", "postingtitle"}
-_URL_KEYS = ("url", "absoluteurl", "hostedurl", "path", "joburl", "applyurl", "positionurl")
-_NEXT_KEYS = {"next", "nexturl", "nextpage", "nextpageurl", "nextlink", "@odata.nextlink"}
-
-
-def _key(name):
-    return name.lower().replace("_", "").replace("-", "")
-
-
-def _json_page(data, base):
-    """Collect navigation anywhere, but assign nested job fields to their enclosing row."""
-    records, continuations = [], []
-
-    def visit(value, *, entry=False):
-        if isinstance(value, list):
-            for item in value:
-                visit(item, entry=True)
-            return
-        if not isinstance(value, dict):
-            return
-        fields = {_key(k): v for k, v in value.items() if isinstance(v, str) and v.strip()}
-        link = next((fields[k] for k in _URL_KEYS if k in fields), None)
-        url = identity_url(urljoin(base, link)) if link else ""
-        # Array entries stand on their own, regardless of labels on the
-        # envelope or nested attachments. A department id/name inside a
-        # vacancy stays searchable as part of that vacancy.
-        item = entry and ("id" in value or "name" in fields or "text" in fields)
-        if item or url or _TITLE_KEYS.intersection(fields):
-            # A document label is not a second posting. Do not remove any
-            # surrounding row or suppress traversal when we see a child.
-            envelope = (not entry and "id" not in value and url in {"", identity_url(base)}
-                        and any(isinstance(v, list) for v in value.values()))
-            if not envelope:
-                records.append((url, value))
-        for key, child in value.items():
-            if _key(key) in _NEXT_KEYS:
-                if isinstance(child, dict):
-                    child = child.get("href") or child.get("url")
-                if isinstance(child, str) and child.strip():
-                    continuations.append(child)
-            elif isinstance(child, (dict, list)):
-                visit(child)
-
-    visit(data)
-    return records, continuations
-
-
-def _record_text(data):
-    """Conservative possible matches, independent of which fields the adapter kept."""
-    if isinstance(data, str):
-        yield data
-        if "<" in data or "&" in data:
-            yield helpers.visible_text_from_html(data)
-    elif isinstance(data, (int, float)):
-        yield str(data)
-    elif isinstance(data, list):
-        for value in data:
-            yield from _record_text(value)
-    elif isinstance(data, dict):
-        for key, value in data.items():
-            if _key(key) not in _NEXT_KEYS:
-                yield from _record_text(value)
-
-
-def _possible_match(record, terms):
-    # A provider may combine fields in a different order than the JSON. If the
-    # tokens of a phrase occur in one row, treat its omission as uncertain.
-    text = helpers.normalize_whitespace(" ".join(_record_text(record)))
-    if match_terms(text, terms):
-        return True
-    for term in terms:
-        words = term.split()
-        if len(words) > 1 and len(match_terms(text, words)) == len(words):
-            return True
-    return False
-
-
-def _page(call):
-    """Extract independent posting and navigation evidence from the same response."""
-    data, base = call["response"], call["url"]
-    if isinstance(data, str):
-        try:
-            data = json.loads(data)
-        except ValueError:
-            links = _ListingLinks()
-            links.feed(data)
-            records = []
-            for item in links.links:
-                if item["text"]:
-                    url = helpers.normalize_url_without_fragment(urljoin(base, item["href"]))
-                    # Search the actual resolved URL. Identity normalization may
-                    # discard query text the registered provider searches.
-                    records.append((identity_url(url), {"title": item["text"], "url": url}))
-            return records, links.continuations
-    return _json_page(data, base)
-
-
-def listing(feed):
-    for call in feed["calls"]:
-        yield from _page(call)[0]
-
-
-def _continuation(feed):
-    # A pointer back to a page already read cannot establish completion.
-    subsequent = set()
-    for call in reversed(feed["calls"]):
-        for link in _page(call)[1]:
-            url = urljoin(call["url"], link)
-            if url not in subsequent and urlsplit(url)[:2] == urlsplit(call["url"])[:2]:
-                return url
-        subsequent.add(call["url"])
-    return None
-
-
 def _normalize(value):
     # The classifier's ASCII folding is unsuitable for establishing identity.
     return unicodedata.normalize("NFC", " ".join(description_text(value).casefold().split()))
-
-
-def _listing_title(record):
-    # Corroboration is deliberately narrower than what a provider may parse.
-    # An arbitrary string (department, category, etc.) is not evidence of a title.
-    titles = {_normalize(value) for key, value in record.items()
-              if _key(key) in _TITLE_KEYS
-              and isinstance(value, str) and value.strip()}
-    if not titles:
-        titles = {_normalize(record[k]) for k in ("name", "text")
-                  if isinstance(record.get(k), str) and record[k].strip()}
-    require(len(titles) <= 1, "Conflicting listing titles.")
-    return next(iter(titles), "")
 
 
 def _includes_role(value, expected):
@@ -265,13 +127,9 @@ def _same_ids(*values):
 def posting_ids(directory, targets, row, result, known):
     """Accumulate comparable IDs by vacancy URL. Absence never erases a known ID."""
     ids = dict(known)
-    wanted = {target["url"] for target in targets}
     canaries = [c for c in result["canaries"] if c["availability"] == "live" and c["scope"] == "in_scope"]
-    wanted.update(identity_url(c["url"]) for c in canaries if c["url"])
 
     def observe(url, *values):
-        if url not in wanted:
-            return
         for value in values:
             if value not in (None, ""):
                 require(type(value) in (int, str) and (url not in ids or ids[url] == str(value)),
@@ -288,8 +146,6 @@ def posting_ids(directory, targets, row, result, known):
         for url, posting in read_json_payload(directory / "roles.json").items():
             if posting:
                 observe(url, posting.get("posting_id"))
-    for url, record in listing(read_json_payload(directory / "feed.json")):
-        observe(url, record.get("id"), record.get("posting_id"))
     return ids
 
 
@@ -316,7 +172,7 @@ def _parse_failure(row):
 
 
 def repair_targets(directory, inputs, row, result):
-    """Return a repair plan only for observed, independently testable omissions."""
+    """Select testable symptoms. Listing corroboration requires separate consent."""
     source = inputs["source"]
     ticket = result.get("integration_ticket") or {}
     failures = set(ticket.get("failing_checks", []))
@@ -326,8 +182,6 @@ def repair_targets(directory, inputs, row, result):
             and (row["status"] == "complete" and not row["limitations"] or _parse_failure(row))
             and row["search_terms_tried"] == inputs["terms"] and not row["description_coverage"]["failure_reasons"],
             "Need an unblocked search and a demonstrated provider omission.")
-    feed = read_json_payload(directory / "feed.json")
-    records = list(listing(feed))
     detail = result["deterministic"]["description_coverage"]
     require(not detail["sampled_pages_unavailable"]
             and len(detail["affected_postings"]) == len(detail["evidence"]) == detail["demonstrated_omissions"],
@@ -340,14 +194,6 @@ def repair_targets(directory, inputs, row, result):
                 "Need an identifiable vacancy on the selected board.")
         target = dict(dimension=dimension, url=url, posting_id=item.get("posting_id", ""),
                       title=item["title"], expected=expected)
-        if dimension == "discovery":
-            matches = [record for key, record in records if key == url]
-            if matches:
-                require(len(matches) == 1 and _listing_title(matches[0]) == expected,
-                        "Missing or conflicting listing title.")
-            else:
-                target["continuation"] = _continuation(feed)
-                require(target["continuation"] and not _parse_failure(row), "A missing canary alone cannot establish a provider defect.")
         targets.append(target)
 
     # The folded evaluator sample proves an omission. Only the independent
@@ -373,9 +219,6 @@ def repair_targets(directory, inputs, row, result):
                     and not inputs["rules"], "Check retrieval settings or independent evidence first.")
             add("discovery", resolved, _normalize(positive["title"]))
     require(targets and len({t["url"] for t in targets}) == len(targets), "Missing or ambiguous repair targets.")
-    decision = decide_repair(source, result, track_terms=inputs["track_terms"],
-                             corroborated_omission=any(t["dimension"] == "discovery" for t in targets))
-    require(decision.kind == "provider", decision.note)
     return targets
 
 
@@ -410,49 +253,75 @@ def _replay_calls(original, fresh):
     return calls
 
 
-def verify_listing(baseline, directory, inputs, targets, raw, frozen):
+def samples(baseline, verification):
     original = read_json_payload(baseline / "feed.json")["calls"]
-    fresh = read_json_payload(directory / "feed.json")["calls"]
-    replayed = list(_replay_calls(original, fresh).values())
-    prior = dict(_indexed(original))
-    details = {t["url"] for t in targets if t["dimension"] == "descriptions"}
-    for index, call in _indexed(fresh):
-        if index not in prior and identity_url(call["url"]) not in details:
-            page, _ = _page(call)
-            require(page and all(_listing_title(record) for _, record in page),
-                    "No independent listing evidence for the additional page.")
-    for calls, sample in ((fresh, raw), (replayed, frozen)):
-        _verify_pages(calls, sample, inputs, targets)
+    fresh = read_json_payload(verification / "feed.json")["calls"]
+    return fresh, list(_replay_calls(original, fresh).values())
 
 
-def _verify_pages(calls, sample, inputs, targets):
-    """A provider can omit jobs even on a previously read page or a rejected response."""
-    details = {t["url"] for t in targets if t["dimension"] == "descriptions"}
-    pages = [call for call in calls if identity_url(call["url"]) not in details]
-    require(not _continuation({"calls": pages}), "Pagination still incomplete.")
-    jobs = {identity_url(job["url"]): job for job in sample["candidates"]}
-    records = list(listing({"calls": pages}))
+def description_only(targets, before, after):
+    """Prove that the only observable change is filling the approved descriptions."""
+    urls = {t["url"] for t in targets if t["dimension"] == "descriptions"}
+    if len(urls) != len(targets):
+        return False
+
+    def unchanged(sample):
+        return {key: value for key, value in sample.items() if key not in {"candidates", "description_coverage"}} | {
+            "candidates": [{k: v for k, v in job.items() if not (
+                identity_url(job["url"]) in urls and k.startswith("description")
+            )} for job in sample["candidates"]]
+        }
+
+    return unchanged(before) == unchanged(after)
+
+
+def corroborate(inventory, targets, known_ids):
+    """Match the independent vacancy evidence to the cited board, before any paid coding."""
     for target in targets:
-        if target["dimension"] == "discovery":
-            matches = [record for url, record in records if url == target["url"]]
-            require(len(matches) == 1 and _listing_title(matches[0]) == target["expected"],
-                    "Unconfirmed listing identity.")
+        posting = inventory["jobs"].get(target["url"])
+        require(posting and _normalize(posting["title"]) == _normalize(target["title"]),
+                "Unconfirmed listing identity for " + target["url"])
+    for url, job in inventory["jobs"].items():
+        if job["posting_id"]:
+            require(known_ids.setdefault(url, job["posting_id"]) == job["posting_id"],
+                    "Conflicting posting IDs for " + url)
 
-    for url, record in records:
-        title = _listing_title(record)
-        if not _possible_match(record, inputs["terms"]):
+
+def retain_inventory(previous, current):
+    for url, prior in previous["jobs"].items():
+        job = current["jobs"].get(url)
+        require(job and _normalize(prior["title"]) == _normalize(job["title"]),
+                "Previously confirmed listing identity changed: " + url)
+
+
+def compare(inventory, sample, *, enriched=False):
+    """Only grounded omissions justify another coding attempt."""
+    observed = {identity_url(j["url"]): j for j in sample["candidates"]}
+    expected = inventory["jobs"]
+    require(observed.keys() <= expected.keys(), "Results include an unconfirmed posting.")
+    omissions = []
+    for url, posting in expected.items():
+        job = observed.get(url)
+        if not job:
+            omissions.append({"url": url, "title": posting["title"], "response": posting["response"]})
             continue
-        require(url and title, "Cannot establish the identity of a potentially matching listing.")
-        job = jobs.get(url)
-        require(job and not job.get("identity_ambiguous") and _normalize(job["title"]) == title
-                and _same_ids(record.get("id"), record.get("posting_id"), job.get("posting_id")),
-                "Missing or conflicting matching job on a listing page: " + url)
+        require(not job.get("identity_ambiguous") and _normalize(job["title"]) == _normalize(posting["title"])
+                and _same_ids(job.get("posting_id"), posting["posting_id"])
+                and set(job["matched_terms"]).intersection(posting["terms"]),
+                "Conflicting listing identity or search evidence for " + url)
+        if enriched and posting["role"] and not _includes_role(job.get("description"), _normalize(posting["role"])):
+            omissions.append({"url": url, "role": posting["role"], "response": posting["response"]})
+    return {"observed": {url: [j["title"], j.get("posting_id")] for url, j in observed.items()},
+            "omissions": omissions, "unread": inventory["unread"]}
 
 
 def validate_matches(sample, terms):
+    require(sample["status"] == "complete" and not sample["limitations"]
+            and not sample["description_coverage"]["failure_reasons"] and sample["search_terms_tried"] == terms,
+            "Incomplete provider result.")
     for job in sample["candidates"]:
-        require(job["matched_terms"] and set(job["matched_terms"]) <= set(terms),
-                "A candidate has missing or unconfigured search-term matches.")
+        if not job["matched_terms"] or not set(job["matched_terms"]) <= set(terms):
+            raise Regression("A candidate has missing or unconfigured search-term matches.")
 
 
 def target_results(jobs, targets):
@@ -479,15 +348,15 @@ def retain_jobs(original, row):
     by_url = {identity_url(job["url"]): job for job in row["candidates"]}
     for previous in original["candidates"]:
         job = by_url.get(identity_url(previous["url"]))
-        require(job and not job.get("identity_ambiguous") and not previous.get("identity_ambiguous")
+        if not (job and not job.get("identity_ambiguous") and not previous.get("identity_ambiguous")
                 and matches_posting(job, previous) and job["title"] == previous["title"]
                 and set(previous["matched_terms"]) <= set(job["matched_terms"])
-                and (not previous.get("posting_id") or job.get("posting_id") == previous["posting_id"]),
-                "A previous vacancy was lost or changed.")
+                and (not previous.get("posting_id") or job.get("posting_id") == previous["posting_id"])):
+            raise Regression("A previous vacancy was lost or changed.")
         if description_status(previous.get("description")) == "usable":
-            require(description_status(job.get("description")) == "usable"
-                    and _normalize(previous["description"]) in _normalize(job["description"]),
-                    "Previously usable role text was lost.")
+            if (description_status(job.get("description")) != "usable"
+                    or _normalize(previous["description"]) not in _normalize(job["description"])):
+                raise Regression("Previously usable role text was lost.")
 
 
 def validate_sample(before, after, inputs, *, reproducing=False):

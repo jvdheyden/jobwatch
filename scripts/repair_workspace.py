@@ -75,7 +75,8 @@ def dependencies(files, modes):
     suites = capabilities(files, modes)
     prefixes = ("scripts/discover/", "scripts/health/", "tests/contract/", "tests/offline/",
                 *(f"tests/fixtures/sources/{mode}/" for mode in modes))
-    direct = {"scripts/maintenance_evidence.py", "scripts/provider_repair.py", "scripts/repair_workspace.py",
+    direct = {"scripts/repair_review.py", "scripts/agent_provider.py",
+              "scripts/maintenance_evidence.py", "scripts/provider_repair.py", "scripts/repair_workspace.py",
               "scripts/source_integration.py", "scripts/source_repair.py", "scripts/source_config.py",
               "scripts/source_evidence.py", "scripts/source_quality.py", "scripts/eval_source_quality.py",
               "scripts/sap_odata.py", "scripts/update_source_state.py", "scripts/candidate_reviews.py",
@@ -111,7 +112,7 @@ def _samples(calls, targets):
             text = json.dumps(text, ensure_ascii=False)
         excerpts = []
         for target in targets:
-            for marker in (target["url"], urlsplit(target["url"]).path, target["title"], target.get("continuation")):
+            for marker in (target["url"], urlsplit(target["url"]).path, target["title"]):
                 if marker and marker != "/" and (at := text.find(marker)) >= 0:
                     excerpts.append(text[max(0, at - 1000):at + 2000])
                     break

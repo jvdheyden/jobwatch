@@ -15,6 +15,57 @@ from test_source_maintenance import DETAIL, REPO, TODAY, read, site
 from source_config import write_json_atomic
 
 
+REVIEWER = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+prompt = sys.stdin.read()
+root = Path(__file__).parent
+assert "private sentinel" not in prompt + str(os.environ)
+assert "GH_TOKEN" not in os.environ and (Path.home() / "cli-login").is_file()
+assert not any(Path(p).exists() for p in (".git", "scripts", "tracks", "evidence.json", "artifacts"))
+data = json.loads(prompt.split("Input follows.\n", 1)[1])
+assert set(data) == {"board", "mode", "terms", "filters", "pages", "context"}
+with (root / "review-calls").open("a") as log:
+    print(json.dumps({"command": sys.argv, "input": data}), file=log)
+if "--admin-policy" in sys.argv:
+    policy = Path(sys.argv[sys.argv.index("--admin-policy")+1]).read_text()
+    assert 'toolName = "*"' in policy and 'decision = "deny"' in policy
+
+# Field references for the two synthetic board formats. No provider or candidate input.
+reports = {}
+for ref, page in data["pages"].items():
+    rows = {}
+    if "html" in page:
+        collection = ["links"]
+        continuation = None
+        for i, link in enumerate(page["links"]):
+            if link["text"] == "Next page":
+                continuation = link["href"]
+                rows[str(i)] = None
+            else:
+                rows[str(i)] = dict(title=["text"], url=["href"], id=None, search=[], role="")
+    else:
+        body = page["json"]
+        key = "data" if "data" in body else "results"
+        collection = [key]
+        continuation = body.get("pagination", body).get("next")
+        if isinstance(continuation, dict):
+            continuation = continuation["url"]
+        items = body[key]
+        for i, row in (items.items() if isinstance(items, dict) else enumerate(items)):
+            prefix = ["node"] if "node" in row else []
+            row = row.get("node", row)
+            title = "title" if "title" in row else "jobTitle" if "jobTitle" in row else "name"
+            url = "url" if "url" in row else "apply_url" if "apply_url" in row else "href"
+            rows[str(i)] = dict(title=prefix+[title], url=prefix+[url], id=prefix+["id"] if "id" in row else None,
+                                 search=[prefix+["key_responsibilities"]] if "key_responsibilities" in row else [], role="")
+    reports[ref] = dict(collection=collection, rows=rows, next=continuation)
+print(json.dumps({"pages": reports}))
+'''
+
+
+
 CODER = r'''#!/usr/bin/env python3
 import json, os, sys, time
 from pathlib import Path
@@ -136,6 +187,11 @@ def board(site, monkeypatch):
                         ignore=shutil.ignore_patterns("__pycache__", "local", "tmp", ".pytest_cache"))
     site.provider = site.root / "scripts/discover/sources/pinpoint.py"
     site.original = site.provider.read_bytes()
+    site.reviewer = site.root / "configured-reviewer"
+    site.review_calls = site.root / "review-calls"
+    site.reviewer.write_text(REVIEWER)
+    site.reviewer.chmod(0o755)
+    monkeypatch.setenv("JOB_AGENT_REVIEWER_BIN", str(site.reviewer))
     site.calls = site.root / "calls"
     site.coder = site.root / "configured-coder"
     site.coder.write_text(CODER.replace("BEHAVIOR", repr("all")))
@@ -186,7 +242,8 @@ def test_local_activation_runs_real_adapter_contracts_and_preserves_history(boar
     before = {p: p.read_bytes() for p in board.folder.rglob("*") if p.is_file()}
     check = board.run("check", "--incident", issue)
     assert "provider_approval" in check, check
-    assert "approval" not in check and not board.calls.exists()
+    assert "approval" not in check and not board.calls.exists() and not board.review_calls.exists()
+    assert check["diagnosis"]["reviewer"]["calls"] == 4
     result = board.run("repair-provider", "--incident", issue, *authorize(check))
     assert result["status"] == "successful" and result["patch_state"] == "staged"
     assert board.provider.read_bytes() == board.original
@@ -234,6 +291,9 @@ def test_staging_verifies_one_dimension_without_installation(board, kind):
     result = board.run("repair-provider", *authorize(check))
     assert result["patch_state"] == "staged" and result["verification"] == "passed"
     assert list(result["attempts"][0]["live"]) == [kind]
+    assert result["outcome"] == "pass"
+    assert result["investigation"]["calls"] == (kind == "discovery")
+    assert board.review_calls.exists() == (kind == "discovery")
     assert (board.runs / result["run_id"] / result["patch"]).read_text().startswith("--- a/scripts/discover/sources/")
     assert not board.run("history")["attempts"][0]["provider_matches_now"]
     board.run("repair-provider", *authorize(check), code=1)
@@ -314,9 +374,13 @@ def test_unconfirmed_defect_or_missing_cli_never_dispatches(board, case, monkeyp
         if case == "blocked_review":
             monkeypatch.setenv("JOB_AGENT_REVIEWER_BIN", "/missing-reviewer")
         check = board.run("check", *(["--reviewer", "force"] if case == "blocked_review" else []))
-        assert not check.get("provider_approval")
-        board.run("repair-provider", "--from-check", check["run_id"], "--approve", "a" * 64,
-                  code=1)
+        if case in {"empty", "unconfirmed"}:
+            assert check["diagnosis"]["decision"] == "investigate"
+            result = board.run("repair-provider", *authorize(check), code=1)
+            assert result["outcome"] == "inconclusive" and not result["attempts"]
+        else:
+            assert not check.get("provider_approval")
+            board.run("repair-provider", "--from-check", check["run_id"], "--approve", "a" * 64, code=1)
     else:
         if case == "provider":
             monkeypatch.setenv("JOB_AGENT_CODER_BIN", "/missing-gemini")
@@ -454,7 +518,8 @@ def test_contradictory_listing_identity_before_and_after_coding(board, case):
         assert len(result["attempts"]) == 1
         assert board.provider.read_bytes() == board.original
     else:
-        assert not check.get("provider_approval") and not board.calls.exists()
+        result = board.run("repair-provider", *authorize(check), code=1)
+        assert not result["attempts"] and not board.calls.exists()
 
 
 def test_second_attempt_history_uses_latest_unresolved_targets_on_sample_failure(board):
@@ -587,14 +652,19 @@ def test_configured_cli_and_permissions_without_an_api_key(board, monkeypatch, p
     result = board.run("repair-provider", *authorize(check))
     call = json.loads(board.calls.read_text())
     command = call["command"]
+    reviewer = json.loads(board.review_calls.read_text())["command"]
+    assert "local-choice" not in reviewer
     assert "local-choice" in command
     if provider == "codex":
+        assert "read-only" in reviewer and "--search" not in reviewer and 'web_search="disabled"' in reviewer
         assert "--skip-git-repo-check" in command and "workspace-write" in command
         assert command[command.index("-C") + 1] == call["workspace"]
     if provider == "claude":
+        assert reviewer[reviewer.index("--tools") + 1] == "" and "--strict-mcp-config" in reviewer
         assert command[command.index("--allowedTools") + 1] == "Read,Edit,Bash"
         assert command[command.index("--permission-mode") + 1] == "default"
     if provider == "gemini":
+        assert "--admin-policy" in reviewer and "auto_edit" not in reviewer and "yolo" not in reviewer
         assert command[command.index("--approval-mode") + 1] == "auto_edit"
         assert call["sandbox"] == "true"
     assert not Path(call["workspace"]).exists()
@@ -624,7 +694,9 @@ def test_repair_must_enumerate_the_next_page_and_report_interruptions(board, kin
     check = board.run("check")
     assert "/page-two" not in board.requests
     result = board.run("repair-provider", *authorize(check), code=int(kind != "page"))
-    assert ("/page-two" in board.requests) == (first == 1)
+    if kind in {"title", "nested"}:
+        assert board.requests.count("/page-two") == 1  # Only the independent read.
+    assert result["investigation"]["requests"] == (2 if kind == "page" else 1)
     attempt = result["attempts"][0]
     assert attempt["regression"] == "passed" and attempt["contracts"] == "passed"
     assert attempt["regression_before"]["discovery"][board.url + "/jobs/2"] is False
@@ -632,7 +704,10 @@ def test_repair_must_enumerate_the_next_page_and_report_interruptions(board, kin
     assert attempt["verification"]["execution"] == "complete"
     assert board.provider.read_bytes() == board.original
     if kind != "page":
-        assert "activation_approval" not in result and result["status"] == "inconclusive"
+        assert "activation_approval" not in result
+        if kind != "swallow":
+            assert attempt["outcome"] == "fail"
+            assert (board.url + ("/jobs/3" if kind == "half" else "/page-two")) in attempt["unresolved"]
     else:
         assert "/page-three" in board.requests
         assert attempt["verification"]["enumerated"] == 3
@@ -687,6 +762,7 @@ def test_activation_binds_bundle_and_dependencies_and_preserves_unrelated_change
     board.run("activate-provider", *authorize(check), code=2)
     board.run("activate-provider", "--from-repair", result["run_id"], "--approve", check["provider_approval"], code=1)
     for path in (board.provider, board.folder / "prefs.md", folder / result["patch"], folder / result["regression"],
+                 folder / "review.json", board.root / "scripts/repair_review.py",
                  attempt / "candidate.py", attempt / "verified/discovery.json", attempt / "baseline/feed.json",
                  board.root / "scripts/maintenance_evidence.py", board.root / "tests/contract/test_source_contract.py"):
         original = path.read_bytes()
@@ -746,6 +822,9 @@ def test_acquired_changed_schema_with_independent_job_can_be_repaired(board, map
     assert check["execution"] == "failed" and check["matched"] == 0
     success = mapping in {"complete", "apply_url"}
     result = board.run("repair-provider", *authorize(check), code=int(not success))
+    if mapping == "missing_url":
+        assert not board.calls.exists() and result["outcome"] == "inconclusive"
+        return
     verified = result["attempts"][0]["verification"]
     assert verified["matched"] == {"truncate": 2, "discard_sections": 3, "missing_url": 3}.get(mapping, 4)
     if mapping == "discard_sections":
@@ -765,7 +844,8 @@ def test_admitting_an_unmatched_job_prevents_activation(board, kind):
 
 def test_a_matching_category_cannot_corroborate_a_different_title(board):
     board.jobs[1].update(jobTitle="Privacy Officer", category="Privacy Engineer")
-    assert "provider_approval" not in board.run("check")
+    result = board.run("repair-provider", *authorize(board.run("check")), code=1)
+    assert result["outcome"] == "inconclusive"
     assert not board.calls.exists()
 
 
@@ -822,4 +902,125 @@ def test_missing_job(monkeypatch):
     result = board.run("repair-provider", *authorize(board.run("check")), code=int(not success))
     assert result["attempts"][0]["verification"]["matched"] == {"titles": 3, "all": 4}.get(paging, 2)
     assert ("activation_approval" in result) == success
-    assert ("/openings?page=2" in board.requests) == (paging in {"titles", "all"})
+    assert result["investigation"]["requests"] == (paging != "single")
+    if paging == "ignore":
+        assert result["attempts"][0]["comparison"]["raw"]["unread"] == [board.url + "/openings?page=2"]
+    if paging == "titles":
+        assert board.url + "/jobs/engineering-director" in result["attempts"][0]["unresolved"]
+
+
+def review_behavior(board, code):
+    board.reviewer.write_text(REVIEWER.replace('print(json.dumps({"pages": reports}))', code))
+
+
+@pytest.mark.parametrize("reply", [
+    "not-json", '{"outcome":"pass","confidence":1}', '{"pages":{}}',
+    '{"pages":{},"pages":{}}', '{"uncertainty":"more pages may exist"}',
+    '{"fetch":[{"page":"0","link":"/not-cited"}]}',
+    '{"fetch":[{"page":"0","link":"https://other.invalid/private"}]}',
+])
+def test_unsubstantiated_investigation_stops_before_coding(board, reply):
+    board.jobs[0]["related"] = "https://other.invalid/private"
+    review_behavior(board, f"print({reply!r})")
+    check = board.run("check")
+    assert not board.review_calls.exists() and check["diagnosis"]["decision"] == "investigate"
+    result = board.run("repair-provider", *authorize(check), code=1)
+    assert result["outcome"] == "inconclusive" and result["attempts"] == []
+    assert not board.calls.exists() and "activation_approval" not in result
+    assert "/not-cited" not in board.requests
+    assert result["investigation"]["calls"] == 1
+    assert board.run("history")["attempts"][0]["investigation"] == result["investigation"]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exit", "missing", "calls", "requests", "redirect", "denied"])
+def test_required_review_cannot_fall_back_to_an_unrestricted_agent(board, failure):
+    board.jobs[0]["links"] = [f"/evidence/{i}" for i in range(7)]
+    if failure == "timeout":
+        module = board.root / "scripts/repair_review.py"
+        module.write_text(module.read_text().replace("timeout=DEFAULT_REVIEW_TIMEOUT_SECONDS", "timeout=1"))
+        review_behavior(board, "import time; time.sleep(20)")
+    elif failure == "exit":
+        review_behavior(board, "sys.exit(1)")
+    elif failure == "missing":
+        board.reviewer.unlink()
+    else:
+        if failure == "redirect":
+            board.responses["/evidence/0"] = 302, "", {"Location": board.url + "/never-follow"}
+        if failure == "denied":
+            board.responses["/evidence/0"] = 429, "", {"Retry-After": "120"}
+        entries = "range(7)" if failure == "requests" else "[len(data['context'])]"
+        review_behavior(board, 'print(json.dumps({"fetch":[{"page":"0","link":"/evidence/"+str(i)} for i in '
+                        + entries + ']}))')
+    result = board.run("repair-provider", *authorize(board.run("check")), code=1)
+    assert result["outcome"] == "inconclusive" and "activation_approval" not in result
+    assert not board.calls.exists() and "/never-follow" not in board.requests
+    assert not (board.root / "agents").exists()
+    if failure == "calls":
+        assert result["investigation"]["calls"] == 4
+    if failure == "requests":
+        assert len([p for p in board.requests if p.startswith("/evidence/")]) == 6
+    if failure == "denied":
+        assert board.requests.count("/evidence/0") == 1
+
+
+def test_reviewer_can_request_and_cite_a_vacancy_without_seeing_the_candidate(board):
+    review_behavior(board, '''
+url = data["board"].replace("/openings", "/jobs/1")
+if not data["context"]:
+    print(json.dumps({"fetch":[{"page":"0","link":url}]}))
+else:
+    assert "Build software" in data["context"][url]
+    reports["0"]["rows"]["0"]["role"] = "Responsibilities: Build software to help protect customer data."
+    print(json.dumps({"pages":reports}))
+''')
+    result = board.run("repair-provider", *authorize(board.run("check")))
+    assert result["investigation"]["requests"] == 1 and result["investigation"]["calls"] == 2
+    assert result["outcome"] == "pass"
+    review = read(board.runs / result["run_id"] / "review.json")
+    assert review["reads"][board.url + "/jobs/1"]["status"] == 200
+    assert len(review["reviews"]) == 2
+    assert result["attempts"][0]["comparison"]["live"]["omissions"] == []
+
+
+@pytest.mark.parametrize("shape", ["node", "keyed"])
+def test_wrapped_matching_vacancy_missing_from_complete_results_blocks_staging(board, shape):
+    behavior(board, "schema")
+    board.jobs[0]["description"] = DETAIL
+    board.jobs[1]["title"] = "Privacy Engineer"
+    row = board.jobs[2]
+    row["name"] = row.pop("title")
+    row["href"] = row.pop("url")
+    records = [{"node": r} for r in board.jobs] if shape == "node" else dict(zip("abc", board.jobs))
+    board.on_request = lambda path: None
+    board.responses["/postings.json"] = 200, json.dumps({"results": records}), {}
+    projection = ('[e.get("node", e) for e in payload["results"] if "url" in e.get("node", e)]'
+                  if shape == "node" else
+                  '[r for r in (payload["results"].values() if isinstance(payload["results"],dict) else payload["results"]) if "url" in r]')
+    board.coder.write_text(board.coder.read_text().replace('payload["results"]', projection))
+    result = board.run("repair-provider", *authorize(board.run("check")), code=1)
+    first = result["attempts"][0]
+    assert first["verification"]["execution"] == "complete" and first["verification"]["matched"] == 2
+    assert first["outcome"] == "fail" and "activation_approval" not in result
+    for sample in ("live", "raw", "replay"):
+        omission, = first["comparison"][sample]["omissions"]
+        assert omission["url"] == board.url + "/jobs/3" and omission["title"] == "Test Engineer"
+    assert board.url + "/jobs/3" in json.loads(board.calls.read_text().splitlines()[1])["prompt"]
+
+
+def test_changed_listing_must_be_reviewed_even_when_candidate_reports_complete(board):
+    def on_request(path):
+        if board.calls.exists():
+            board.jobs[0]["revision"] = "fresh"
+        feed(board)
+
+    board.on_request = on_request
+    review_behavior(board, '''
+if "revision" in data["pages"]["0"]["json"]["data"][0]:
+    print('{"uncertainty":"cannot establish current listing"}')
+else:
+    print(json.dumps({"pages":reports}))
+''')
+    result = board.run("repair-provider", *authorize(board.run("check")), code=1)
+    assert result["outcome"] == "inconclusive" and "activation_approval" not in result
+    assert result["investigation"]["calls"] == 2 and len(result["attempts"]) == 1
+    assert result["attempts"][0]["verification"]["execution"] == "complete"
