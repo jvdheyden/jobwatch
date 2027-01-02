@@ -1,304 +1,395 @@
-"""Queue contract through selection, persistence, rendering and escalation."""
-
+"""Offline batch contracts through the real launcher, queue and maintenance actions."""
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+import time
 
 import pytest
 
-import integrate_next_source
 from source_config import write_json_atomic
+from test_source_maintenance import LISTING, TODAY, read, site
+from test_provider_repair import activate, board
 
 
-TODAY = "2026-11-18"
-TRACK = "test_queue"
-SOURCE = {
-    "id": "example", "name": "Example", "url": "https://example.test/jobs",
-    "discovery_mode": "html", "cadence_group": "every_run", "filters": {},
-    "search_terms": {"mode": "override", "terms": ["hardware security"]},
-}
-UNRELATED = {
-    "id": "other", "name": "Other", "url": "https://other.test/jobs",
-    "discovery_mode": "html", "cadence_group": "every_month", "filters": {},
-}
-REPO_ROOT = Path(__file__).resolve().parents[2]
+def command(site, *args, track="example", foreground=False):
+    script = "integrate_next_source.py" if foreground else "start_source_integration.py"
+    return [sys.executable, str(site.installation / "scripts" / script), "--track", track, *args]
 
 
-@pytest.fixture
-def queue(tmp_path, monkeypatch):
-    track_dir = tmp_path / "tracks" / TRACK
-    track_dir.mkdir(parents=True)
-    (tmp_path / "scripts").mkdir()
-    (tmp_path / "scripts" / "render_sources_md.py").symlink_to(REPO_ROOT / "scripts" / "render_sources_md.py")
-    write_json_atomic(track_dir / "sources.json", {
-        "schema_version": 1, "track": TRACK, "track_terms": ["privacy"], "sources": [SOURCE, UNRELATED],
-    })
-    write_json_atomic(track_dir / "source_state.json", {
-        "schema_version": 1, "track": TRACK, "sources": {
-            "example": {
-                "last_checked": "2026-11-10",
-                "integration": {"status": "pending", "priority": 20, "suggested_search_terms": ["systems engineering"]},
-            },
-            "other": {"last_checked": "2026-11-14", "integration": {"status": "pass", "priority": 50}},
-        },
-    })
-    monkeypatch.setenv("JOB_AGENT_ROOT", str(tmp_path))
-    monkeypatch.setattr(integrate_next_source, "ROOT", tmp_path)
-    monkeypatch.setattr(sys, "argv", ["integrate_next_source.py", "--track", TRACK, "--today", TODAY, "--reviewer", "off"])
-    monkeypatch.setattr(integrate_next_source, "run_source_integration", lambda **_: pytest.fail("unexpected coder loop"))
-    return track_dir
+def cli(site, *args, code=0, **options):
+    result = subprocess.run(command(site, *args, **options), text=True, capture_output=True, timeout=15)
+    assert result.returncode == code, (result.stderr, result.stdout)
+    return json.loads(result.stdout) if result.stdout else result.stderr
 
 
-def ticket(strategy, *, suggestion=None, checks=()):
-    return {
-        "final_status": "integration_needed", "verification": "failed", "quality_level": "configured",
-        "integration_ticket": {
-            "suggested_strategy": strategy, "summary": "Example evaluator ticket.",
-            "config_suggestion": suggestion or {},
-            "failing_checks": list(checks), "primary_evidence": ["Example observation on the official board."],
-        },
-    }
+def paid(site, *args):
+    preview = cli(site, *args, "--dry-run")
+    return cli(site, *args, "--confirm", preview["confirm"])
 
 
-def eval_to_file(output, payload):
-    output.parent.mkdir(parents=True, exist_ok=True)
-    write_json_atomic(output, payload)
-    return subprocess.CompletedProcess([], int(payload["final_status"] != "pass"))
+def wait(site, batch, *, track="example", timeout=30):
+    end = time.monotonic() + timeout
+    path = site.root / "artifacts/maintenance" / track / "batches" / batch / "progress.json"
+    while time.monotonic() < end:
+        if read(path)["status"] != "running":
+            return cli(site, "--status", batch, track=track)
+        time.sleep(.05)
+    pytest.fail(str(read(path)))
 
 
-def read_track(track_dir):
-    return json.loads((track_dir / "sources.json").read_text())
+def queue(site, *ids):
+    config, state = read(site.config), read(site.state)
+    for i, sid in enumerate(ids):
+        if sid != "board":
+            config["sources"].append(dict(site.source, id=sid, name=sid, url=site.url + "/" + sid))
+            site.responses["/" + sid] = (200, LISTING, {})
+        info = state["sources"].setdefault(sid, {}).setdefault("integration", {})
+        info.update(status="pending", priority=100 - i)
+    write_json_atomic(site.config, config)
+    write_json_atomic(site.state, state)
 
 
-def read_queue(track_dir):
-    return json.loads((track_dir / "source_state.json").read_text())["sources"]
+def info(site, sid="board"):
+    return read(site.state)["sources"][sid]["integration"]
 
 
-@pytest.mark.parametrize("concurrent_id", ["example", "other"])
-def test_config_persistence_compares_selected_record_and_preserves_concurrent_updates(queue, monkeypatch, concurrent_id):
-    configurations_seen = []
+def test_mixed_batch_keeps_history_and_installed_quality_separate(site, monkeypatch):
+    queue(site, "board", "good", "blocked", "later")
+    site.responses["/blocked"] = (403, "Unavailable", {})
+    monkeypatch.setenv("JOBWATCH_QUEUED_SOURCE_INTEGRATION", "1")
+    original = site.config.read_bytes()
+    batch = cli(site, "--limit", "3")
+    result = wait(site, batch["batch_id"])
+    assert result["other_queued"] == ["later"]
+    assert result["used"]["models"] == result["limits"]["models"] == 0
+    assert not (site.root / "agents").exists()
+    decision, good, blocked = result["items"]
+    assert decision["status"] == "decision_pending" and decision["hints"]["suggested_search_terms"] == ["noise"]
+    assert decision["integration"]["verification"] == "failed"
+    assert good["matched"] == 1 and good["integration"] == {
+        "status": "pass", "quality_level": "basic_support", "verification": "unverified"}
+    assert good["descriptions"]["usable"] == 1
+    assert blocked["execution"] == "failed" and blocked["integration"]["quality_level"] == "configured"
+    assert info(site, "later")["status"] == "pending" and "/later" not in site.requests
+    assert site.config.read_bytes() == original
+    assert read(site.state)["sources"]["board"]["last_checked"] == TODAY
+    before, calls = site.state_files(), list(site.requests)
+    assert result == cli(site, "--status", batch["batch_id"])
+    assert site.state_files() == before and calls == site.requests
+    assert all((site.root / row["log_path"]).is_file() for row in result["items"])
+    assert cli(site, "--source", "board", "--force")["status"] == "empty"
+    check, = site.run("history")["attempts"]
+    assert check["run_id"] == decision["run_id"] and check["terms"] == ["systems"]
+    assert check["diagnosis"]["diff"]["search_terms"]["after"]["terms"] == ["systems", "Privacy"]
+    assert cli(site, "--source", "good")["status"] == "empty"
+    assert cli(site, "--source", "good", "--force", foreground=True)["results"]["good"]["matched"] == 1
 
-    def discover(**kwargs):
-        assert kwargs["source_name"] == "Example"
-        configurations_seen.append(read_track(queue)["sources"])
-        return subprocess.CompletedProcess([], 0)
 
-    def evaluate(**kwargs):
-        if len(configurations_seen) == 1:
-            config = read_track(queue)
-            edited = next(source for source in config["sources"] if source["id"] == concurrent_id)
-            edited["url"] = "https://updated.example.test/jobs"
-            write_json_atomic(queue / "sources.json", config)
-            return eval_to_file(kwargs["output"], ticket("config_terms_append"))
-        return eval_to_file(kwargs["output"], {
-            "final_status": "pass", "verification": "unverified", "quality_level": "basic_support",
-        })
-
-    monkeypatch.setattr(integrate_next_source, "run_discovery", discover)
-    monkeypatch.setattr(integrate_next_source, "run_eval", evaluate)
-
-    result = integrate_next_source.main()
-
-    state = read_queue(queue)
-    config = read_track(queue)
-    assert config["track_terms"] == ["privacy"]
-    assert configurations_seen[0] == [SOURCE, UNRELATED]
-    assert state["example"]["last_checked"] == "2026-11-10"
-    assert state["example"]["integration"]["suggested_search_terms"] == ["systems engineering"]
-    assert state["other"] == {"last_checked": "2026-11-14", "integration": {"status": "pass", "priority": 50}}
-    if concurrent_id == "other":
-        tuned = {**SOURCE, "search_terms": {"mode": "override", "terms": ["hardware security", "systems engineering"]}}
-        other = {**UNRELATED, "url": "https://updated.example.test/jobs"}
-        assert result == 0
-        assert configurations_seen == [[SOURCE, UNRELATED], [tuned, other]]
-        assert config["sources"] == [tuned, other]
-        assert "hardware security, systems engineering" in (queue / "sources.md").read_text()
-        assert state["example"]["integration"]["status"] == "pass"
-        assert state["example"]["integration"]["verification"] == "unverified"
-        assert state["example"]["integration"]["quality_level"] == "basic_support"
+@pytest.mark.parametrize("effective", [True, False])
+def test_apply_requires_exact_current_approval_and_private_verification(site, effective):
+    check = site.run("check")
+    before = site.config.read_bytes()
+    assert cli(site, "--source", "board")["status"] == "empty"
+    args = ["--apply-config", "board", check["run_id"]]
+    cli(site, *args, "0" * 64, code=1)
+    if not effective:
+        site.listing = '<a href="/jobs/2">Privacy Engineer</a>'
+    batch = cli(site, *args, check["approval"])
+    item, = wait(site, batch["batch_id"])["items"]
+    assert item["maintenance_status"] == ("applied" if effective else "failed"), item
+    assert item["proposed_settings_active"] is effective
+    if effective:
+        assert read(site.config)["sources"][0]["search_terms"]["terms"] == ["systems", "Privacy"]
+        assert info(site)["quality_level"] == "configured"
     else:
-        assert result == 1
-        assert configurations_seen == [[SOURCE, UNRELATED]]
-        assert config["sources"] == [{**SOURCE, "url": "https://updated.example.test/jobs"}, UNRELATED]
-        assert not (queue / "sources.md").exists()
-        assert state["example"]["integration"]["status"] == "pending"
-        assert state["example"]["integration"]["verification"] == "pending"
+        assert site.config.read_bytes() == before
+        assert item["integration"] == {"verification": "failed", "quality_level": "configured", "status": "deferred"}
+        assert info(site)["verification"] == "failed"
+    calls = len(site.requests)
+    cli(site, *args, check["approval"], code=1)
+    assert len(site.requests) == calls and not (site.root / "agents").exists()
 
 
-@pytest.mark.parametrize("eval_payload", [
-    ticket("config_url_correction", suggestion={"source_url": "https://jobs.lever.co/other"}),
-    ticket("config_native_filters", suggestion={"filters_needed": ["location"]}),
-    ticket("config_match_rules"),
-    ticket("config_terms_override", suggestion={"search_terms": ["software"]}),
-    ticket("dedicated_provider_logic", checks=["execution_complete", "canary_present"]),
-])
-def test_unexecutable_queue_suggestions_stop_before_configuration_or_coder(queue, monkeypatch, eval_payload):
-    state = json.loads((queue / "source_state.json").read_text())
-    state["sources"]["example"]["integration"].pop("suggested_search_terms")
-    write_json_atomic(queue / "source_state.json", state)
-    before = (queue / "sources.json").read_bytes()
-    discoveries = []
+def test_simultaneous_starts_claim_once_and_preserve_unrelated_state(site):
+    queue(site, "good")
+    entered, release = threading.Event(), threading.Event()
 
-    def discover(**kwargs):
-        discoveries.append(kwargs["source_name"])
-        return subprocess.CompletedProcess([], 0)
+    def hold(path):
+        if path == "/good":
+            entered.set()
+            release.wait(15)
 
-    monkeypatch.setattr(integrate_next_source, "run_discovery", discover)
-    monkeypatch.setattr(integrate_next_source, "run_eval", lambda **kwargs: eval_to_file(kwargs["output"], eval_payload))
-
-    assert integrate_next_source.main() == 1
-    assert discoveries == ["Example"]
-    assert (queue / "sources.json").read_bytes() == before
-    assert read_queue(queue)["example"]["integration"]["status"] == "deferred"
-
-
-@pytest.mark.parametrize(("recheck", "expected_verification", "next_action"), [
-    (ticket("config_native_filters"), "failed", "config_native_filters"),
-    ({"final_status": "inconclusive", "verification": "inconclusive"}, "inconclusive", None),
-])
-def test_config_recheck_defers_further_tuning_or_inconclusive_evidence(
-    queue, monkeypatch, recheck, expected_verification, next_action,
-):
-    outputs = iter([ticket("config_terms_append"), recheck])
-    monkeypatch.setattr(integrate_next_source, "run_discovery", lambda **_: subprocess.CompletedProcess([], 0))
-    monkeypatch.setattr(integrate_next_source, "run_eval", lambda **kwargs: eval_to_file(kwargs["output"], next(outputs)))
-
-    assert integrate_next_source.main() == 1
-    source = read_track(queue)["sources"][0]
-    assert source["search_terms"] == {"mode": "override", "terms": ["hardware security", "systems engineering"]}
-    assert source["filters"] == {}
-    integration = read_queue(queue)["example"]["integration"]
-    assert integration["status"] == "deferred"
-    assert integration["verification"] == expected_verification
-    assert integration.get("next_action") == next_action
+    site.on_request = hold
+    try:
+        children = [subprocess.Popen(command(site, "--source", "good"), text=True, stdout=subprocess.PIPE)
+                    for _ in range(2)]
+        results = [json.loads(p.communicate(timeout=6)[0]) for p in children]
+        assert sorted(r["status"] for r in results) == ["empty", "running"]
+        assert entered.wait(5)
+        batch = next(r["batch_id"] for r in results if "batch_id" in r)
+        assert cli(site, "--status", batch)["items"][0]["status"] == "running"
+        state = read(site.state)
+        state["sources"]["unrelated"] = {"last_checked": TODAY}
+        state["sources"]["good"]["last_checked"] = TODAY
+        state["sources"]["good"]["integration"].update(priority=111, last_note="old", next_action="stale")
+        write_json_atomic(site.state, state)
+    finally:
+        release.set()
+    item, = wait(site, batch)["items"]
+    assert item["status"] == "completed" and site.requests.count("/good") == 1
+    assert info(site, "good")["priority"] == 111 and "last_note" not in info(site, "good")
+    assert "next_action" not in info(site, "good")
+    assert all(read(site.state)["sources"][key]["last_checked"] == TODAY for key in ("unrelated", "good"))
 
 
-def test_provider_defect_dispatches_single_source_loop_without_config_tuning(queue, monkeypatch):
-    before = (queue / "sources.json").read_bytes()
-    payload = ticket("dedicated_provider_logic", checks=["duplicate_jobs"])
-    monkeypatch.setattr(integrate_next_source, "run_discovery", lambda **_: subprocess.CompletedProcess([], 0))
-    monkeypatch.setattr(integrate_next_source, "run_eval", lambda **kwargs: eval_to_file(kwargs["output"], payload))
+@pytest.mark.parametrize("change", ["canary", "terms", "rules", "provider", "identity"])
+def test_inputs_changed_in_flight_never_certify_the_site(site, change):
+    queue(site, "good")
+    if change == "provider":
+        import shutil
+        shutil.copytree(site.installation / "scripts", site.root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        site.installation = site.root
 
-    def integrate(**kwargs):
-        assert kwargs["source_name"] == "Example"
-        assert kwargs["canary_title"] == kwargs["canary_url"] == ""
-        write_json_atomic(kwargs["summary_output"], {
-            "final_status": "pass", "final_eval": {"verification": "unverified", "quality_level": "basic_support"},
-        })
-        return subprocess.CompletedProcess([], 0)
+    def change_input(path):
+        if path != "/good":
+            return
+        if change == "provider":
+            with (site.root / "scripts/discover/sources/generic_html.py").open("a") as out:
+                out.write("\n# concurrent local edit\n")
+        elif change == "canary":
+            state = read(site.state)
+            state["sources"]["good"]["integration"].update(canaries=[dict(site.canary, source_id="good")])
+            write_json_atomic(site.state, state)
+        elif change == "rules":
+            rules = read(site.rules)
+            rules["rules"][0]["source_ids"] = ["good"]
+            write_json_atomic(site.rules, rules)
+        else:
+            config = read(site.config)
+            if change == "terms":
+                config["track_terms"] = ["economist"]
+            else:
+                config["sources"][-1]["url"] = site.url + "/other"
+            write_json_atomic(site.config, config)
 
-    monkeypatch.setattr(integrate_next_source, "run_source_integration", integrate)
+    site.on_request = change_input
+    batch = cli(site, "--source", "good")
+    item, = wait(site, batch["batch_id"])["items"]
+    assert item["status"] == "failed" and not item["current"]
+    assert info(site, "good")["status"] == "pending"
+    if change == "canary":
+        assert info(site, "good")["canaries"][0]["id"] == "missing"
 
-    assert integrate_next_source.main() == 0
-    assert (queue / "sources.json").read_bytes() == before
-    assert read_queue(queue)["example"]["integration"]["status"] == "pass"
+
+@pytest.mark.parametrize("kill", [False, True])
+def test_interrupted_quality_work_never_replays_and_resume_requires_authority(site, kill):
+    queue(site, "slow", "second", "third")
+    entered, release = threading.Event(), threading.Event()
+
+    def hold(path):
+        if path == "/slow":
+            entered.set()
+            release.wait(15)
+
+    site.on_request = hold
+    try:
+        request = paid(site, "--limit", "3", "--reviewer", "force", "--max-model-calls", "2")
+        batch = request["batch_id"]
+        assert entered.wait(5)
+        if kill:
+            os.kill(request["pid"], signal.SIGKILL)
+        else:
+            cli(site, "--cancel", batch)
+        for _ in range(25):
+            saved = cli(site, "--status", batch)
+            if saved["status"] != "running":
+                break
+        assert saved["status"] == ("interrupted" if kill else "cancelled")
+        assert saved["remaining"] == ["second", "third"] and saved["used"]["models"] == 1
+    finally:
+        release.set()
+    cli(site, "--resume", batch, code=1)
+    cli(site, "--resume", batch, "--reviewer", "force", "--confirm", "0" * 64, code=1)
+    args = ["--resume", batch, "--reviewer", "force", "--confirm", saved["confirm"]]
+    cli(site, *args)
+    cli(site, *args, code=1)
+    final = wait(site, batch)
+    assert final["used"]["quality"] == 2
+    assert [i["status"] for i in final["items"]] == ["interrupted", "completed", "budget_exhausted"]
+    assert len((site.root / "agents").read_text().splitlines()) == 1
+    assert site.requests.count("/slow") == 1 and "/third" not in site.requests
 
 
-@pytest.mark.parametrize(("http_status", "coverage_status", "failing_checks", "mode", "defect"), [
-    (200, "complete", ["artifact_nonempty"], "kula_rss", None),
-    (429, "failed", ["execution_complete", "artifact_nonempty"], "kula_rss", None),
-    (200, "complete", ["artifact_nonempty"], "kula_rss", "other"),
-    (200, "complete", ["artifact_nonempty"], "kula_rss", "no_postings"),
-    (200, "complete", [], "html", "no_postings"),
-])
-def test_queue_dispatch_requires_affirmative_provider_evidence(
-    tmp_job_agent_root, run_cmd, http_status, coverage_status, failing_checks, mode, defect,
-):
-    root = tmp_job_agent_root
-    track_dir = root / "tracks" / TRACK
-    track_dir.mkdir(parents=True)
-    (root / "scripts").symlink_to(REPO_ROOT / "scripts")
-    coder = root / "record_coder.sh"
-    coder.write_text('#!/bin/bash\ncat >/dev/null\ntouch "$JOB_AGENT_ROOT/coder-ran"\n')
-    coder.chmod(0o755)
-    review_args = ["--reviewer", "off"]
-    should_code = mode == "html"
-    if defect:
-        reviewer = root / "record_reviewer.sh"
-        reviewer.write_text(
-            '#!/bin/bash\ncat >"$JOB_AGENT_ROOT/review-input.txt"\ncat "$JOB_AGENT_ROOT/review-result.json"\n'
-        )
-        reviewer.chmod(0o755)
-        observed = "The sampled landing page only contains company navigation." if should_code else "The feed returned zero jobs."
-        write_json_atomic(root / "review-result.json", {
-            "defects": [{"type": defect, "severity": "major", "observed": observed}],
-        })
-        review_args = ["--reviewer-bin", str(reviewer)]  # Leave the default automatic reviewer enabled.
-    if should_code:
-        content = b'<h1>Company overview</h1><nav><a href="/about">About</a><a href="/contact">Contact</a></nav>'
+@pytest.mark.parametrize("cap", [0, 1, 6])
+def test_background_repair_is_bounded_and_only_separate_activation_installs(board, cap):
+    check_batch = cli(board, "--source", "board")
+    checked, = wait(board, check_batch["batch_id"])["items"]
+    check = read(board.runs / checked["run_id"] / "summary.json")
+    assert not board.calls.exists() and not board.review_calls.exists()
+    batch = cli(board, "--repair-provider", "board", check["run_id"], check["provider_approval"],
+                "--max-model-calls", str(cap))
+    result = wait(board, batch["batch_id"], timeout=100)
+    item, = result["items"]
+    assert result["limits"] == dict(quality=0, models=cap, coding=2, independent=4, gets=6)
+    assert result["used"]["models"] <= cap
+    assert board.provider.read_bytes() == board.original
+    if cap < 6:
+        assert not board.calls.exists() and not item.get("provider_matches_now")
+        assert item["status"] in {"budget_exhausted", "failed"}
+        if cap:
+            assert item["outcome"] == "inconclusive" and result["used"]["independent"] == 1
+        return
+    assert item["status"] == "decision_pending" and item["patch_state"] == "staged", item
+    assert info(board)["attempts"] == 1
+    assert info(board)["quality_level"] == "configured" and not item["provider_matches_now"]
+    assert cli(board, "--source", "board", "--force")["status"] == "empty"
+    staged = board.run("history")["attempts"][0]
+    assert staged["outcome"] == "pass"
+    board.run("activate-provider", *activate(staged))
+    board.run("activate-provider", *activate(staged), code=1)
+    installed, = cli(board, "--status", batch["batch_id"])["items"]
+    assert installed["provider_matches_now"] and not installed["current"]
+    assert len(board.calls.read_text().splitlines()) == result["used"]["coding"] == 1
+    again = cli(board, "--source", "board")
+    assert wait(board, again["batch_id"])["items"][0]["matched"] == 3
+    assert info(board)["quality_level"] == "independently_verified"
+
+
+def test_shared_module_waits_across_tracks_and_ownerless_unstarted_work_resumes(site, monkeypatch):
+    queue(site, "first")
+    second = site.root / "tracks/second"
+    source = dict(site.source, id="second", name="Second", url=site.url + "/second")
+    write_json_atomic(second / "sources.json", dict(read(site.config), track="second", sources=[source]))
+    site.responses["/second"] = (200, LISTING, {})
+    entered, release = threading.Event(), threading.Event()
+
+    def hold(path):
+        if path == "/first":
+            entered.set()
+            release.wait(25)
+
+    site.on_request = hold
+    try:
+        first = cli(site, "--source", "first")
+        assert entered.wait(8)
+        second = cli(site, "--source", "second", track="second")
+        batch = second["batch_id"]
+        saved = cli(site, "--status", batch, track="second")
+        assert saved["remaining"] == ["second"]
+        assert "/second" not in site.requests
+        os.kill(second["pid"], signal.SIGKILL)
+        assert cli(site, "--status", batch, track="second")["status"] == "interrupted"
+        with monkeypatch.context() as env:
+            env.setenv("JOB_AGENT_TODAY", "2026-02-05")
+            cli(site, "--resume", batch, track="second", code=1)
+        cli(site, "--resume", batch, track="second")
+        cli(site, "--resume", batch, track="second", code=1)
+        assert "/second" not in site.requests
+    finally:
+        release.set()
+    assert wait(site, first["batch_id"])["items"][0]["matched"] == 1
+    assert wait(site, batch, track="second")["items"][0]["matched"] == 1
+    assert site.requests.count("/second") == 1
+
+
+def test_newer_interactive_decision_supersedes_queued_check(site):
+    queue(site, "board")
+    entered, release = threading.Event(), threading.Event()
+
+    def hold(path):
+        if path == "/openings" and not entered.is_set():
+            entered.set()
+            release.wait(20)
+
+    site.on_request = hold
+    try:
+        batch = cli(site, "--source", "board")
+        assert entered.wait(8)
+        latest = site.run("check")
+    finally:
+        release.set()
+    item, = wait(site, batch["batch_id"])["items"]
+    assert item["status"] == "failed" and not item["current"]
+    assert info(site)["status"] == "pending"
+    assert site.run("apply-config", check=latest)["status"] == "applied"
+
+
+def test_reviewer_read_budget_refuses_uncached_get(board):
+    from test_provider_repair import review_behavior
+    review_behavior(board, '''
+print(json.dumps({"fetch":[{"page":"0","link":["data",0,"url"]}]}))
+''')
+    check = board.run("check")
+    result = cli(board, "--repair-provider", "board", check["run_id"], check["provider_approval"],
+                 "--max-review-gets", "0")
+    status = wait(board, result["batch_id"])
+    item, = status["items"]
+    assert status["used"]["independent"] == 1 and status["used"]["gets"] == 0
+    assert not board.calls.exists() and item["outcome"] == "inconclusive"
+    assert item["patch_state"] == "none"
+
+
+def test_real_registration_three_opt_in_reviews_and_requeue_during_check(site):
+    script = str(site.installation / "scripts/curate_sources.py")
+    source = dict(site.source, id="new", url=site.url + "/new", name="New")
+    source.pop("extra")
+    path = site.root / "new.json"
+    write_json_atomic(path, source)
+    subprocess.run([sys.executable, script, "register", "--track", "example", "--source-file", str(path)],
+                   check=True, capture_output=True)
+    assert info(site, "new")["status"] == "pending" and not site.requests
+    site.responses["/new"] = (200, LISTING, {})
+    queue(site, "first", "second")
+
+    def requeue(url):
+        if url == "/first":
+            subprocess.run([sys.executable, script, "queue", "--track", "example", "--source", "first"],
+                           check=True, capture_output=True)
+
+    site.on_request = requeue
+    result = paid(site, "--limit", "3", "--reviewer", "force")
+    status = wait(site, result["batch_id"])
+    assert status["used"]["quality"] == status["limits"]["quality"] == 3
+    assert len((site.root / "agents").read_text().splitlines()) == 3
+    assert info(site, "first")["status"] == "pending"
+    assert info(site, "new")["quality_level"] == "basic_support"
+
+
+@pytest.mark.parametrize("change", ["target", "count", "policy", "input", "cap"])
+def test_quality_review_requires_unchanged_preview(site, monkeypatch, change):
+    queue(site, "wanted", "private")
+    flags = ["--reviewer", "force", *(["--all-eligible"] if change == "count" else ["--limit", "1"])]
+    preview = cli(site, *flags, "--dry-run")
+    assert preview["items"][0]["source_id"] == "wanted"
+    cli(site, *flags, code=2)
+    if change == "target":
+        state = read(site.state)
+        state["sources"]["private"]["integration"]["priority"] = 500
+        write_json_atomic(site.state, state)
+    elif change == "count":
+        queue(site, "extra")
+    elif change == "policy":
+        monkeypatch.setenv("JOB_AGENT_CODEX_REVIEWER_MODEL", "new-reviewer")
+    elif change == "input":
+        config = read(site.config)
+        config["sources"][-2]["url"] = site.url + "/private-tenant"
+        write_json_atomic(site.config, config)
     else:
-        content = (REPO_ROOT / "tests" / "fixtures" / "sources" / "kula_rss" / "empty.html").read_bytes()
-    requests = []
-
-    class Board(BaseHTTPRequestHandler):
-        def do_GET(self):
-            requests.append(self.path)
-            self.send_response(http_status)
-            if http_status == 429:
-                self.send_header("Retry-After", "120")
-            self.end_headers()
-            if http_status == 200:
-                self.wfile.write(content)
-
-        def log_message(self, *_):
-            pass
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Board) as site:
-        thread = threading.Thread(target=site.serve_forever, daemon=True)
-        thread.start()
-        try:
-            url = f"http://127.0.0.1:{site.server_port}/example"
-            write_json_atomic(track_dir / "sources.json", {
-                "schema_version": 1, "track": TRACK, "track_terms": ["privacy"],
-                "sources": [{**SOURCE, "url": url, "discovery_mode": mode}],
-            })
-            result = run_cmd(
-                sys.executable, str(REPO_ROOT / "scripts" / "integrate_next_source.py"),
-                "--track", TRACK, "--today", TODAY, "--source", "example", *review_args,
-                "--coder-bin", str(coder), "--max-attempts", "1",
-                env={**os.environ, "JOB_AGENT_ROOT": str(root)}, cwd=root,
-            )
-        finally:
-            site.shutdown()
-            thread.join(timeout=5)
-
-    assert result.returncode == 1, result.stderr
-    state = read_queue(track_dir)["example"]["integration"]
-    output = json.loads(Path(state["artifacts"]["last_eval"]).read_text())
-    ticket = output["integration_ticket"]
-    assert ticket["suggested_strategy"] == "dedicated_provider_logic"
-    assert ticket["failing_checks"] == failing_checks
-    assert ticket["page_evidence"]["status"] == coverage_status
-    if defect:
-        assert ticket["reviewer_defects"][0]["type"] == defect
-        reviewer_input = (root / "review-input.txt").read_text()
-        assert ('"kind": "listing_page"' if should_code else '"raw_samples": []') in reviewer_input
-    assert (root / "coder-ran").exists() == should_code
-    if should_code:
-        assert state["status"] == "integration_needed"
-    else:
-        assert requests == ["/example/feed"]
-        assert state["status"] == "deferred"
+        flags.extend(["--max-model-calls", "0"])
+    cli(site, *flags, "--confirm", preview["confirm"], code=1)
+    assert not site.requests and not (site.root / "agents").exists()
+    assert not (site.runs / "batches").exists()
 
 
-def test_reviewer_changed_action_in_child_keeps_source_deferred(queue, monkeypatch):
-    first_eval = ticket("dedicated_provider_logic", checks=["duplicate_jobs"])
-    monkeypatch.setattr(integrate_next_source, "run_discovery", lambda **_: subprocess.CompletedProcess([], 0))
-    monkeypatch.setattr(integrate_next_source, "run_eval", lambda **kwargs: eval_to_file(kwargs["output"], first_eval))
-
-    def integrate(**kwargs):
-        write_json_atomic(kwargs["summary_output"], {
-            "final_status": "blocked", "final_eval": ticket("config_native_filters", suggestion={"filters_needed": ["location"]}),
-        })
-        return subprocess.CompletedProcess([], 1)
-
-    monkeypatch.setattr(integrate_next_source, "run_source_integration", integrate)
-
-    assert integrate_next_source.main() == 1
-    state = read_queue(queue)["example"]["integration"]
-    assert state["status"] == "deferred"
-    assert state["next_action"] == "config_native_filters"
+def test_staged_manual_repair_cannot_reuse_old_queue_pass(board):
+    assert info(board)["verification"] == "independently_verified"
+    check = board.run("check")
+    assert check["evaluation_verification"] == "failed"
+    batch = cli(board, "--repair-provider", "board", check["run_id"], check["provider_approval"])
+    item, = wait(board, batch["batch_id"], timeout=100)["items"]
+    assert item["current"] and item["patch_state"] == "staged" and not item["provider_matches_now"]
+    assert item["integration"] == {"status": "integration_needed", "quality_level": "configured", "verification": "failed"}
+    assert info(board)["verification"] == "failed" and info(board)["attempts"] == 1

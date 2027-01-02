@@ -175,6 +175,18 @@ see the generated [mode catalog](../shared/discovery_modes.md) for their aliases
 | hackernews, yc, iacr, notion | Current thread/database/inline records, pagination/cursors, external vs canonical posting IDs, titles and structured role text. |
 | static_pages | Independently verify each bespoke site's visible current roles; coverage-only modes must remain explicit and cannot certify recall. |
 
+## Background integration checks
+
+Use `tests/integration/test_source_repair_queue.py` with
+`test_source_maintenance.py`, `test_provider_repair.py` and
+`test_source_integration.py`. Run the actual launcher against temporary
+tracks, loopback HTTP and recording executable doubles. Include concurrent
+starts and shared providers, process death, explicit resume, quota exhaustion,
+stale evidence and the installed bytes before and after activation. Check
+that obsolete invocations fail without touching state. Keep the first preview
+and ordinary scheduled runs independent. Offline results cannot establish
+live CLI permissions or model quality.
+
 ## Workflow and agent assurance
 
 Integration tests exercise persistent state across complete, failed, partial and

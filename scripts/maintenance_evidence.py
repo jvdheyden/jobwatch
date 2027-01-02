@@ -5,12 +5,14 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
+import os
 import sys
 import time
 from urllib.parse import urlsplit
 
 from candidate_reviews import fingerprint
 from discover import http, runner
+from discover.constants import DEFAULT_TIMEOUT_SECONDS
 from discover.core import SourceTermRule
 from discover.descriptions import description_status
 from discover.pacing import RequestPolicy, policy_context, request_budget
@@ -18,7 +20,7 @@ from discover.track_filters import filter_coverage_for_track
 from health import observations
 from source_config import read_json_payload
 from source_evidence import INDEPENDENT_PROVENANCES, identity_url, matches_posting, stored_canaries
-from source_quality import build_integration_ticket, canary_verification, is_allowed_candidate_domain
+from source_quality import DEFAULT_REVIEW_TIMEOUT_SECONDS, build_integration_ticket, canary_verification, is_allowed_candidate_domain
 
 
 def require(condition, reason: str) -> None:
@@ -214,7 +216,8 @@ def verify(before: tuple[dict, dict], after: tuple[dict, dict], staged: dict) ->
     return "The reviewed board returned the affected postings without the domain mismatch."
 
 
-def _worker(directory: Path, runtime: Path, reviewer: str, budget: int, action: str) -> int:
+def _worker(directory: Path, runtime: Path, reviewer: str, budget: int, action: str,
+            timeout=DEFAULT_TIMEOUT_SECONDS, review_timeout=DEFAULT_REVIEW_TIMEOUT_SECONDS, parent=None) -> int:
     """One process shares admission, path denials and a deadline across both steps."""
     import eval_source_quality
     import provider_repair
@@ -226,7 +229,11 @@ def _worker(directory: Path, runtime: Path, reviewer: str, budget: int, action: 
     deadline = time.monotonic() + budget
     policy = RequestPolicy(runtime / "origins")
     common = ["--track", inputs["track"], "--today", inputs["date"], "--source=" + inputs["source"]["name"]]
+    common.extend(["--timeout-seconds", str(timeout)])
     artifact = str(directory / "discovery.json")
+
+    def check_parent():
+        require(parent and os.getppid() == parent, "The authorizing process exited.")
 
     def discover(source, terms, timeout):
         try:
@@ -263,7 +270,8 @@ def _worker(directory: Path, runtime: Path, reviewer: str, budget: int, action: 
         with request_budget(10, deadline=deadline, requests=40):
             code = eval_source_quality.main(
                 [*common, "--artifact-path", artifact, "--output", str(directory / "evaluation.json"),
-                 "--reviewer", reviewer], maintenance=True, verify_present=action != "check",
+                 "--reviewer", reviewer, "--reviewer-timeout-seconds", str(review_timeout)],
+                 maintenance=True, before_review=check_parent, verify_present=action != "check",
                  verify_missing=action == "repair-provider",
                  detail_fetcher=fetch_detail if (directory / "feed.json").exists() else None,
             )
@@ -275,4 +283,4 @@ def _worker(directory: Path, runtime: Path, reviewer: str, budget: int, action: 
 
 
 if __name__ == "__main__":
-    raise SystemExit(_worker(Path.cwd(), Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4]))
+    raise SystemExit(_worker(Path.cwd(), Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4], *map(int, sys.argv[5:])))

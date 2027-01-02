@@ -353,12 +353,11 @@ def build_reviewer_command(
 
 def build_coder_command(
     policy: AgentModelPolicy, root: Path, agent_bin: Path, last_message_path: Path,
-    *, env: Mapping[str, str] | None = None, gitless: bool = False,
+    *, env: Mapping[str, str] | None = None,
 ) -> list[str]:
     if policy.provider == "codex":
         command = build_codex_coder_command(policy, root, agent_bin, last_message_path)
-        if gitless:
-            command.insert(-1, "--skip-git-repo-check")
+        command.insert(-1, "--skip-git-repo-check")
         return command
     if policy.provider == "claude":
         return build_claude_print_command(policy, agent_bin, output_format="stream-json", env=env)

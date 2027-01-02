@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -123,7 +124,8 @@ def queue_verification(root: Path, track: str, source_queries: list[str] | None)
     def mutate(state):
         for sid in selected:
             integration = state.setdefault(sid, {"last_checked": None}).setdefault("integration", {})
-            integration.update(status="pending", verification="pending")
+            integration.update(status="pending", verification="pending", quality_level="configured",
+                               queued_at=datetime.now(timezone.utc).isoformat())
             integration.pop("last_attempted", None)
     mutate_source_state(directory / "source_state.json", track, [s["id"] for s in config["sources"]], mutate)
     return {"status": "queued", "source_ids": selected}

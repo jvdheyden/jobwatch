@@ -161,12 +161,20 @@ Paste the rendered digest body if short, otherwise its first roughly 40 lines, a
 
 Use the common onboarding/verification procedure in `shared/source_curation.md`. All newly registered sources are queued, including sources reporting complete execution. Prioritize user canaries, other independent evidence and weak/high-value sources. A complete scrape with a missing live canary still needs evaluation; no canary means basic support at best.
 
-Start authorized verification/integration in the background for the top two or three sources while continuing delivery setup:
+After the first preview, offer background checks of the top two or three
+sites. Show the track and selection with `--dry-run` first. Explain that
+these are paced site requests with zero extra model calls and no changes
+to settings or installed providers. Start authorized work while continuing
+delivery setup:
 
 ```bash
 ./.venv/bin/python scripts/start_source_integration.py --track {track_slug} --limit 3
 ```
 
+Return the batch ID, sites and `--track {track_slug} --status BATCH` command.
+The user can close chat while the local machine runs. Use the
+[background controls](../existing-source-curation/SKILL.md#background-site-checks)
+for inspection, cancellation, explicit resume, costs and decisions.
 Report logs under `logs/source-integration/<track>/` and leave remaining sources queued. Do not synchronously wait unless asked. No expensive evaluation belongs in scaffolding, the first-preview runner or scheduled track runs. Report configured, basic-support and independently-verified sources accurately; canary presence never proves exhaustive coverage.
 
 ### 7. Configure delivery and scheduling

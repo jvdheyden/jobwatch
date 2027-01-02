@@ -196,7 +196,7 @@ During first-track setup, the guided agent:
 - runs source discovery in a fresh bounded worker and records only confirmed canonical sources back into `setup.json`
 - creates the track with `scripts/scaffold_track.py`, which invokes no model and refuses overwrites
 - runs deterministic discovery, a bounded no-web preview worker, and deterministic digest assembly through `scripts/run_setup_preview.py`
-- may probe or start detached source-integration jobs only after the first-preview milestone; `scripts/source_integration.py` remains the heavier repo-development loop used when code is needed
+- offers [detached site checks](source-health.md#background-site-checks) only after the first preview. Keep the local machine running. Default checks need no model. Approved repairs reuse the configured coding and reviewer CLIs, local login, permissions and quota. Only separate activation can install a staged patch
 - renders the first local digest before email or Telegram dry-run testing
 
 If a canary disappears later, refresh it instead of deleting quality checks:

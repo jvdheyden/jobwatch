@@ -165,7 +165,8 @@ def observations(page, report, inputs, context):
 class Investigation:
     """One bounded investigation across both attempts. Cache only identical evidence."""
 
-    def __init__(self, directory, root, inputs, approved, env, run_worker, history):
+    def __init__(self, directory, root, inputs, approved, env, run_worker, history, *, reserve=lambda kind: None):
+        self.reserve = reserve
         self.directory = directory
         self.inputs = inputs
         self.board = inputs["source"]["url"]
@@ -189,6 +190,7 @@ class Investigation:
                 and not any(c.isspace() for c in url), "Reviewer read outside the official origin.")
         if url not in self.reads:
             require(len(self.reads) < self.approved["requests"], "Reviewer request limit reached.")
+            self.reserve("gets")
             self.reads[url] = {"status": "pending"}
             token = policy_context.set(self.transport)
             try:
@@ -219,6 +221,7 @@ class Investigation:
             command = build_reviewer_command(model, work, Path(limits["binary"]), samples_only=True,
                                              deny_tools=work / "deny.toml")
             record = {"pages": pages, "context": list(context)}
+            self.reserve("independent")
             self.evidence["reviews"].append(record)
             self._save()
             code, reply = self.run_worker(command, work, limits["timeout"], prompt=prompt,
