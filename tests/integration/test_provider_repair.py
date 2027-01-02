@@ -734,12 +734,14 @@ def test_acquired_changed_schema_with_independent_job_can_be_repaired(board, map
     board.jobs[0]["job"] = {"department": {"id": "10", "name": "Engineering"}}
     lead = {"title": "Team Lead", "url": board.url + "/jobs/4", "id": "4", "description": DETAIL,
             "key_responsibilities": "Work with the product\n    manager on data tooling."}
+    lead["attachments"] = [{"title": "Job profile", "url": "/media/profile.pdf"}]
     if mapping == "missing_url":
+        lead["name"] = lead.pop("title")
         del lead["url"]
     elif mapping == "apply_url":
         lead["apply_url"] = lead.pop("url")
     board.jobs.append(lead)
-    board.responses["/postings.json"] = (200, json.dumps({"results": board.jobs}), {})
+    board.responses["/postings.json"] = (200, json.dumps({"title": "Openings", "results": board.jobs}), {})
     check = board.run("check")
     assert check["execution"] == "failed" and check["matched"] == 0
     success = mapping in {"complete", "apply_url"}

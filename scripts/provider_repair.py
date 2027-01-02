@@ -107,24 +107,27 @@ def _json_page(data, base):
     """Collect navigation anywhere, but assign nested job fields to their enclosing row."""
     records, continuations = [], []
 
-    def visit(value, *, in_row=False, entry=False):
+    def visit(value, *, entry=False):
         if isinstance(value, list):
             for item in value:
-                visit(item, in_row=in_row, entry=True)
+                visit(item, entry=True)
             return
         if not isinstance(value, dict):
             return
         fields = {_key(k): v for k, v in value.items() if isinstance(v, str) and v.strip()}
         link = next((fields[k] for k in _URL_KEYS if k in fields), None)
-        titled = bool(_TITLE_KEYS.intersection(fields))
-        named = bool({"name", "text"}.intersection(fields))
-        # A department under a job belongs to that job. A titled envelope
-        # can itself contain a list of distinct vacancy rows.
-        if in_row:
-            row = entry and (titled or bool(link and named))
-        else:
-            row = bool(link or titled or ("id" in value and named))
-        before = len(records)
+        url = identity_url(urljoin(base, link)) if link else ""
+        # Array entries stand on their own, regardless of labels on the
+        # envelope or nested attachments. A department id/name inside a
+        # vacancy stays searchable as part of that vacancy.
+        item = entry and ("id" in value or "name" in fields or "text" in fields)
+        if item or url or _TITLE_KEYS.intersection(fields):
+            # A document label is not a second posting. Do not remove any
+            # surrounding row or suppress traversal when we see a child.
+            envelope = (not entry and "id" not in value and url in {"", identity_url(base)}
+                        and any(isinstance(v, list) for v in value.values()))
+            if not envelope:
+                records.append((url, value))
         for key, child in value.items():
             if _key(key) in _NEXT_KEYS:
                 if isinstance(child, dict):
@@ -132,10 +135,7 @@ def _json_page(data, base):
                 if isinstance(child, str) and child.strip():
                     continuations.append(child)
             elif isinstance(child, (dict, list)):
-                visit(child, in_row=in_row or row)
-        if row and len(records) == before:
-            # A missing URL remains an unresolved record, never a silent omission.
-            records.append((identity_url(urljoin(base, link)) if link else "", value))
+                visit(child)
 
     visit(data)
     return records, continuations
